@@ -232,7 +232,7 @@ async fn settle_abandoned_operations_except(
         }
         let servers: Vec<String> = serde_json::from_str(&admitted).unwrap_or_default();
         let finished: bool = sqlx::query_scalar(
-            "SELECT COALESCE(count(*) > 0 AND SUM(status != 'done') = 0, 0) FROM operation_items WHERE operation_id = $1",
+            "SELECT count(*) > 0 AND count(*) FILTER (WHERE status != 'done') = 0 FROM operation_items WHERE operation_id = $1",
         )
         .bind(&id)
         .fetch_one(&state.db)
@@ -533,12 +533,12 @@ pub async fn run_operation(state: &AppState, id: &str) -> AppResult<()> {
             failed += 1;
             continue;
         }
-        let cancel: i64 =
+        let cancel: bool =
             sqlx::query_scalar("SELECT cancel_requested FROM operations WHERE id = $1")
                 .bind(id)
                 .fetch_one(&state.db)
                 .await?;
-        if cancel != 0 {
+        if cancel {
             cancelled = true;
             sqlx::query("UPDATE operation_items SET status = 'skipped' WHERE operation_id = $1 AND status = 'pending'")
                 .bind(id)
@@ -839,10 +839,12 @@ async fn journal(state: &AppState, id: &str, index: i64, plan: &Plan) -> AppResu
         .map(|d| format!("{d:?}"))
         .collect();
     sqlx::query(
-        "UPDATE operation_items SET journal_json = json_patch($1,json_object(
-            'folder_restore_manifest',json(json_extract(journal_json,'$.folder_restore_manifest')),
-            'folder_prerequisites',json(json_extract(journal_json,'$.folder_prerequisites')),
-            'recovery_execution',json(json_extract(journal_json,'$.recovery_execution'))))
+        "UPDATE operation_items SET journal_json = ($1::jsonb || COALESCE(
+            (CASE WHEN journal_json IS JSON OBJECT THEN
+                (SELECT jsonb_object_agg(key, value) FROM jsonb_each(journal_json::jsonb)
+                 WHERE key IN ('folder_restore_manifest','folder_prerequisites','recovery_execution')
+                   AND jsonb_typeof(value) != 'null')
+             END), '{}'::jsonb))::text
          WHERE operation_id = $2 AND idx = $3",
     )
     .bind(
@@ -1533,7 +1535,7 @@ async fn freeze_folder_restore(state: &AppState, id: &str) -> AppResult<FrozenFo
         }
     } else {
         sqlx::query(
-            "UPDATE operation_items SET journal_json=json_set(COALESCE(journal_json,'{}'),'$.folder_restore_manifest',json($1))
+            "UPDATE operation_items SET journal_json=jsonb_set(COALESCE(journal_json,'{}')::jsonb,'{folder_restore_manifest}',$1::jsonb)::text
              WHERE operation_id=$2 AND idx=0",
         ).bind(serde_json::to_string(&frozen)?).bind(id).execute(&state.db).await?;
     }
@@ -1556,7 +1558,7 @@ async fn prepare_folder_recovery(state: &AppState, id: &str, root: &files::Root)
         }
         let mut tx = state.db.begin().await?;
         sqlx::query(
-            "UPDATE operations SET status='recovery_required',recovery_resolved=0,admitted_server_ids_json='[]'
+            "UPDATE operations SET status='recovery_required',recovery_resolved=FALSE,admitted_server_ids_json='[]'
              WHERE id=$1 AND status='failed'",
         ).bind(id).execute(&mut *tx).await?;
         sqlx::query(
@@ -1672,7 +1674,7 @@ async fn persist_folder_prerequisites(
     prerequisites: &[FolderPrerequisite],
 ) -> AppResult<()> {
     sqlx::query(
-        "UPDATE operation_items SET journal_json=json_set(journal_json,'$.folder_prerequisites',json($1))
+        "UPDATE operation_items SET journal_json=jsonb_set(journal_json::jsonb,'{folder_prerequisites}',$1::jsonb)::text
          WHERE operation_id=$2 AND idx=0",
     ).bind(serde_json::to_string(prerequisites)?).bind(id).execute(&state.db).await?;
     Ok(())
@@ -1698,7 +1700,7 @@ async fn verify_folder_prerequisites(
     for entry in prerequisites {
         let prerequisite = recorded_folder_prerequisite(state, id, &entry.upload_id).await?;
         let committed: bool = sqlx::query_scalar(
-            "SELECT status='committed' AND operation_id=$1 FROM uploads WHERE id=$2",
+            "SELECT COALESCE(status='committed' AND operation_id=$1, FALSE) FROM uploads WHERE id=$2",
         )
         .bind(id)
         .bind(&entry.upload_id)
@@ -2002,9 +2004,9 @@ async fn recover_folder_prerequisite_upload_inner(
         Err(error) => return Err(error.into()),
     }
     let principal = folder_parent(state, id).await?.0.key();
-    let mut tx = state.db.begin().await?;
+    let mut tx = crate::db::begin_write(&state.db, &format!("op:{id}")).await?;
     sqlx::query(
-        "UPDATE operation_items SET journal_json=json_set(journal_json,'$.folder_prerequisites',json($1))
+        "UPDATE operation_items SET journal_json=jsonb_set(journal_json::jsonb,'{folder_prerequisites}',$1::jsonb)::text
          WHERE operation_id=$2 AND idx=0",
     ).bind(serde_json::to_string(&prerequisites)?).bind(id).execute(&mut *tx).await?;
     sqlx::query(
@@ -2116,7 +2118,7 @@ async fn authenticated_publish(
             "publication lacks an unambiguous non-replacement upload association",
         ));
     }
-    let (principal, source, key, request, resolved): (String, String, String, String, i64) =
+    let (principal, source, key, request, resolved): (String, String, String, String, bool) =
         sqlx::query_as("SELECT principal,source,idempotency_key,request_json,recovery_resolved FROM operations WHERE id=$1")
             .bind(id).fetch_one(&state.db).await?;
     let peer_id = principal
@@ -2130,7 +2132,7 @@ async fn authenticated_publish(
         .as_array()
         .ok_or_else(|| recovery_changed("original publication request is missing"))?;
     if source != "peer"
-        || resolved != 0
+        || resolved
         || key != format!("upload:{upload_id}")
         || actions.len() != 1
         || actions[0]["kind"] != "publish_upload"
@@ -2315,14 +2317,14 @@ async fn authenticated_publish(
 }
 
 async fn verify_publish_hold(state: &AppState, id: &str, root: &files::Root) -> AppResult<()> {
-    let (raw, resolved): (String, i64) = sqlx::query_as(
+    let (raw, resolved): (String, bool) = sqlx::query_as(
         "SELECT admitted_server_ids_json,recovery_resolved FROM operations WHERE id=$1",
     )
     .bind(id)
     .fetch_one(&state.db)
     .await?;
     let admitted: Vec<String> = serde_json::from_str(&raw)?;
-    if resolved != 0 || admitted != root.server_id.iter().cloned().collect::<Vec<_>>() {
+    if resolved || admitted != root.server_id.iter().cloned().collect::<Vec<_>>() {
         return Err(recovery_changed(
             "publication no longer owns its original maintenance hold",
         ));
@@ -2396,7 +2398,8 @@ async fn finalize_recovered_publish(
         ));
     }
     sqlx::query(
-        "UPDATE operation_items SET result_json=json_set(COALESCE(result_json,'{}'),'$.asset_id',$1,'$.recovery_verified',json('true'))
+        "UPDATE operation_items SET result_json=(COALESCE(result_json,'{}')::jsonb
+             || jsonb_build_object('asset_id',$1::text,'recovery_verified',true))::text
          WHERE operation_id=$2 AND idx=$3",
     ).bind(&asset).bind(id).bind(item).execute(&mut *tx).await?;
     tx.commit().await?;
@@ -2423,7 +2426,7 @@ async fn verify_recovered_publish(
     }
     let asset = verified_asset_at_root(state, &publication.root, &rel, publication.role).await?;
     let previous: Option<String> = sqlx::query_scalar(
-        "SELECT json_extract(result_json,'$.asset_id') FROM operation_items WHERE operation_id=$1 AND idx=$2",
+        "SELECT (result_json::jsonb)->>'asset_id' FROM operation_items WHERE operation_id=$1 AND idx=$2",
     ).bind(id).bind(item).fetch_one(&state.db).await?;
     if previous.is_some() && previous != asset {
         return Err(recovery_changed(
@@ -2698,7 +2701,7 @@ async fn retain_recovery_copy(
     archives.push(archive.clone());
     // Persist intent before moving bytes. Original action, plan and checks remain immutable.
     sqlx::query(
-        "UPDATE operation_items SET journal_json=json_set(journal_json,'$.recovery_execution',json($1))
+        "UPDATE operation_items SET journal_json=jsonb_set(journal_json::jsonb,'{recovery_execution}',$1::jsonb)::text
          WHERE operation_id=$2 AND idx=$3",
     ).bind(serde_json::to_string(archives)?).bind(id).bind(item)
         .execute(&state.db).await?;
@@ -2725,7 +2728,7 @@ async fn persist_recovery_archives(
     archives: &[RecoveryArchive],
 ) -> AppResult<()> {
     sqlx::query(
-        "UPDATE operation_items SET journal_json=json_set(journal_json,'$.recovery_execution',json($1))
+        "UPDATE operation_items SET journal_json=jsonb_set(journal_json::jsonb,'{recovery_execution}',$1::jsonb)::text
          WHERE operation_id=$2 AND idx=$3",
     ).bind(serde_json::to_string(archives)?).bind(id).bind(item)
         .execute(&state.db).await?;
@@ -3499,7 +3502,7 @@ async fn plan_requires_queue_barrier(
         && let Some(capable) = probe_external_library_capability(state, &server).await?
     {
         sqlx::query("UPDATE immich_servers SET external_library_api_capable = $1 WHERE id = $2")
-            .bind(capable as i64)
+            .bind(capable)
             .bind(server_id)
             .execute(&state.db)
             .await?;
@@ -4385,16 +4388,17 @@ async fn bookkeeping(state: &AppState, op_id: &str, plan: &Plan) -> AppResult<()
             "INSERT INTO trash (id, root_id, path, quarantine_rel, is_folder, size, trashed_at, operation_id, asset_ids_json, server_id, file_inventory_json)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
              ON CONFLICT(id) DO UPDATE SET id=excluded.id
-             WHERE root_id=excluded.root_id AND path=excluded.path
-               AND quarantine_rel=excluded.quarantine_rel AND is_folder=excluded.is_folder
-               AND size=excluded.size AND asset_ids_json=excluded.asset_ids_json
-               AND server_id IS excluded.server_id AND file_inventory_json IS excluded.file_inventory_json",
+             WHERE trash.root_id=excluded.root_id AND trash.path=excluded.path
+               AND trash.quarantine_rel=excluded.quarantine_rel AND trash.is_folder=excluded.is_folder
+               AND trash.size=excluded.size AND trash.asset_ids_json=excluded.asset_ids_json
+               AND trash.server_id IS NOT DISTINCT FROM excluded.server_id
+               AND trash.file_inventory_json IS NOT DISTINCT FROM excluded.file_inventory_json",
         )
         .bind(&t.id)
         .bind(&t.root_id)
         .bind(&t.path)
         .bind(&t.quarantine_rel)
-        .bind(t.is_folder as i64)
+        .bind(t.is_folder)
         .bind(t.size as i64)
         .bind(&now)
         .bind(op_id)
@@ -4799,7 +4803,8 @@ mod tests {
         ] {
             sqlx::query(
                 "INSERT INTO immich_accounts (id, server_id, label, email, immich_user_id, \
-                 is_admin, api_key_enc, status, created_at) VALUES ($1, 'server-1', $2, $3, $4, 1, $5, 'ok', $6)",
+                 is_admin, api_key_enc, status, created_at) \
+                 VALUES ($1, 'server-1', $2, $3, $4, TRUE, $5, 'ok', $6)",
             )
             .bind(account_id)
             .bind(account_id)
@@ -4915,7 +4920,7 @@ mod tests {
         sqlx::query(
             "INSERT INTO immich_accounts (id, server_id, label, email, immich_user_id, \
              is_admin, api_key_enc, status, created_at) \
-             VALUES ('account-1', 'server-1', 'Admin', 'admin@example.test', 'user-1', 1, $1, 'ok', $2)",
+             VALUES ('account-1', 'server-1', 'Admin', 'admin@example.test', 'user-1', TRUE, $1, 'ok', $2)",
         )
         .bind(
             state
@@ -4937,13 +4942,13 @@ mod tests {
                 .await
                 .unwrap()
         );
-        let capable: Option<i64> = sqlx::query_scalar(
+        let capable: Option<bool> = sqlx::query_scalar(
             "SELECT external_library_api_capable FROM immich_servers WHERE id = 'server-1'",
         )
         .fetch_one(&state.db)
         .await
         .unwrap();
-        assert_eq!(capable, Some(1));
+        assert_eq!(capable, Some(true));
     }
 
     #[test]

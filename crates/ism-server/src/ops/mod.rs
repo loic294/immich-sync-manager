@@ -33,6 +33,11 @@ fn validate_key(key: &str) -> AppResult<()> {
     Ok(())
 }
 
+/// Serializes the cancel-versus-submit race of one idempotency key.
+fn key_scope(principal: &str, key: &str) -> String {
+    format!("opkey:{principal}:{key}")
+}
+
 fn required_actions(action: &OperationAction) -> Vec<(ClientAction, Option<&Location>)> {
     match action {
         OperationAction::Move { source, target, .. }
@@ -234,7 +239,11 @@ async fn submit_locked(
         }
         return insert(state, principal, &req).await;
     }
-    let mut tx = crate::db::begin_write(&state.db, "global").await?;
+    let mut tx = crate::db::begin_write(
+        &state.db,
+        &key_scope(&principal.key(), &req.idempotency_key),
+    )
+    .await?;
     let accepted = insert_in(&mut tx, principal, &req, None).await?;
     for item in &preview.items {
         if let Some(blocker) = item.blockers.first() {
@@ -287,7 +296,11 @@ async fn insert_inner(
     req: &OperationRequest,
     upload_id: Option<&str>,
 ) -> AppResult<OperationAccepted> {
-    let mut tx = crate::db::begin_write(&state.db, "global").await?;
+    let mut tx = crate::db::begin_write(
+        &state.db,
+        &key_scope(&principal.key(), &req.idempotency_key),
+    )
+    .await?;
     let accepted = insert_in(&mut tx, principal, req, upload_id).await?;
     tx.commit().await?;
     announce_queued(state, &accepted);
@@ -541,8 +554,8 @@ pub async fn list(state: &AppState, status: Option<&str>, limit: i64) -> AppResu
 
 pub async fn cancel(state: &AppState, principal: &Principal, id: &str) -> AppResult<Operation> {
     get(state, principal, id).await?;
-    let mut tx = crate::db::begin_write(&state.db, "global").await?;
-    sqlx::query("UPDATE operations SET cancel_requested = 1 WHERE id = $1")
+    let mut tx = crate::db::begin_write(&state.db, &format!("op:{id}")).await?;
+    sqlx::query("UPDATE operations SET cancel_requested = TRUE WHERE id = $1")
         .bind(id)
         .execute(&mut *tx)
         .await?;
@@ -595,7 +608,8 @@ pub async fn cancel_by_key(
     let (state, principal) = (state.clone(), principal.clone());
     tokio::spawn(async move {
         let _guard = guard;
-        let mut tx = crate::db::begin_write(&state.db, "global").await?;
+        let mut tx =
+            crate::db::begin_write(&state.db, &key_scope(&principal.key(), &key)).await?;
         let row: Option<(String, String)> = sqlx::query_as(
             "SELECT id, request_json FROM operations WHERE principal = $1 AND idempotency_key = $2",
         )
@@ -605,7 +619,8 @@ pub async fn cancel_by_key(
         .await?;
         let Some((id, stored)) = row else {
             sqlx::query(
-                "INSERT OR IGNORE INTO operation_cancellations (principal, idempotency_key, created_at) VALUES ($1, $2, $3)",
+                "INSERT INTO operation_cancellations (principal, idempotency_key, created_at) VALUES ($1, $2, $3)
+                 ON CONFLICT DO NOTHING",
             )
             .bind(principal.key())
             .bind(&key)
@@ -629,7 +644,7 @@ pub async fn cancel_by_key(
             ));
         }
         let updated = sqlx::query(
-            "UPDATE operations SET status = 'cancelled', cancel_requested = 1, finished_at = $1 WHERE id = $2 AND status = 'queued'",
+            "UPDATE operations SET status = 'cancelled', cancel_requested = TRUE, finished_at = $1 WHERE id = $2 AND status = 'queued'",
         )
         .bind(db::now())
         .bind(&id)
@@ -694,9 +709,9 @@ pub async fn record(
     event: &str,
     data: &serde_json::Value,
 ) -> AppResult<i64> {
-    let mut tx = crate::db::begin_write(&state.db, "global").await?;
+    let mut tx = crate::db::begin_write(&state.db, &format!("op-events:{operation_id}")).await?;
     let seq: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(MAX(seq), 0) + 1 FROM operation_events WHERE operation_id = $1",
+        "SELECT COALESCE(MAX(seq), 0)::bigint + 1 FROM operation_events WHERE operation_id = $1",
     )
     .bind(operation_id)
     .fetch_one(&mut *tx)
@@ -733,7 +748,7 @@ pub async fn trash_list(
         String,
         String,
         String,
-        i64,
+        bool,
         i64,
         String,
         Option<String>,
@@ -752,7 +767,7 @@ pub async fn trash_list(
             |(id, root_id, path, is_folder, size, trashed_at, operation_id, ids)| TrashEntry {
                 trash_id: id,
                 location: Location { root_id, path },
-                is_folder: is_folder != 0,
+                is_folder,
                 size: size as u64,
                 trashed_at,
                 operation_id,

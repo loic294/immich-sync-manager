@@ -329,7 +329,7 @@ pub async fn peer_view(state: &AppState, id: &str) -> AppResult<PeerView> {
 pub async fn delete_peer(state: &AppState, id: &str) -> AppResult<()> {
     let _guard = state.replication_operation_lock.lock().await;
     let peer = peer_view(state, id).await?;
-    let mut tx = crate::db::begin_write(&state.db, "global").await?;
+    let mut tx = crate::db::begin_write(&state.db, &format!("peer:{id}")).await?;
     discard_finished_pending(&mut tx, "peer_id", id).await?;
     sqlx::query("DELETE FROM peers WHERE id = $1")
         .bind(id)
@@ -347,10 +347,12 @@ pub async fn delete_peer(state: &AppState, id: &str) -> AppResult<()> {
         .fetch_all(&mut *tx)
         .await?;
     for (share_id, json) in shares {
-        let ids: Vec<String> = db::json_vec(&json)
-            .into_iter()
-            .filter(|p| p != id)
-            .collect();
+        let current = db::json_vec(&json);
+        let ids: Vec<String> = current.iter().filter(|p| *p != id).cloned().collect();
+        if ids.len() == current.len() {
+            continue;
+        }
+        db::lock_scope(&mut tx, &format!("share:{share_id}")).await?;
         sqlx::query("UPDATE shares SET peer_ids_json = $1 WHERE id = $2")
             .bind(serde_json::to_string(&ids)?)
             .bind(share_id)
@@ -367,14 +369,14 @@ pub async fn delete_peer(state: &AppState, id: &str) -> AppResult<()> {
 pub async fn retry_peer(state: &AppState, id: &str) -> AppResult<()> {
     let _guard = state.replication_operation_lock.lock().await;
     peer_view(state, id).await?;
-    let pending: i64 = sqlx::query_scalar(
+    let pending: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM pending_peer_events WHERE peer_id = $1)
          OR EXISTS(SELECT 1 FROM pending_peer_ops WHERE peer_id = $1)",
     )
     .bind(id)
     .fetch_one(&state.db)
     .await?;
-    if pending != 0 {
+    if pending {
         return Err(AppError::conflict(
             "peer_operation_pending",
             "re-add the failed operation from the sync queue before retrying this peer",
@@ -466,7 +468,7 @@ pub async fn create_share(state: &AppState, input: ShareInput) -> AppResult<Shar
     let _guard = state.replication_operation_lock.lock().await;
     let (name, path) = validate_share(state, None, &input).await?;
     let id = crate::crypto::new_id("share");
-    let mut tx = crate::db::begin_write(&state.db, "global").await?;
+    let mut tx = crate::db::begin_write(&state.db, &format!("share:{id}")).await?;
     sqlx::query(
         "INSERT INTO shares (id, name, root_id, path, peer_ids_json, enabled, event_start_seq)
         VALUES ($1, $2, $3, $4, $5, $6, (SELECT COALESCE(MAX(seq), 0) FROM event_log))",
@@ -476,7 +478,7 @@ pub async fn create_share(state: &AppState, input: ShareInput) -> AppResult<Shar
     .bind(&input.location.root_id)
     .bind(&path)
     .bind(serde_json::to_string(&input.peer_ids)?)
-    .bind(input.enabled as i64)
+    .bind(input.enabled)
     .execute(&mut *tx)
     .await?;
     if input.enabled {
@@ -532,10 +534,10 @@ pub async fn update_share(state: &AppState, id: &str, input: ShareInput) -> AppR
     } else {
         Vec::new()
     };
-    let mut tx = crate::db::begin_write(&state.db, "global").await?;
+    let mut tx = crate::db::begin_write(&state.db, &format!("share:{id}")).await?;
     sqlx::query("UPDATE shares SET peer_ids_json = $1, enabled = $2 WHERE id = $3")
         .bind(serde_json::to_string(&input.peer_ids)?)
-        .bind(input.enabled as i64)
+        .bind(input.enabled)
         .bind(id)
         .execute(&mut *tx)
         .await?;
@@ -551,7 +553,7 @@ pub async fn update_share(state: &AppState, id: &str, input: ShareInput) -> AppR
 pub async fn delete_share(state: &AppState, id: &str) -> AppResult<()> {
     let _guard = state.replication_operation_lock.lock().await;
     let share = share_view(state, id).await?;
-    let mut tx = crate::db::begin_write(&state.db, "global").await?;
+    let mut tx = crate::db::begin_write(&state.db, &format!("share:{id}")).await?;
     discard_finished_pending(&mut tx, "share_id", id).await?;
     sqlx::query("DELETE FROM shares WHERE id = $1")
         .bind(id)
@@ -582,11 +584,11 @@ async fn discard_finished_pending(
         }
         _ => return Err(AppError::internal("invalid pending event scope")),
     };
-    let rows: Vec<(String, String, i64)> =
+    let rows: Vec<(String, String, bool)> =
         sqlx::query_as(sql).bind(id).fetch_all(&mut *conn).await?;
     for (operation_id, status, resolved) in rows {
         if !(matches!(status.as_str(), "failed" | "cancelled")
-            || status == "recovery_required" && resolved != 0)
+            || status == "recovery_required" && resolved)
         {
             return Err(AppError::conflict(
                 "peer_operation_pending",
@@ -892,7 +894,7 @@ pub async fn cancel_transfer(state: &AppState, id: &str) -> AppResult<()> {
 pub async fn readd_sync_operation(state: &AppState, operation_id: &str, idx: i64) -> AppResult<()> {
     super::recovery::discover(state).await?;
     let _operation_guard = state.replication_operation_lock.lock().await;
-    let operation: Option<(String, String, i64)> =
+    let operation: Option<(String, String, bool)> =
         sqlx::query_as("SELECT status, principal, recovery_resolved FROM operations WHERE id = $1")
             .bind(operation_id)
             .fetch_optional(&state.db)
@@ -901,7 +903,7 @@ pub async fn readd_sync_operation(state: &AppState, operation_id: &str, idx: i64
         return Err(AppError::not_found("sync operation not found"));
     };
     if !(matches!(status.as_str(), "failed" | "partial" | "cancelled")
-        || status == "recovery_required" && recovery_resolved != 0)
+        || status == "recovery_required" && recovery_resolved)
     {
         return Err(AppError::conflict(
             "sync_operation_not_retryable",
@@ -928,7 +930,7 @@ pub async fn readd_sync_operation(state: &AppState, operation_id: &str, idx: i64
         ));
     };
     let action = crate::ops::exec::parse_action(&action_json)?;
-    sqlx::query("INSERT OR IGNORE INTO sync_recovery (id,kind,target_id,created_at,updated_at) VALUES ($1,'operation',$2,$3,$4)")
+    sqlx::query("INSERT INTO sync_recovery (id,kind,target_id,created_at,updated_at) VALUES ($1,'operation',$2,$3,$4) ON CONFLICT DO NOTHING")
         .bind(format!("operation:{operation_id}")).bind(operation_id).bind(db::now()).bind(db::now())
         .execute(&state.db).await?;
 
@@ -986,12 +988,14 @@ pub async fn readd_sync_operation(state: &AppState, operation_id: &str, idx: i64
                     "the failed publication has no destination",
                 )
             })?;
-            let mut tx = crate::db::begin_write(&state.db, "global").await?;
+            let mut tx =
+                crate::db::begin_write(&state.db, &format!("op:{operation_id}")).await?;
             super::queue_transfer_in(&mut tx, peer_id, &share, rel, &file.sha256, file.size, &vv)
                 .await?;
             sqlx::query(
-                "INSERT OR IGNORE INTO sync_recovery_links (recovery_id,kind,target_id)
-                 SELECT $1,'transfer',id FROM transfers WHERE share_id=$2 AND rel_path=$3 AND peer_id=$4 AND status IN ('queued','running')",
+                "INSERT INTO sync_recovery_links (recovery_id,kind,target_id)
+                 SELECT $1,'transfer',id FROM transfers WHERE share_id=$2 AND rel_path=$3 AND peer_id=$4 AND status IN ('queued','running')
+                 ON CONFLICT DO NOTHING",
             ).bind(format!("operation:{operation_id}")).bind(&share.id).bind(rel).bind(peer_id)
                 .execute(&mut *tx).await?;
             sqlx::query("DELETE FROM pending_peer_ops WHERE operation_id = $1 AND idx = $2")
@@ -1002,13 +1006,14 @@ pub async fn readd_sync_operation(state: &AppState, operation_id: &str, idx: i64
             tx.commit().await?;
             state.sync_wake.notify_one();
         } else {
-            let mut tx = crate::db::begin_write(&state.db, "global").await?;
+            let mut tx =
+                crate::db::begin_write(&state.db, &format!("op:{operation_id}")).await?;
             let request = retry_request(action);
             let principal = Principal::Peer {
                 peer_id: peer_id.to_owned(),
             };
             let accepted = crate::ops::insert_in(&mut tx, &principal, &request, None).await?;
-            sqlx::query("INSERT OR IGNORE INTO sync_recovery_links (recovery_id,kind,target_id) VALUES ($1,'operation',$2)")
+            sqlx::query("INSERT INTO sync_recovery_links (recovery_id,kind,target_id) VALUES ($1,'operation',$2) ON CONFLICT DO NOTHING")
                 .bind(format!("operation:{operation_id}")).bind(&accepted.operation_id).execute(&mut *tx).await?;
             sqlx::query(
                 "UPDATE sync_recovery SET replacement_operation_id=$1
@@ -1069,13 +1074,13 @@ pub async fn readd_sync_operation(state: &AppState, operation_id: &str, idx: i64
         return Ok(());
     }
     let event: super::PeerEvent = serde_json::from_str(&event_json)?;
-    let mut tx = crate::db::begin_write(&state.db, "global").await?;
+    let mut tx = crate::db::begin_write(&state.db, &format!("op:{operation_id}")).await?;
     let principal = Principal::Peer {
         peer_id: peer_id.clone(),
     };
     let request = retry_request(action);
     let accepted = crate::ops::insert_in(&mut tx, &principal, &request, None).await?;
-    sqlx::query("INSERT OR IGNORE INTO sync_recovery_links (recovery_id,kind,target_id) VALUES ($1,'operation',$2)")
+    sqlx::query("INSERT INTO sync_recovery_links (recovery_id,kind,target_id) VALUES ($1,'operation',$2) ON CONFLICT DO NOTHING")
         .bind(format!("operation:{operation_id}")).bind(&accepted.operation_id).execute(&mut *tx).await?;
     sqlx::query(
         "UPDATE sync_recovery SET replacement_operation_id=$1
@@ -1297,9 +1302,9 @@ async fn local_conflicts_page(
          FROM conflicts c JOIN shares s ON s.id=c.share_id
          LEFT JOIN sync_recovery r ON r.kind='conflict' AND r.target_id=c.id
          WHERE (CASE WHEN $1 THEN c.status='resolved' ELSE c.status!='resolved' OR $2 END)
-         AND ($3='' OR s.name=$4) AND ($5='' OR c.rel_path=$6 OR substr(c.rel_path,1,length($7)+1)=$8 || '/')
-         AND ($9='' OR ", conflict_status_sql!(), "=?)
-         ORDER BY c.created_at DESC, c.id DESC LIMIT ? OFFSET ?",
+         AND ($3::text='' OR s.name=$4) AND ($5::text='' OR c.rel_path=$6 OR substr(c.rel_path,1,length($7::text)+1)=$8::text || '/')
+         AND ($9::text='' OR ", conflict_status_sql!(), "=$10)
+         ORDER BY c.created_at DESC, c.id DESC LIMIT $11 OFFSET $12",
     ))
     .bind(filter.resolved_only)
     .bind(include_resolved)
@@ -1369,9 +1374,9 @@ pub async fn page_conflicts(
         "SELECT s.name,c.rel_path FROM conflicts c JOIN shares s ON s.id=c.share_id
          LEFT JOIN sync_recovery r ON r.kind='conflict' AND r.target_id=c.id
          WHERE CASE WHEN $1 THEN c.status='resolved' ELSE c.status!='resolved' OR $2 END
-         AND ($3='' OR ",
+         AND ($3::text='' OR ",
         conflict_status_sql!(),
-        "=?)
+        "=$4)
          ORDER BY s.name,c.rel_path",
     ))
     .bind(filter.resolved_only)
@@ -1498,7 +1503,7 @@ async fn submit_pending(
     let principal = Principal::Admin {
         username: actor.to_owned(),
     };
-    let mut tx = crate::db::begin_write(&state.db, "global").await?;
+    let mut tx = crate::db::begin_write(&state.db, &format!("conflict:{}", c.id)).await?;
     let marked = sqlx::query(
         "UPDATE conflicts SET status = 'resolving', resolution = COALESCE(resolution, $1) WHERE id = $2 AND status IN ('open', 'resolving')",
     )
@@ -1610,7 +1615,11 @@ pub(super) async fn accept_dominating_decision(
         let Some(size) = event.data.size else {
             continue;
         };
-        let mut tx = crate::db::begin_write(&state.db, "global").await?;
+        let mut tx = crate::db::begin_write(
+            &state.db,
+            &format!("file:{}:{}", share.id, event.data.path),
+        )
+        .await?;
         let changed = sqlx::query(
             "UPDATE conflicts SET status='resolving',resolution='keep_remote',
              remote_vv_json=$1,remote_json=$2,peer_id=$3 WHERE id=$4 AND status='open' AND remote_vv_json=$5",
@@ -1931,7 +1940,11 @@ async fn resolve_reviewed_inner(
                     },
                 )
             };
-            let mut tx = state.db.begin().await?;
+            let mut tx = crate::db::begin_write(
+                &state.db,
+                &format!("file:{}:{}", c.share.id, c.rel),
+            )
+            .await?;
             let updated = sqlx::query(
                 "UPDATE conflicts SET status = 'resolved', resolution = $1, resolved_at = $2 WHERE id = $3 AND status = 'open'",
             )
@@ -2048,7 +2061,11 @@ pub async fn take_remote(state: &AppState, id: &str) -> AppResult<()> {
         });
         r.deleted = true;
         r.vv = vv.clone();
-        let mut tx = crate::db::begin_write(&state.db, "global").await?;
+        let mut tx = crate::db::begin_write(
+            &state.db,
+            &format!("file:{}:{}", c.share.id, c.rel),
+        )
+        .await?;
         resolved_in(&mut tx, id, "keep_remote").await?;
         super::put_row_in(&mut tx, &c.share.id, &c.rel, &r).await?;
         super::append_local_in(
@@ -2069,7 +2086,11 @@ pub async fn take_remote(state: &AppState, id: &str) -> AppResult<()> {
         // ISM trash) once transfers are allowed.
         let recovery_parents =
             super::inbox::publication_conflict_parents(state, &c.share, id).await?;
-        let mut tx = crate::db::begin_write(&state.db, "global").await?;
+        let mut tx = crate::db::begin_write(
+            &state.db,
+            &format!("file:{}:{}", c.share.id, c.rel),
+        )
+        .await?;
         super::queue_transfer_in(
             &mut tx,
             &c.peer_id,
@@ -2116,9 +2137,10 @@ pub async fn take_remote(state: &AppState, id: &str) -> AppResult<()> {
         };
         for parent in &recovery_parents {
             sqlx::query(
-                "INSERT OR IGNORE INTO sync_recovery_links(recovery_id,kind,target_id)
-                 SELECT r.id,'transfer',$1 FROM sync_recovery r
-                 WHERE r.kind='operation' AND r.target_id=$2",
+                "INSERT INTO sync_recovery_links(recovery_id,kind,target_id)
+                 SELECT r.id,'transfer',$1::text FROM sync_recovery r
+                 WHERE r.kind='operation' AND r.target_id=$2
+                 ON CONFLICT DO NOTHING",
             )
             .bind(replacement.as_deref())
             .bind(parent)

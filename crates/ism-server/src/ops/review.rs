@@ -102,15 +102,15 @@ async fn rows(
     let query = match after {
         Some(after) => sqlx::query_as(
             "SELECT name,sha256,size FROM folder_review_entries
-             WHERE manifest_id=$1 AND name > $2 COLLATE BINARY
-             ORDER BY name COLLATE BINARY LIMIT $3",
+             WHERE manifest_id=$1 AND name > $2
+             ORDER BY name LIMIT $3",
         )
         .bind(id)
         .bind(after)
         .bind(limit),
         None => sqlx::query_as(
             "SELECT name,sha256,size FROM folder_review_entries
-             WHERE manifest_id=$1 ORDER BY name COLLATE BINARY LIMIT $2",
+             WHERE manifest_id=$1 ORDER BY name LIMIT $2",
         )
         .bind(id)
         .bind(limit),

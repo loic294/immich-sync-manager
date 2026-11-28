@@ -156,7 +156,7 @@ impl Fixture {
             .bind(db::now()).execute(&self.state.db).await.unwrap();
         sqlx::query(
             "INSERT INTO shares(id,name,root_id,path,peer_ids_json,enabled)
-             VALUES('share-1','Synthetic share','root-1','','[\"peer-1\"]',1)",
+             VALUES('share-1','Synthetic share','root-1','','[\"peer-1\"]',TRUE)",
         )
         .execute(&self.state.db)
         .await
@@ -288,7 +288,7 @@ impl Fixture {
         .bind(db::now()).execute(&self.state.db).await.unwrap();
         sqlx::query(
             "INSERT INTO shares(id,name,root_id,path,peer_ids_json,enabled)
-             VALUES('share-1','Synthetic share','root-1','','[\"peer-1\"]',1)",
+             VALUES('share-1','Synthetic share','root-1','','[\"peer-1\"]',TRUE)",
         )
         .execute(&self.state.db)
         .await
@@ -421,9 +421,9 @@ async fn folder_resume_rejects_reopened_or_superseded_manifest_before_mutating()
         .unwrap();
         sqlx::query(
             "UPDATE pending_peer_ops SET conflict_id='cf-test',
-             vv_json=json_set(vv_json,'$.conflict_id','cf-test','$.evidence_generation',1,
-                '$.generations',json_array(json_object(
-                    'resolution','keep_both','remote',json_extract(vv_json,'$.remote'))))
+             vv_json=((vv_json::jsonb) || jsonb_build_object('conflict_id','cf-test','evidence_generation',1,
+                'generations',jsonb_build_array(jsonb_build_object(
+                    'resolution','keep_both','remote',(vv_json::jsonb)->'remote'))))::text
              WHERE operation_id='folder-restore:op-1'",
         )
         .execute(&fixture.state.db)
@@ -540,14 +540,15 @@ async fn authenticated_folder_prerequisites_resume_the_original_after_restart() 
 async fn folder_prerequisite_restarts_between_filesystem_and_atomic_finalization() {
     let mut fixture = Fixture::new(true, false).await;
     let uploads = fixture.folder_restore(false).await;
-    sqlx::query(
-        "CREATE TRIGGER fail_restore_finalization BEFORE UPDATE OF status ON uploads
-         WHEN NEW.status='committed'
-         BEGIN SELECT RAISE(ABORT,'synthetic restoration interruption'); END",
+    fail_trigger(
+        &fixture.state.db,
+        "fail_restore_finalization",
+        "uploads",
+        "UPDATE OF status",
+        Some("NEW.status='committed'"),
+        "synthetic restoration interruption",
     )
-    .execute(&fixture.state.db)
-    .await
-    .unwrap();
+    .await;
     assert!(
         recover_folder_prerequisite_upload(&fixture.state, "op-1", &uploads[0])
             .await
@@ -555,10 +556,7 @@ async fn folder_prerequisite_restarts_between_filesystem_and_atomic_finalization
     );
     let (_, _, _, evidence) = folder_parent(&fixture.state, "op-1").await.unwrap();
     assert_eq!(evidence["folder_prerequisites"][0]["done"], false);
-    sqlx::query("DROP TRIGGER fail_restore_finalization")
-        .execute(&fixture.state.db)
-        .await
-        .unwrap();
+    drop_fail_trigger(&fixture.state.db, "fail_restore_finalization", "uploads").await;
     fixture.restart().await;
     for upload in uploads {
         assert!(
@@ -929,13 +927,15 @@ async fn peer_publication_restarts_after_peer_bookkeeping_failure() {
     let mut fixture = Fixture::new(false, false).await;
     let stage = fixture.peer_upload(Some(&server)).await;
     published_asset(&server).await;
-    sqlx::query(
-        "CREATE TRIGGER fail_publication_bookkeeping BEFORE DELETE ON pending_peer_ops
-         BEGIN SELECT RAISE(ABORT,'synthetic bookkeeping interruption'); END",
+    fail_trigger(
+        &fixture.state.db,
+        "fail_publication_bookkeeping",
+        "pending_peer_ops",
+        "DELETE",
+        None,
+        "synthetic bookkeeping interruption",
     )
-    .execute(&fixture.state.db)
-    .await
-    .unwrap();
+    .await;
     assert!(recover_bookkeeping(&fixture.state, "op-1").await.is_err());
     fixture.assert_waiting().await;
     assert!(!stage.exists());
@@ -953,10 +953,7 @@ async fn peer_publication_restarts_after_peer_bookkeeping_failure() {
         .unwrap();
     assert_eq!(status, "committed");
     fixture.restart().await;
-    sqlx::query("DROP TRIGGER fail_publication_bookkeeping")
-        .execute(&fixture.state.db)
-        .await
-        .unwrap();
+    drop_fail_trigger(&fixture.state.db, "fail_publication_bookkeeping", "pending_peer_ops").await;
     assert!(recover_bookkeeping(&fixture.state, "op-1").await.unwrap());
     let pending: i64 =
         sqlx::query_scalar("SELECT count(*) FROM pending_peer_ops WHERE operation_id='op-1'")
@@ -1018,7 +1015,7 @@ async fn held_peer_publication_finishes_trusted_stage_after_restart() {
         b"synthetic photo"
     );
     let (status, asset): (String, Option<String>) = sqlx::query_as(
-        "SELECT u.status,json_extract(i.result_json,'$.asset_id') FROM uploads u
+        "SELECT u.status,(i.result_json::jsonb)->>'asset_id' FROM uploads u
              JOIN operation_items i ON i.operation_id=u.operation_id WHERE u.id='up-1'",
     )
     .fetch_one(&fixture.state.db)
@@ -1201,7 +1198,7 @@ async fn foreign_upload_owner_association_root_and_stage_are_refused() {
                     .unwrap();
             }
             "root" => {
-                sqlx::query("UPDATE uploads SET request_json=json_set(request_json,'$.target.root_id','foreign-root') WHERE id='up-1'")
+                sqlx::query("UPDATE uploads SET request_json=jsonb_set(request_json::jsonb,'{target,root_id}','\"foreign-root\"')::text WHERE id='up-1'")
                         .execute(&fixture.state.db).await.unwrap();
             }
             "stage" | "typed-stage" => {
@@ -1243,7 +1240,7 @@ async fn foreign_upload_owner_association_root_and_stage_are_refused() {
                     .unwrap();
             }
             "upload_done" => {
-                sqlx::query("UPDATE operation_items SET journal_json=json_set(journal_json,'$.upload_done','foreign-upload') WHERE operation_id='op-1'")
+                sqlx::query("UPDATE operation_items SET journal_json=jsonb_set(journal_json::jsonb,'{upload_done}','\"foreign-upload\"')::text WHERE operation_id='op-1'")
                     .execute(&fixture.state.db).await.unwrap();
             }
             "principal" => {
@@ -1304,12 +1301,12 @@ impl Fixture {
     }
 
     async fn assert_waiting(&self) {
-        let (status, resolved): (String, i64) =
+        let (status, resolved): (String, bool) =
             sqlx::query_as("SELECT status,recovery_resolved FROM operations WHERE id='op-1'")
                 .fetch_one(&self.state.db)
                 .await
                 .unwrap();
-        assert_eq!((status.as_str(), resolved), ("recovery_required", 0));
+        assert_eq!((status.as_str(), resolved), ("recovery_required", false));
     }
 
     async fn immich(&mut self, server: &MockServer) {
@@ -1326,7 +1323,7 @@ impl Fixture {
             .bind(db::now()).execute(&self.state.db).await.unwrap();
         sqlx::query(
             "INSERT INTO immich_accounts(id,server_id,label,email,immich_user_id,is_admin,api_key_enc,status,created_at)
-             VALUES('account-1','server-1','Synthetic user','synthetic@example.test','owner-1',1,$1,'ok',$2)",
+             VALUES('account-1','server-1','Synthetic user','synthetic@example.test','owner-1',TRUE,$1,'ok',$2)",
         ).bind(self.state.secrets.encrypt(registry::API_KEY_PURPOSE, "synthetic-key").unwrap())
             .bind(db::now()).execute(&self.state.db).await.unwrap();
         sqlx::query(
@@ -1402,19 +1399,25 @@ async fn admitted_servers(fixture: &Fixture) -> String {
 
 #[tokio::test]
 async fn recovery_admission_rolls_back_both_records_on_either_write_failure() {
-    for (trigger, drop_trigger) in [
+    for (name, table, when, message) in [
         (
-            "CREATE TRIGGER reject_operation BEFORE UPDATE OF admitted_server_ids_json ON operations
-             BEGIN SELECT RAISE(FAIL, 'synthetic operation failure'); END",
-            "DROP TRIGGER reject_operation",
+            "reject_operation",
+            "operations",
+            None,
+            "synthetic operation failure",
         ),
         (
-            "CREATE TRIGGER reject_barrier BEFORE UPDATE OF maintenance_json ON immich_servers
-             WHEN json_extract(NEW.maintenance_json, '$.phase')='recovery_required'
-             BEGIN SELECT RAISE(FAIL, 'synthetic barrier failure'); END",
-            "DROP TRIGGER reject_barrier",
+            "reject_barrier",
+            "immich_servers",
+            Some("(NEW.maintenance_json::jsonb)->>'phase'='recovery_required'"),
+            "synthetic barrier failure",
         ),
     ] {
+        let event = if table == "operations" {
+            "UPDATE OF admitted_server_ids_json"
+        } else {
+            "UPDATE OF maintenance_json"
+        };
         let server = MockServer::start().await;
         let mut fixture = Fixture::new(false, false).await;
         setup_unattached_recovery(&mut fixture, &server, true).await;
@@ -1422,7 +1425,7 @@ async fn recovery_admission_rolls_back_both_records_on_either_write_failure() {
             .await
             .unwrap()
             .maintenance;
-        sqlx::query(trigger).execute(&fixture.state.db).await.unwrap();
+        fail_trigger(&fixture.state.db, name, table, event, when, message).await;
         let root = files::root(&fixture.state.db, "root-1").await.unwrap();
         assert!(recovery_window(&fixture.state, "op-1", &root).await.is_err());
         assert_eq!(admitted_servers(&fixture).await, "[]");
@@ -1430,10 +1433,7 @@ async fn recovery_admission_rolls_back_both_records_on_either_write_failure() {
             registry::server(&fixture.state, "server-1").await.unwrap().maintenance,
             before
         );
-        sqlx::query(drop_trigger)
-            .execute(&fixture.state.db)
-            .await
-            .unwrap();
+        drop_fail_trigger(&fixture.state.db, name, table).await;
         recovery_window(&fixture.state, "op-1", &root).await.unwrap();
         let after = registry::server(&fixture.state, "server-1")
             .await
@@ -1470,21 +1470,24 @@ async fn failed_recovery_admission_after_pause_retries_bookkeeping_and_recovers(
         }])))
         .mount(&server)
         .await;
-    sqlx::query(
-        "CREATE TRIGGER reject_operation BEFORE UPDATE OF admitted_server_ids_json ON operations
-         BEGIN SELECT RAISE(FAIL, 'synthetic admission failure'); END",
+    fail_trigger(
+        &fixture.state.db,
+        "reject_operation",
+        "operations",
+        "UPDATE OF admitted_server_ids_json",
+        None,
+        "synthetic admission failure",
     )
-    .execute(&fixture.state.db)
-    .await
-    .unwrap();
-    sqlx::query(
-        "CREATE TRIGGER reject_blocked BEFORE UPDATE OF maintenance_json ON immich_servers
-         WHEN json_extract(NEW.maintenance_json, '$.phase')='blocked'
-         BEGIN SELECT RAISE(FAIL, 'synthetic barrier failure'); END",
+    .await;
+    fail_trigger(
+        &fixture.state.db,
+        "reject_blocked",
+        "immich_servers",
+        "UPDATE OF maintenance_json",
+        Some("(NEW.maintenance_json::jsonb)->>'phase'='blocked'"),
+        "synthetic barrier failure",
     )
-    .execute(&fixture.state.db)
-    .await
-    .unwrap();
+    .await;
     let root = files::root(&fixture.state.db, "root-1").await.unwrap();
     assert!(
         recovery_window(&fixture.state, "op-1", &root)
@@ -1502,10 +1505,7 @@ async fn failed_recovery_admission_after_pause_retries_bookkeeping_and_recovers(
     assert_eq!(admitted_servers(&fixture).await, "[]");
     assert!(fixture.base.join("photo.jpg").is_file());
     assert!(!fixture.base.join("moved/photo.jpg").exists());
-    sqlx::query("DROP TRIGGER reject_blocked")
-        .execute(&fixture.state.db)
-        .await
-        .unwrap();
+    drop_fail_trigger(&fixture.state.db, "reject_blocked", "immich_servers").await;
     tokio::time::timeout(std::time::Duration::from_secs(3), async {
         loop {
             if registry::server(&fixture.state, "server-1")
@@ -1530,10 +1530,7 @@ async fn failed_recovery_admission_after_pause_retries_bookkeeping_and_recovers(
     assert_eq!(blocked.active_ops, 0);
     assert_eq!(blocked.unresolved_recoveries, 0);
     assert_eq!(admitted_servers(&fixture).await, "[]");
-    sqlx::query("DROP TRIGGER reject_operation")
-        .execute(&fixture.state.db)
-        .await
-        .unwrap();
+    drop_fail_trigger(&fixture.state.db, "reject_operation", "operations").await;
     crate::maintenance::retry(&fixture.state, "server-1")
         .await
         .unwrap();
@@ -1569,19 +1566,14 @@ async fn failed_recovery_admission_after_pause_retries_bookkeeping_and_recovers(
 }
 
 #[tokio::test]
-async fn recovery_admission_waits_for_sqlite_writer() {
+async fn recovery_admission_waits_for_a_concurrent_server_writer() {
     let server = MockServer::start().await;
     let mut fixture = Fixture::new(false, false).await;
     setup_unattached_recovery(&mut fixture, &server, true).await;
     let root = files::root(&fixture.state.db, "root-1").await.unwrap();
-    let mut writer = fixture
-        .state
-        .db
-        .begin()
-        .await
-        .unwrap();
-    sqlx::query("INSERT INTO settings (key,value) VALUES ('synthetic-writer','held')")
-        .execute(&mut *writer)
+    let mut writer = fixture.state.db.begin().await.unwrap();
+    sqlx::query_scalar::<_, String>("SELECT id FROM immich_servers WHERE id='server-1' FOR UPDATE")
+        .fetch_one(&mut *writer)
         .await
         .unwrap();
     let state = fixture.state.clone();
@@ -2013,4 +2005,41 @@ async fn api_native_interruption_acquires_original_operation_barrier_without_chi
         .await
         .unwrap();
     assert_eq!(operations, 1);
+}
+
+async fn fail_trigger(
+    pool: &sqlx::PgPool,
+    name: &str,
+    table: &str,
+    event: &str,
+    when: Option<&str>,
+    message: &str,
+) {
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE FUNCTION {name}() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN RAISE EXCEPTION '{message}'; END $$"
+    )))
+    .execute(pool)
+    .await
+    .unwrap();
+    let when = when.map(|when| format!("WHEN ({when})")).unwrap_or_default();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE TRIGGER {name} BEFORE {event} ON {table} FOR EACH ROW {when} EXECUTE FUNCTION {name}()"
+    )))
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn drop_fail_trigger(pool: &sqlx::PgPool, name: &str, table: &str) {
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DROP TRIGGER {name} ON {table}"
+    )))
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP FUNCTION {name}()")))
+        .execute(pool)
+        .await
+        .unwrap();
 }

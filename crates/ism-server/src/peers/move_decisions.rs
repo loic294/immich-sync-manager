@@ -168,7 +168,7 @@ pub(super) async fn evidence_at(
     let peer = peers::net::peer(state, &c.peer_id).await?;
     let receipts: Vec<String> = sqlx::query_scalar(
         "SELECT event_json FROM peer_inbox WHERE peer_id=$1 AND share_name=$2
-         AND (($3 IS NULL AND status!='done') OR (origin=$4 AND origin_seq=$5)) ORDER BY seq DESC",
+         AND (($3::text IS NULL AND status!='done') OR (origin=$4::text AND origin_seq=$5::bigint)) ORDER BY seq DESC",
     )
     .bind(&c.peer_id)
     .bind(&c.share.name)
@@ -939,7 +939,7 @@ pub(super) async fn submit(
     for (_, event) in &mut decision.events {
         event.vv.increment(&state.instance_id);
     }
-    let mut tx = crate::db::begin_write(&state.db, "global").await?;
+    let mut tx = crate::db::begin_write(&state.db, &format!("conflict:{}", c.id)).await?;
     let marked = sqlx::query(
         "UPDATE conflicts SET status='resolving',resolution=$1 WHERE id=$2 AND status='open'",
     )
@@ -959,7 +959,8 @@ pub(super) async fn submit(
         .await?;
     for recovery_id in &decision.recovery_ids {
         sqlx::query(
-            "INSERT OR IGNORE INTO sync_recovery_links(recovery_id,kind,target_id) VALUES ($1,'operation',$2)",
+            "INSERT INTO sync_recovery_links(recovery_id,kind,target_id) VALUES ($1,'operation',$2)
+             ON CONFLICT DO NOTHING",
         ).bind(recovery_id).bind(format!("move-decision:{}", c.id)).execute(&mut *tx).await?;
     }
     advance_in(&mut tx, c, &mut decision).await?;
@@ -997,9 +998,10 @@ async fn advance_in(
             }
             for recovery_id in &decision.recovery_ids {
                 sqlx::query(
-                    "INSERT OR IGNORE INTO sync_recovery_links (recovery_id,kind,target_id)
-                     SELECT $1,'transfer',id FROM transfers WHERE share_id=$2 AND rel_path=$3 AND peer_id=$4
-                     AND status IN ('queued','running')",
+                    "INSERT INTO sync_recovery_links (recovery_id,kind,target_id)
+                     SELECT $1::text,'transfer',id FROM transfers WHERE share_id=$2 AND rel_path=$3 AND peer_id=$4
+                     AND status IN ('queued','running')
+                     ON CONFLICT DO NOTHING",
                 ).bind(recovery_id).bind(&c.share.id).bind(&file.path).bind(&c.peer_id)
                     .execute(&mut *tx).await?;
             }
@@ -1023,7 +1025,8 @@ async fn advance_in(
         let accepted = crate::ops::insert_in(tx, &principal, &request, None).await?;
         for recovery_id in &decision.recovery_ids {
             sqlx::query(
-                "INSERT OR IGNORE INTO sync_recovery_links (recovery_id,kind,target_id) VALUES ($1,'operation',$2)",
+                "INSERT INTO sync_recovery_links (recovery_id,kind,target_id) VALUES ($1,'operation',$2)
+                 ON CONFLICT DO NOTHING",
             ).bind(recovery_id).bind(&accepted.operation_id).execute(&mut *tx).await?;
         }
         (accepted.operation_id, "move_decision_step")
@@ -1094,7 +1097,7 @@ pub(in crate::peers) async fn finish_step(
             decision.recovery_ids.push(owner);
         }
     }
-    let mut tx = crate::db::begin_write(&state.db, "global").await?;
+    let mut tx = crate::db::begin_write(&state.db, &format!("conflict:{conflict_id}")).await?;
     let removed = sqlx::query(
         "DELETE FROM pending_peer_ops WHERE operation_id=$1 AND kind='move_decision_step'",
     )
@@ -1102,7 +1105,7 @@ pub(in crate::peers) async fn finish_step(
     .execute(&mut *tx)
     .await?;
     if removed.rows_affected() == 1 {
-        sqlx::query("INSERT OR IGNORE INTO completed_peer_bookkeeping(operation_id) VALUES ($1)")
+        sqlx::query("INSERT INTO completed_peer_bookkeeping(operation_id) VALUES ($1) ON CONFLICT DO NOTHING")
             .bind(operation_id)
             .execute(&mut *tx)
             .await?;
@@ -1115,8 +1118,8 @@ pub(in crate::peers) async fn finish_step(
                     .rel_of(source)
                     .ok_or_else(|| invalid("trash escaped the share"))?;
                 sqlx::query(
-                    "UPDATE replica_files SET deleted=1 WHERE share_id=$1
-                     AND (rel_path=$2 OR substr(rel_path,1,length($3)+1)=$4||'/')",
+                    "UPDATE replica_files SET deleted=TRUE WHERE share_id=$1
+                     AND (rel_path=$2 OR substr(rel_path,1,length($3::text)+1)=$4::text||'/')",
                 )
                 .bind(&c.share.id)
                 .bind(&rel)
@@ -1198,11 +1201,13 @@ pub(in crate::peers) async fn event_decision(
     }
     sqlx::query_scalar(
         "SELECT c.resolution FROM pending_peer_ops p JOIN conflicts c ON c.id=p.conflict_id
+         CROSS JOIN LATERAL (SELECT CASE WHEN p.vv_json IS JSON OBJECT THEN p.vv_json::jsonb END AS j) v
          WHERE p.share_id=$1 AND p.kind IN ('move_decision_step','move_decision_wait')
          AND c.status='resolving' AND (
-           (json_extract(p.vv_json,'$.event_identity[0]')=$2 AND json_extract(p.vv_json,'$.event_identity[1]')=$3)
-           OR EXISTS(SELECT 1 FROM json_each(p.vv_json,'$.lineage') l
-             WHERE json_extract(l.value,'$.origin')=$4 AND json_extract(l.value,'$.origin_seq')=$5)
+           (v.j->'event_identity'->>0=$2::text AND v.j->'event_identity'->>1=$3::bigint::text)
+           OR EXISTS(SELECT 1 FROM jsonb_array_elements(
+                 CASE WHEN jsonb_typeof(v.j->'lineage')='array' THEN v.j->'lineage' ELSE '[]'::jsonb END) l
+             WHERE l->>'origin'=$4::text AND l->>'origin_seq'=$5::bigint::text)
          ) LIMIT 1",
     )
     .bind(&share.id)
@@ -1348,11 +1353,11 @@ async fn reopen_choice(
     decision: &Decision,
     failed_operation: Option<&str>,
 ) -> AppResult<()> {
-    let mut tx = crate::db::begin_write(&state.db, "global").await?;
+    let mut tx = crate::db::begin_write(&state.db, &format!("conflict:{}", c.id)).await?;
     if let Some(operation_id) = failed_operation {
         // Failed (not recovery_required) means nothing committed, or all effects rolled back.
         let released = sqlx::query(
-            "UPDATE operations SET recovery_resolved=1 WHERE id=$1
+            "UPDATE operations SET recovery_resolved=TRUE WHERE id=$1
              AND EXISTS(SELECT 1 FROM operation_items WHERE operation_id=$2 AND status='failed')
              AND NOT EXISTS(SELECT 1 FROM operation_items WHERE operation_id=$3 AND status='recovery_required')",
         ).bind(operation_id).bind(operation_id).bind(operation_id).execute(&mut *tx).await?;
@@ -1538,7 +1543,7 @@ async fn refresh_choice(
     }
     decision.lineage = fresh.lineage.clone();
     decision.remote_evidence = Some(fresh);
-    let mut tx = crate::db::begin_write(&state.db, "global").await?;
+    let mut tx = crate::db::begin_write(&state.db, &format!("conflict:{}", c.id)).await?;
     for file in decision.files.iter().filter(|f| f.download) {
         let old_file = rebase(&file.path, &new, &old)?;
         sqlx::query(
@@ -1664,7 +1669,7 @@ async fn finish_choice(state: &AppState, id: &str, raw: &str) -> AppResult<()> {
         let busy: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM transfers WHERE share_id=$1 AND rel_path=$2
              AND NOT(status='cancelled' AND error='choice evidence changed; bytes retained'
-                 AND id IN (SELECT value FROM json_each($3))))",
+                 AND id IN (SELECT jsonb_array_elements_text($3::text::jsonb))))",
         )
         .bind(&c.share.id)
         .bind(&file.path)
@@ -1717,7 +1722,7 @@ async fn finish_choice(state: &AppState, id: &str, raw: &str) -> AppResult<()> {
     if !ready {
         return Ok(());
     }
-    let mut tx = crate::db::begin_write(&state.db, "global").await?;
+    let mut tx = crate::db::begin_write(&state.db, &format!("conflict:{id}")).await?;
     let removed = sqlx::query(
         "DELETE FROM pending_peer_ops WHERE kind='move_decision_wait' AND conflict_id=$1",
     )
@@ -1795,7 +1800,8 @@ async fn finish_choice(state: &AppState, id: &str, raw: &str) -> AppResult<()> {
         .await?;
     let receipts: Vec<String> = sqlx::query_scalar(
         "SELECT event_json FROM peer_inbox WHERE peer_id=$1 AND share_name=$2 AND status!='done'
-             AND json_extract(event_json,'$.kind') IN ('file_moved','folder_moved')",
+             AND CASE WHEN event_json IS JSON OBJECT THEN (event_json::jsonb)->>'kind' END
+                 IN ('file_moved','folder_moved')",
     )
     .bind(&c.peer_id)
     .bind(&c.share.name)
@@ -1809,16 +1815,16 @@ async fn finish_choice(state: &AppState, id: &str, raw: &str) -> AppResult<()> {
     }
     for event in &decision.lineage {
         sqlx::query(
-            "INSERT OR IGNORE INTO peer_decision_receipts(origin,origin_seq,share_name,evidence_peer_id)
-             VALUES ($1,$2,$3,$4)",
+            "INSERT INTO peer_decision_receipts(origin,origin_seq,share_name,evidence_peer_id)
+             VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING",
         ).bind(&event.origin).bind(event.origin_seq).bind(&c.share.name).bind(&c.peer_id)
             .execute(&mut *tx).await?;
         peers::inbox::done_in(&mut tx, &c.peer_id, event, false).await?;
     }
     if let Some((origin, sequence)) = &decision.event_identity {
         sqlx::query(
-            "INSERT OR IGNORE INTO peer_decision_receipts(origin,origin_seq,share_name,evidence_peer_id)
-             VALUES ($1,$2,$3,$4)",
+            "INSERT INTO peer_decision_receipts(origin,origin_seq,share_name,evidence_peer_id)
+             VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING",
         ).bind(origin).bind(sequence).bind(&c.share.name).bind(&c.peer_id).execute(&mut *tx).await?;
     }
     tx.commit().await?;
