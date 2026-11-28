@@ -115,7 +115,7 @@ async fn share_scan_yields_to_operations_and_rechecks_missing_files() {
         "an enumeration taken before the move is not evidence of deletion"
     );
     let checked: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM replica_files WHERE share_id=$1 AND rel_path LIKE 'photo-%' AND deleted=0",
+        "SELECT count(*) FROM replica_files WHERE share_id=$1 AND rel_path LIKE 'photo-%' AND NOT deleted",
     )
     .bind(&share.id)
     .fetch_one(&b.state.db)
@@ -346,7 +346,9 @@ async fn backfill_defers_pending_folder_entries_without_losing_independent_inven
     write_old(&a.shared.join("z-independent.jpg"), b"independent");
     scan(&a).await;
     let share = peers::shares(&b.state).await.unwrap().remove(0);
-    let mut tx = crate::db::begin_write(&b.state.db, "global").await.unwrap();
+    let mut tx = crate::db::begin_write(&b.state.db, &format!("share:{}", share.id))
+        .await
+        .unwrap();
     peers::request_backfill_in(
         &mut tx,
         &b.state.instance_id,
@@ -494,7 +496,7 @@ async fn operation_waiting_for_maintenance_does_not_hold_share_scans() {
     // Server two's barrier is still being prepared, so admission keeps the operation waiting.
     let mut preparing = MaintenanceState::default();
     preparing.begin_prepare();
-    sqlx::query("INSERT INTO immich_servers(id,name,url,database_url_enc,direct_writes_enabled,version,compatible,maintenance_json,created_at) VALUES('two','two','https://two.example','unused',1,'3.4.1',1,$1,$2)")
+    sqlx::query("INSERT INTO immich_servers(id,name,url,database_url_enc,direct_writes_enabled,version,compatible,maintenance_json,created_at) VALUES('two','two','https://two.example','unused',true,'3.4.1',true,$1,$2)")
         .bind(serde_json::to_string(&preparing).unwrap()).bind(crate::db::now()).execute(&b.state.db).await.unwrap();
     sqlx::query("INSERT INTO mappings(root_id,name,container_path,server_id,created_at) VALUES('other','Other',$1,'two',$2)")
         .bind(other.to_string_lossy().as_ref()).bind(crate::db::now()).execute(&b.state.db).await.unwrap();

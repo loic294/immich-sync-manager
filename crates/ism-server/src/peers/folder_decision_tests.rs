@@ -484,9 +484,16 @@ async fn interrupted_initial_restoration_conflict_is_reassociated_before_resume(
     );
     scan(&b).await;
     sqlx::query(
+        "CREATE FUNCTION test_fail_restoration_link() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN RAISE EXCEPTION 'synthetic link failure'; END $$",
+    )
+    .execute(&a.state.db)
+    .await
+    .unwrap();
+    sqlx::query(
         "CREATE TRIGGER test_fail_restoration_link BEFORE UPDATE OF conflict_id ON pending_peer_ops
-         WHEN NEW.kind='folder_restore' AND NEW.conflict_id IS NOT NULL
-         BEGIN SELECT RAISE(ABORT,'synthetic link failure'); END",
+         FOR EACH ROW WHEN (NEW.kind='folder_restore' AND NEW.conflict_id IS NOT NULL)
+         EXECUTE FUNCTION test_fail_restoration_link()",
     )
     .execute(&a.state.db)
     .await
@@ -506,18 +513,25 @@ async fn interrupted_initial_restoration_conflict_is_reassociated_before_resume(
         orphans, 0,
         "failed linking must roll back conflict creation"
     );
-    sqlx::query("DROP TRIGGER test_fail_restoration_link")
+    sqlx::query("DROP TRIGGER test_fail_restoration_link ON pending_peer_ops")
         .execute(&a.state.db)
         .await
         .unwrap();
-    sqlx::query("CREATE TABLE test_recovery_updates(id INTEGER PRIMARY KEY)")
+    sqlx::query("CREATE TABLE test_recovery_updates(id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY)")
         .execute(&a.state.db)
         .await
         .unwrap();
     sqlx::query(
+        "CREATE FUNCTION test_recovery_updates() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN INSERT INTO test_recovery_updates DEFAULT VALUES; RETURN NULL; END $$",
+    )
+    .execute(&a.state.db)
+    .await
+    .unwrap();
+    sqlx::query(
         "CREATE TRIGGER test_recovery_updates AFTER UPDATE ON sync_recovery
-         WHEN NEW.kind='operation'
-         BEGIN INSERT INTO test_recovery_updates(id) VALUES(NULL); END",
+         FOR EACH ROW WHEN (NEW.kind='operation')
+         EXECUTE FUNCTION test_recovery_updates()",
     )
     .execute(&a.state.db)
     .await
@@ -2013,7 +2027,7 @@ async fn resolved(instance: &Instance, id: &str) {
             .fetch_all(&instance.state.db)
             .await
             .unwrap();
-    let rows: Vec<(String, Option<String>, i64, String)> =
+    let rows: Vec<(String, Option<String>, bool, String)> =
         sqlx::query_as("SELECT rel_path,sha256,deleted,vv_json FROM replica_files")
             .fetch_all(&instance.state.db)
             .await
@@ -2365,8 +2379,8 @@ async fn folder_streaming_verification_rejects_changes_after_managed_planning() 
             loop {
                 let checking: bool = sqlx::query_scalar(
                     "SELECT EXISTS(SELECT 1 FROM operation_items WHERE operation_id=$1
-                     AND json_extract(progress_json,'$.steps[0].status')='running'
-                     AND json_type(journal_json,'$.execution_steps[0].CheckTree.expected')='array')",
+                     AND (progress_json::jsonb)#>>'{steps,0,status}'='running'
+                     AND jsonb_typeof((journal_json::jsonb)#>'{execution_steps,0,CheckTree,expected}')='array')",
                 )
                 .bind(&operation)
                 .fetch_one(&a.state.db)
@@ -3131,7 +3145,7 @@ async fn ancestor_decision_supersedes_intermediate_folder_removal() {
         .unwrap();
     let removed_seq: i64 = sqlx::query_scalar(
         "SELECT seq FROM event_log WHERE kind='folder_trashed'
-         AND json_extract(data_json,'$.path')='old' ORDER BY seq DESC LIMIT 1",
+         AND (data_json::jsonb)->>'path'='old' ORDER BY seq DESC LIMIT 1",
     )
     .fetch_one(&b.state.db)
     .await
@@ -3232,7 +3246,7 @@ async fn folder_returning_to_destination_supersedes_intermediate_removal() {
         .unwrap();
     let removed_seq: i64 = sqlx::query_scalar(
         "SELECT seq FROM event_log WHERE kind='folder_trashed'
-         AND json_extract(data_json,'$.path')='new' ORDER BY seq DESC LIMIT 1",
+         AND (data_json::jsonb)->>'path'='new' ORDER BY seq DESC LIMIT 1",
     )
     .fetch_one(&b.state.db)
     .await
@@ -3308,7 +3322,7 @@ async fn parent_removal_expands_decision_to_preserve_siblings() {
             .unwrap();
         let removed_seq: i64 = sqlx::query_scalar(
             "SELECT seq FROM event_log WHERE kind='folder_trashed'
-             AND json_extract(data_json,'$.path')='parent' ORDER BY seq DESC LIMIT 1",
+             AND (data_json::jsonb)->>'path'='parent' ORDER BY seq DESC LIMIT 1",
         )
         .fetch_one(&b.state.db)
         .await
@@ -3907,7 +3921,7 @@ async fn changed_peer_folder_choice_refreshes_needs_decision_without_selecting_n
         .unwrap();
     preparations(&a).await;
     let raw: String = sqlx::query_scalar(
-        "SELECT event_json FROM peer_inbox WHERE json_extract(event_json,'$.kind')='folder_moved' LIMIT 1",
+        "SELECT event_json FROM peer_inbox WHERE (event_json::jsonb)->>'kind'='folder_moved' LIMIT 1",
     ).fetch_one(&a.state.db).await.unwrap();
     let event: super::super::PeerEvent = serde_json::from_str(&raw).unwrap();
     let peer = super::super::net::peers(&a.state).await.unwrap().remove(0);

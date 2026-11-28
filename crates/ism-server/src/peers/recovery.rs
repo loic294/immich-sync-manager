@@ -3979,8 +3979,8 @@ pub(super) async fn forward_peer(state: &AppState, peer_id: &str) -> AppResult<(
         Ok(result) => {
             let generation: i64 = sqlx::query_scalar(
                 "INSERT INTO peer_recovery_state (peer_id,acceptance_generation) VALUES ($1,1)
-                 ON CONFLICT(peer_id) DO UPDATE SET acceptance_generation=acceptance_generation+1
-                 WHERE acceptance_generation<9223372036854775807
+                 ON CONFLICT(peer_id) DO UPDATE SET acceptance_generation=peer_recovery_state.acceptance_generation+1
+                 WHERE peer_recovery_state.acceptance_generation<9223372036854775807
                  RETURNING acceptance_generation",
             )
             .bind(peer_id)
@@ -4542,7 +4542,7 @@ mod policy_tests {
             .bind(url).bind(secret).bind(db::now()).execute(&state.db).await.unwrap();
         sqlx::query("INSERT INTO mappings(root_id,name,container_path,created_at) VALUES('photos','Photos',$1,$2)")
             .bind(root.to_string_lossy().as_ref()).bind(db::now()).execute(&state.db).await.unwrap();
-        sqlx::query("INSERT INTO shares(id,name,root_id,path,peer_ids_json,enabled) VALUES('share','Photos','photos','','[\"peer\"]',1)")
+        sqlx::query("INSERT INTO shares(id,name,root_id,path,peer_ids_json,enabled) VALUES('share','Photos','photos','','[\"peer\"]',true)")
             .execute(&state.db).await.unwrap();
         let request = CreateUpload {
             idempotency_key: Some("peer-transfer:transfer".into()),
@@ -4611,10 +4611,10 @@ mod policy_tests {
                 sqlx::query("INSERT INTO operations(id,idempotency_key,principal,source,request_json,status,created_at,finished_at) VALUES('delete','delete','admin','admin',$1,'completed','2025-01-03T00:00:00.000Z','2025-01-03T00:00:02.000Z')")
                     .bind(trash_request.to_string()).execute(&state.db).await.unwrap();
                 let inventory = serde_json::json!([{"name":"photo.jpg","sha256":sha}]);
-                sqlx::query("INSERT INTO trash(id,root_id,path,quarantine_rel,is_folder,size,trashed_at,operation_id,file_inventory_json) VALUES('trash_test','photos','album/photo.jpg','.ism-trash/trash_test',0,12,'2025-01-03T00:00:00.000Z','delete',$1)")
+                sqlx::query("INSERT INTO trash(id,root_id,path,quarantine_rel,is_folder,size,trashed_at,operation_id,file_inventory_json) VALUES('trash_test','photos','album/photo.jpg','.ism-trash/trash_test',false,12,'2025-01-03T00:00:00.000Z','delete',$1)")
                     .bind(inventory.to_string()).execute(&state.db).await.unwrap();
                 if existing == ExistingDestination::AmbiguousTrash {
-                    sqlx::query("INSERT INTO trash(id,root_id,path,quarantine_rel,is_folder,size,trashed_at,operation_id,file_inventory_json) VALUES('trash_other','photos','album/photo.jpg','.ism-trash/trash_other',0,12,'2025-01-03T00:00:01.000Z','delete',$1)")
+                    sqlx::query("INSERT INTO trash(id,root_id,path,quarantine_rel,is_folder,size,trashed_at,operation_id,file_inventory_json) VALUES('trash_other','photos','album/photo.jpg','.ism-trash/trash_other',false,12,'2025-01-03T00:00:01.000Z','delete',$1)")
                         .bind(inventory.to_string()).execute(&state.db).await.unwrap();
                 }
                 let mut version = VersionVector::default();
@@ -5095,14 +5095,21 @@ mod policy_tests {
             .execute(&state.db)
             .await
             .unwrap();
+        sqlx::query(
+            "CREATE FUNCTION reject_startup_reset() RETURNS trigger LANGUAGE plpgsql AS
+             $$ BEGIN RAISE EXCEPTION 'injected startup error'; END $$",
+        )
+        .execute(&state.db)
+        .await
+        .unwrap();
         sqlx::query(if block_local {
             "CREATE TRIGGER reject_startup_reset BEFORE UPDATE ON sync_recovery
-             WHEN OLD.state='fixing' AND NEW.state='queued'
-             BEGIN SELECT RAISE(FAIL,'injected startup error'); END"
+             FOR EACH ROW WHEN (OLD.state='fixing' AND NEW.state='queued')
+             EXECUTE FUNCTION reject_startup_reset()"
         } else {
             "CREATE TRIGGER reject_startup_reset BEFORE UPDATE ON outgoing_recovery_requests
-             WHEN OLD.state='forwarding' AND NEW.state='queued'
-             BEGIN SELECT RAISE(FAIL,'injected startup error'); END"
+             FOR EACH ROW WHEN (OLD.state='forwarding' AND NEW.state='queued')
+             EXECUTE FUNCTION reject_startup_reset()"
         })
         .execute(&state.db)
         .await
@@ -5126,10 +5133,14 @@ mod policy_tests {
             }
         })
         .await;
-        sqlx::query("DROP TRIGGER reject_startup_reset")
-            .execute(&state.db)
-            .await
-            .unwrap();
+        sqlx::query(if block_local {
+            "DROP TRIGGER reject_startup_reset ON sync_recovery"
+        } else {
+            "DROP TRIGGER reject_startup_reset ON outgoing_recovery_requests"
+        })
+        .execute(&state.db)
+        .await
+        .unwrap();
         let recovered = tokio::time::timeout(Duration::from_secs(3), async {
             loop {
                 let query = if block_local {
@@ -5218,15 +5229,22 @@ mod policy_tests {
         )
         .await
         .unwrap();
-        sqlx::query("INSERT INTO shares(id,name,root_id,path,peer_ids_json,enabled) VALUES('share','Share','root','','[]',1)")
+        sqlx::query("INSERT INTO shares(id,name,root_id,path,peer_ids_json,enabled) VALUES('share','Share','root','','[]',true)")
             .execute(&state.db).await.unwrap();
         sqlx::query("CREATE TABLE test_recovery_writes(id TEXT NOT NULL)")
             .execute(&state.db)
             .await
             .unwrap();
         sqlx::query(
+            "CREATE FUNCTION test_recovery_writes() RETURNS trigger LANGUAGE plpgsql AS
+             $$ BEGIN INSERT INTO test_recovery_writes(id) VALUES(NEW.id); RETURN NULL; END $$",
+        )
+        .execute(&state.db)
+        .await
+        .unwrap();
+        sqlx::query(
             "CREATE TRIGGER test_recovery_writes AFTER UPDATE ON sync_recovery
-             BEGIN INSERT INTO test_recovery_writes(id) VALUES(NEW.id); END",
+             FOR EACH ROW EXECUTE FUNCTION test_recovery_writes()",
         )
         .execute(&state.db)
         .await
@@ -5279,7 +5297,7 @@ mod policy_tests {
         )
         .await
         .unwrap();
-        sqlx::query("INSERT INTO shares(id,name,root_id,path,peer_ids_json,enabled) VALUES('share','Share','root','','[]',1)")
+        sqlx::query("INSERT INTO shares(id,name,root_id,path,peer_ids_json,enabled) VALUES('share','Share','root','','[]',true)")
             .execute(&state.db).await.unwrap();
         let expired =
             (chrono::Utc::now() - AWAITING_COMPLETION_RECHECK - chrono::Duration::seconds(1))
@@ -5561,7 +5579,7 @@ mod policy_tests {
         .unwrap();
         sqlx::query("INSERT INTO peers(id,name,url,instance_id,secret_enc,status,created_at) VALUES('peer-a','A','https://a.example','a','secret','online',$1)")
             .bind(db::now()).execute(&state.db).await.unwrap();
-        sqlx::query("INSERT INTO shares(id,name,root_id,path,peer_ids_json,enabled) VALUES('share','Share','root','','[]',1)")
+        sqlx::query("INSERT INTO shares(id,name,root_id,path,peer_ids_json,enabled) VALUES('share','Share','root','','[]',true)")
             .execute(&state.db).await.unwrap();
         sqlx::query("INSERT INTO operations(id,idempotency_key,principal,source,request_json,status,created_at) VALUES('event','event','admin:test','test','{}','failed',$1)")
             .bind(db::now()).execute(&state.db).await.unwrap();
@@ -5647,7 +5665,7 @@ mod policy_tests {
                 .await
                 .unwrap();
         if replacement && independent.is_ok() {
-            let operation: (String, i64) = sqlx::query_as(
+            let operation: (String, bool) = sqlx::query_as(
                 "SELECT status,recovery_resolved FROM operations WHERE id='complete'",
             )
             .fetch_one(&state.db)
@@ -5659,7 +5677,7 @@ mod policy_tests {
             .fetch_one(&state.db)
             .await
             .unwrap();
-            assert_eq!(operation, ("completed".into(), 1));
+            assert_eq!(operation, ("completed".into(), true));
             assert_eq!(item, "done");
         }
         worker.abort();
@@ -5831,17 +5849,24 @@ mod policy_tests {
             .bind(db::now())
             .execute(&state.db).await.unwrap();
         sqlx::query(
+            "CREATE FUNCTION reject_forward() RETURNS trigger LANGUAGE plpgsql AS
+             $$ BEGIN RAISE EXCEPTION 'injected forward error'; END $$",
+        )
+        .execute(&state.db)
+        .await
+        .unwrap();
+        sqlx::query(
             "CREATE TRIGGER reject_forward_result BEFORE UPDATE ON outgoing_recovery_requests
-             WHEN OLD.state='forwarding' AND NEW.state='waiting'
-             BEGIN SELECT RAISE(FAIL,'injected finalization error'); END",
+             FOR EACH ROW WHEN (OLD.state='forwarding' AND NEW.state='waiting')
+             EXECUTE FUNCTION reject_forward()",
         )
         .execute(&state.db)
         .await
         .unwrap();
         sqlx::query(
             "CREATE TRIGGER reject_forward_reset BEFORE UPDATE ON outgoing_recovery_requests
-             WHEN OLD.state='forwarding' AND NEW.state='queued'
-             BEGIN SELECT RAISE(FAIL,'injected reset error'); END",
+             FOR EACH ROW WHEN (OLD.state='forwarding' AND NEW.state='queued')
+             EXECUTE FUNCTION reject_forward()",
         )
         .execute(&state.db)
         .await
@@ -5865,7 +5890,9 @@ mod policy_tests {
         })
         .await
         .expect("forward finalization did not fail");
-        let lock = crate::db::begin_write(&state.db, "global").await.unwrap();
+        let lock = crate::db::begin_write(&state.db, "forward-recovery:peer")
+            .await
+            .unwrap();
         assert!(
             tokio::time::timeout(Duration::from_millis(1500), requests.recv())
                 .await
@@ -5873,11 +5900,11 @@ mod policy_tests {
             "the pending claim was forwarded twice"
         );
         lock.commit().await.unwrap();
-        sqlx::query("DROP TRIGGER reject_forward_result")
+        sqlx::query("DROP TRIGGER reject_forward_result ON outgoing_recovery_requests")
             .execute(&state.db)
             .await
             .unwrap();
-        sqlx::query("DROP TRIGGER reject_forward_reset")
+        sqlx::query("DROP TRIGGER reject_forward_reset ON outgoing_recovery_requests")
             .execute(&state.db)
             .await
             .unwrap();
@@ -6379,17 +6406,24 @@ mod policy_tests {
         .await
         .unwrap();
         sqlx::query(
+            "CREATE FUNCTION reject_update() RETURNS trigger LANGUAGE plpgsql AS
+             $$ BEGIN RAISE EXCEPTION 'injected recovery error'; END $$",
+        )
+        .execute(&state.db)
+        .await
+        .unwrap();
+        sqlx::query(
             "CREATE TRIGGER reject_worker_result BEFORE UPDATE ON sync_recovery
-             WHEN OLD.id='conflict:missing' AND OLD.state='fixing' AND NEW.code='internal'
-             BEGIN SELECT RAISE(FAIL,'injected finalization error'); END",
+             FOR EACH ROW WHEN (OLD.id='conflict:missing' AND OLD.state='fixing' AND NEW.code='internal')
+             EXECUTE FUNCTION reject_update()",
         )
         .execute(&state.db)
         .await
         .unwrap();
         sqlx::query(
             "CREATE TRIGGER reject_interrupted_reset BEFORE UPDATE ON sync_recovery
-             WHEN NEW.code='recovery_worker_interrupted'
-             BEGIN SELECT RAISE(FAIL,'injected reset error'); END",
+             FOR EACH ROW WHEN (NEW.code='recovery_worker_interrupted')
+             EXECUTE FUNCTION reject_update()",
         )
         .execute(&state.db)
         .await
@@ -6412,7 +6446,7 @@ mod policy_tests {
         .await
         .expect("worker was not claimed");
         tokio::time::sleep(Duration::from_millis(150)).await;
-        sqlx::query("DROP TRIGGER reject_interrupted_reset")
+        sqlx::query("DROP TRIGGER reject_interrupted_reset ON sync_recovery")
             .execute(&state.db)
             .await
             .unwrap();
@@ -6436,7 +6470,7 @@ mod policy_tests {
             result.is_ok(),
             "an interrupted worker remained stuck fixing"
         );
-        sqlx::query("DROP TRIGGER reject_worker_result")
+        sqlx::query("DROP TRIGGER reject_worker_result ON sync_recovery")
             .execute(&state.db)
             .await
             .unwrap();

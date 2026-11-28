@@ -48,7 +48,7 @@ async fn remote_attention_is_signed_scoped_minimal_and_authoritative_per_peer() 
         .unwrap();
     sqlx::query(
         "INSERT INTO immich_servers(id,name,url,compatible,maintenance_json,created_at)
-         VALUES ('private-server','Private server','https://private.example',0,'not-json',$1)",
+         VALUES ('private-server','Private server','https://private.example',false,'not-json',$1)",
     )
     .bind(crate::db::now())
     .execute(&a.state.db)
@@ -64,7 +64,7 @@ async fn remote_attention_is_signed_scoped_minimal_and_authoritative_per_peer() 
     .unwrap();
     sqlx::query(
         "INSERT INTO shares(id,name,root_id,path,peer_ids_json,enabled)
-         VALUES ('private-share','Private share','private-root','','[]',1)",
+         VALUES ('private-share','Private share','private-root','','[]',true)",
     )
     .execute(&a.state.db)
     .await
@@ -166,8 +166,8 @@ async fn remote_attention_is_signed_scoped_minimal_and_authoritative_per_peer() 
             "UPDATE shares SET root_id='photos' WHERE name='Family'",
         ),
         (
-            "UPDATE shares SET enabled=0 WHERE name='Family'",
-            "UPDATE shares SET enabled=1 WHERE name='Family'",
+            "UPDATE shares SET enabled=false WHERE name='Family'",
+            "UPDATE shares SET enabled=true WHERE name='Family'",
         ),
     ] {
         let original_secret: String = sqlx::query_scalar("SELECT secret_enc FROM peers WHERE id=$1")
@@ -316,7 +316,7 @@ async fn remote_attention_operation_wait_counts_only_authorized_queued_work_for_
     );
     sqlx::query(
         "INSERT INTO shares(id,name,root_id,path,peer_ids_json,enabled)
-         SELECT 'private-share','Private share',root_id,'private-example','[]',1
+         SELECT 'private-share','Private share',root_id,'private-example','[]',true
          FROM shares WHERE id=$1",
     )
     .bind(&share)
