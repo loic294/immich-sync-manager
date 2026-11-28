@@ -640,7 +640,7 @@ async fn interrupted_initial_restoration_conflict_is_reassociated_before_resume(
     .await
     .unwrap();
     sqlx::query(
-        "UPDATE pending_peer_ops SET conflict_id=NULL,vv_json=json_remove(vv_json,'$.conflict_id')
+        "UPDATE pending_peer_ops SET conflict_id=NULL,vv_json=((vv_json::jsonb)-'conflict_id')::text
          WHERE kind='folder_restore' AND conflict_id=$1",
     )
     .bind(&conflict)
@@ -1836,7 +1836,7 @@ async fn linked_restore(
     };
     sqlx::query(
         "INSERT INTO immich_servers(id,name,url,database_url_enc,compatible,external_library_move_mode,maintenance_json,created_at)
-         VALUES('server-1','Synthetic Immich',$1,$2,1,'api_only',$3,$4)",
+         VALUES('server-1','Synthetic Immich',$1,$2,true,'api_only',$3,$4)",
     ).bind(server.uri())
         .bind(instance.state.secrets.encrypt(crate::immich::registry::DATABASE_URL_PURPOSE,
             database_url.unwrap_or("postgres://test:test@db.example/immich")).unwrap())
@@ -1844,7 +1844,7 @@ async fn linked_restore(
         .bind(crate::db::now()).execute(&instance.state.db).await.unwrap();
     sqlx::query(
         "INSERT INTO immich_accounts(id,server_id,label,email,immich_user_id,is_admin,api_key_enc,status,created_at)
-         VALUES('account-1','server-1','Synthetic user','synthetic@account.example','owner-1',1,$1,'ok',$2)",
+         VALUES('account-1','server-1','Synthetic user','synthetic@account.example','owner-1',true,$1,'ok',$2)",
     ).bind(instance.state.secrets.encrypt(crate::immich::registry::API_KEY_PURPOSE, "synthetic-key").unwrap())
         .bind(crate::db::now()).execute(&instance.state.db).await.unwrap();
     sqlx::query(
@@ -2256,7 +2256,7 @@ async fn folder_keep_remote_reopens_for_changed_reviewed_contents() {
 
 #[tokio::test]
 async fn folder_keep_remote_rejects_legacy_or_incomplete_queued_evidence() {
-    for field in ["$.reviewed_trees", "$.reviewed_trees.\"shared/old\""] {
+    for field in [vec!["reviewed_trees"], vec!["reviewed_trees", "shared/old"]] {
         let (a, _b, id) = setup(true, false).await;
         admin::resolve(&a.state, "admin", &id, ConflictResolution::KeepRemote)
             .await
@@ -2268,7 +2268,8 @@ async fn folder_keep_remote_rejects_legacy_or_incomplete_queued_evidence() {
         .await
         .unwrap();
         sqlx::query(
-            "UPDATE pending_peer_ops SET vv_json=json_remove(vv_json,$1) WHERE operation_id=$2",
+            "UPDATE pending_peer_ops SET vv_json=((vv_json::jsonb) #- $1::text[])::text
+             WHERE operation_id=$2",
         )
         .bind(field)
         .bind(&operation)
