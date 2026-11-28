@@ -61,7 +61,7 @@ async fn conflict_http_filters_preserve_include_resolved_and_support_resolved_on
     h.map_root().await;
     sqlx::query(
         "INSERT INTO shares(id,name,root_id,path,peer_ids_json,enabled)
-         VALUES ('share','Archive','photos','','[]',1)",
+         VALUES ('share','Archive','photos','','[]',TRUE)",
     )
     .execute(&h.state.db)
     .await
@@ -381,7 +381,7 @@ async fn attention_covers_standalone_local_conditions_and_clears_resolved_source
     };
     sqlx::query(
         "INSERT INTO immich_servers(id,name,url,compatible,maintenance_json,created_at)
-         VALUES ('server','Example','https://immich.example',0,$1,$2)",
+         VALUES ('server','Example','https://immich.example',FALSE,$1,$2)",
     )
     .bind(serde_json::to_string(&maintenance).unwrap())
     .bind(crate::db::now())
@@ -390,12 +390,12 @@ async fn attention_covers_standalone_local_conditions_and_clears_resolved_source
     .unwrap();
     sqlx::query(
         "INSERT INTO shares(id,name,root_id,path,peer_ids_json,enabled)
-         VALUES ('share','Archive','photos','','[]',1)",
+         VALUES ('share','Archive','photos','','[]',TRUE)",
     )
     .execute(&h.state.db)
     .await
     .unwrap();
-    sqlx::query("INSERT INTO watch_status(root_id,paused,last_pass_at) VALUES ('photos',1,$1)")
+    sqlx::query("INSERT INTO watch_status(root_id,paused,last_pass_at) VALUES ('photos',TRUE,$1)")
         .bind(crate::db::now())
         .execute(&h.state.db)
         .await
@@ -498,12 +498,12 @@ async fn attention_covers_standalone_local_conditions_and_clears_resolved_source
         .unwrap();
     assert_eq!(failed_scan["count"], 0);
     assert_eq!(failed_scan["blocks_work"], false);
-    sqlx::query("UPDATE immich_servers SET compatible=1,maintenance_json=$1")
+    sqlx::query("UPDATE immich_servers SET compatible=TRUE,maintenance_json=$1")
         .bind(serde_json::to_string(&ism_core::maintenance::MaintenanceState::default()).unwrap())
         .execute(&h.state.db)
         .await
         .unwrap();
-    sqlx::query("UPDATE watch_status SET paused=0")
+    sqlx::query("UPDATE watch_status SET paused=FALSE")
         .execute(&h.state.db)
         .await
         .unwrap();
@@ -722,7 +722,7 @@ async fn attention_rechecks_override_expiry_allowed_hours_and_retry_eligibility(
     .unwrap();
     sqlx::query(
         "INSERT INTO shares(id,name,root_id,path,peer_ids_json,enabled)
-         VALUES ('share','Archive','photos','','[]',1)",
+         VALUES ('share','Archive','photos','','[]',TRUE)",
     )
     .execute(&h.state.db)
     .await
@@ -849,9 +849,9 @@ async fn attention_requires_admin_and_distinguishes_recovery_from_historical_fai
             "recovery",
             "recovery_required",
             Some("2026-01-01T00:01:00Z"),
-            0,
+            false,
         ),
-        ("failure", "failed", None, 0),
+        ("failure", "failed", None, false),
     ] {
         sqlx::query(
             "INSERT INTO operations
@@ -940,7 +940,7 @@ async fn attention_reports_queue_scope_and_invalid_schedule_without_guessing_sta
     }
     sqlx::query(
         "INSERT INTO shares(id,name,root_id,path,peer_ids_json,enabled)
-         VALUES ('share','Archive','photos','','[]',1)",
+         VALUES ('share','Archive','photos','','[]',TRUE)",
     )
     .execute(&h.state.db)
     .await
@@ -1502,7 +1502,7 @@ async fn retained_peer_failures_are_grouped_and_scoped_to_pending_work() {
     .unwrap();
     sqlx::query(
         "INSERT INTO shares(id,name,root_id,path,peer_ids_json,enabled)
-         VALUES ('share','Archive','photos','','[\"peer\"]',1)",
+         VALUES ('share','Archive','photos','','[\"peer\"]',TRUE)",
     )
     .execute(&h.state.db)
     .await
@@ -1698,7 +1698,7 @@ async fn unsaved_transfer_outcome_remains_visible_until_the_running_row_changes(
     .unwrap();
     sqlx::query(
         "INSERT INTO shares(id,name,root_id,path,peer_ids_json,enabled)
-         VALUES ('share','Archive','photos','','[\"peer\"]',1)",
+         VALUES ('share','Archive','photos','','[\"peer\"]',TRUE)",
     )
     .execute(&h.state.db)
     .await
@@ -1712,10 +1712,11 @@ async fn unsaved_transfer_outcome_remains_visible_until_the_running_row_changes(
     .execute(&h.state.db)
     .await
     .unwrap();
-    sqlx::query(
-        "CREATE TRIGGER reject_transfer_outcome BEFORE UPDATE OF status ON transfers
-         WHEN OLD.status='running'
-         BEGIN SELECT RAISE(FAIL, 'synthetic outcome write failure'); END",
+    sqlx::raw_sql(
+        "CREATE FUNCTION reject_transfer_outcome() RETURNS trigger AS $$
+         BEGIN RAISE EXCEPTION 'synthetic outcome write failure'; END $$ LANGUAGE plpgsql;
+         CREATE TRIGGER reject_transfer_outcome BEFORE UPDATE OF status ON transfers
+         FOR EACH ROW WHEN (OLD.status = 'running') EXECUTE FUNCTION reject_transfer_outcome()",
     )
     .execute(&h.state.db)
     .await
@@ -1776,7 +1777,7 @@ async fn unsaved_transfer_outcome_remains_visible_until_the_running_row_changes(
 
     worker.abort();
     let _ = worker.await;
-    sqlx::query("DROP TRIGGER reject_transfer_outcome")
+    sqlx::query("DROP TRIGGER reject_transfer_outcome ON transfers")
         .execute(&h.state.db)
         .await
         .unwrap();
@@ -1905,13 +1906,15 @@ async fn repeated_client_requests_do_not_write_token_usage_each_time() {
     let h = harness().await;
     h.map_root().await;
     let bearer = h.token(&["read"]).await;
-    sqlx::query("CREATE TABLE token_usage_writes (id INTEGER PRIMARY KEY)")
+    sqlx::query("CREATE TABLE token_usage_writes (id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY)")
         .execute(&h.state.db)
         .await
         .unwrap();
-    sqlx::query(
-        "CREATE TRIGGER count_token_usage AFTER UPDATE OF last_used_at ON client_tokens
-         BEGIN INSERT INTO token_usage_writes VALUES (NULL); END",
+    sqlx::raw_sql(
+        "CREATE FUNCTION count_token_usage() RETURNS trigger AS $$
+         BEGIN INSERT INTO token_usage_writes DEFAULT VALUES; RETURN NEW; END $$ LANGUAGE plpgsql;
+         CREATE TRIGGER count_token_usage AFTER UPDATE OF last_used_at ON client_tokens
+         FOR EACH ROW EXECUTE FUNCTION count_token_usage()",
     )
     .execute(&h.state.db)
     .await
@@ -2130,7 +2133,7 @@ async fn activity_pages_are_bounded_stable_and_handling_does_not_resolve_recover
     sqlx::query(
         "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 525)
          INSERT INTO operations (id, idempotency_key, principal, source, request_json, status, created_at)
-         SELECT printf('op-%05d', i), printf('key-%d',i), 'admin:admin', 'admin', '{}',
+         SELECT 'op-' || lpad(i::text, 5, '0'), 'key-' || i, 'admin:admin', 'admin', '{}',
                 CASE WHEN i = 525 THEN 'recovery_required' ELSE 'completed' END, '2026-01-01T00:00:00Z' FROM n",
     ).execute(&h.state.db).await.unwrap();
     sqlx::query(
@@ -2188,14 +2191,14 @@ async fn activity_pages_are_bounded_stable_and_handling_does_not_resolve_recover
         "{:?}",
         response.json()
     );
-    let (status, resolved, handled): (String, i64, Option<String>) = sqlx::query_as(
+    let (status, resolved, handled): (String, bool, Option<String>) = sqlx::query_as(
         "SELECT status, recovery_resolved, handled_at FROM operations WHERE id = 'op-00525'",
     )
     .fetch_one(&h.state.db)
     .await
     .unwrap();
     assert_eq!(status, "recovery_required");
-    assert_eq!(resolved, 0);
+    assert!(!resolved);
     assert!(handled.is_some());
     let attention = send(
         &h.app,
@@ -2229,7 +2232,7 @@ async fn recovery_filters_page_and_fix_only_matching_local_and_peer_issues() {
         .unwrap();
     sqlx::query("INSERT INTO peers(id,name,url,instance_id,secret_enc,status,created_at) VALUES('peer1','Remote','https://peer.example','remote',$1,'online',$2)")
         .bind(secret).bind(crate::db::now()).execute(&h.state.db).await.unwrap();
-    sqlx::query("INSERT INTO shares(id,name,root_id,path,peer_ids_json,enabled) VALUES('share1','Photos','photos','2024','[\"peer1\"]',1)")
+    sqlx::query("INSERT INTO shares(id,name,root_id,path,peer_ids_json,enabled) VALUES('share1','Photos','photos','2024','[\"peer1\"]',TRUE)")
         .execute(&h.state.db).await.unwrap();
     for (id, path) in [
         ("a", "Trips/a.jpg"),
@@ -2448,7 +2451,7 @@ async fn sync_activity_keeps_running_first_and_pages_completed_publications_sepa
     h.map_root().await;
     sqlx::query("INSERT INTO peers (id,name,url,secret_enc,status,created_at) VALUES ('peer1','Remote','https://peer.example','unused','online',$1)")
         .bind(crate::db::now()).execute(&h.state.db).await.unwrap();
-    sqlx::query("INSERT INTO shares (id,name,root_id,path,peer_ids_json,enabled) VALUES ('share1','Photos','photos','2024','[\"peer1\"]',1)")
+    sqlx::query("INSERT INTO shares (id,name,root_id,path,peer_ids_json,enabled) VALUES ('share1','Photos','photos','2024','[\"peer1\"]',TRUE)")
         .execute(&h.state.db).await.unwrap();
     for (id, status) in [
         ("a-queued", "queued"),
@@ -3005,9 +3008,11 @@ async fn cancellation_rolls_back_if_skipping_queued_items_fails() {
     .await;
     assert_eq!(accepted.status, StatusCode::ACCEPTED);
     let id = accepted.json()["operation_id"].as_str().unwrap().to_owned();
-    sqlx::query(
-        "CREATE TRIGGER fail_cancel_skip BEFORE UPDATE OF status ON operation_items
-         WHEN NEW.status = 'skipped' BEGIN SELECT RAISE(FAIL, 'test failure'); END",
+    sqlx::raw_sql(
+        "CREATE FUNCTION fail_cancel_skip() RETURNS trigger AS $$
+         BEGIN RAISE EXCEPTION 'test failure'; END $$ LANGUAGE plpgsql;
+         CREATE TRIGGER fail_cancel_skip BEFORE UPDATE OF status ON operation_items
+         FOR EACH ROW WHEN (NEW.status = 'skipped') EXECUTE FUNCTION fail_cancel_skip()",
     )
     .execute(&h.state.db)
     .await
@@ -3023,7 +3028,7 @@ async fn cancellation_rolls_back_if_skipping_queued_items_fails() {
     )
     .await;
     assert_eq!(response.status, StatusCode::INTERNAL_SERVER_ERROR);
-    let state: (String, i64, String) = sqlx::query_as(
+    let state: (String, bool, String) = sqlx::query_as(
         "SELECT o.status, o.cancel_requested, i.status FROM operations o
          JOIN operation_items i ON i.operation_id = o.id WHERE o.id = $1",
     )
@@ -3031,7 +3036,7 @@ async fn cancellation_rolls_back_if_skipping_queued_items_fails() {
     .fetch_one(&h.state.db)
     .await
     .unwrap();
-    assert_eq!(state, ("queued".into(), 0, "pending".into()));
+    assert_eq!(state, ("queued".into(), false, "pending".into()));
 }
 
 #[tokio::test]
@@ -3074,12 +3079,12 @@ async fn cancellation_by_key_does_not_claim_a_running_operation_was_cancelled() 
     .await;
     assert_eq!(response.status, StatusCode::OK);
     assert_eq!(response.json()["operation"]["status"], "running");
-    let flag: i64 = sqlx::query_scalar("SELECT cancel_requested FROM operations WHERE id = $1")
+    let flag: bool = sqlx::query_scalar("SELECT cancel_requested FROM operations WHERE id = $1")
         .bind(&id)
         .fetch_one(&h.state.db)
         .await
         .unwrap();
-    assert_eq!(flag, 0);
+    assert!(!flag);
 }
 
 impl Harness {
@@ -3346,7 +3351,7 @@ async fn an_empty_library_folder_does_not_require_immich_queue_access() {
     let h = harness().await;
     h.map_root().await;
     // Empty folders do not change Immich assets or require a queue pause.
-    sqlx::query("INSERT INTO immich_servers (id, name, url, database_url_enc, direct_writes_enabled, version, compatible, maintenance_json, created_at) VALUES ('server', 'Example', 'https://immich.example', 'encrypted', 1, '3.4.1', 1, $1, $2)")
+    sqlx::query("INSERT INTO immich_servers (id, name, url, database_url_enc, direct_writes_enabled, version, compatible, maintenance_json, created_at) VALUES ('server', 'Example', 'https://immich.example', 'encrypted', TRUE, '3.4.1', TRUE, $1, $2)")
         .bind(serde_json::to_string(&ism_core::maintenance::MaintenanceState::default()).unwrap())
         .bind(crate::db::now())
         .execute(&h.state.db)
@@ -3400,7 +3405,7 @@ async fn a_move_into_an_immich_library_schedules_an_import_scan() {
         .execute(&h.state.db)
         .await
         .unwrap();
-    sqlx::query("UPDATE immich_servers SET direct_writes_enabled = 1, database_url_enc = 'unused' WHERE id = 's1'")
+    sqlx::query("UPDATE immich_servers SET direct_writes_enabled = TRUE, database_url_enc = 'unused' WHERE id = 's1'")
         .execute(&h.state.db)
         .await
         .unwrap();
@@ -3559,7 +3564,7 @@ async fn ila_trash_requires_asset_identity_and_rejects_legacy_retry() {
     assert_eq!(retry.status, StatusCode::CONFLICT);
     assert_eq!(retry.json()["error"]["code"], "idempotency_key_conflict");
 
-    sqlx::query("INSERT INTO immich_servers (id, name, url, direct_writes_enabled, maintenance_json, created_at) VALUES ('server', 'Example', 'https://immich.example', 0, $1, $2)")
+    sqlx::query("INSERT INTO immich_servers (id, name, url, direct_writes_enabled, maintenance_json, created_at) VALUES ('server', 'Example', 'https://immich.example', FALSE, $1, $2)")
         .bind(serde_json::to_string(&ism_core::maintenance::MaintenanceState::default()).unwrap())
         .bind(crate::db::now())
         .execute(&h.state.db)
@@ -3719,16 +3724,29 @@ async fn operation_retries_reject_changed_requests_and_share_one_submission() {
 }
 
 #[tokio::test]
-async fn operation_submission_and_key_cancellation_wait_for_sqlite_writer() {
+async fn operation_submission_and_key_cancellation_wait_only_for_their_own_key() {
     let h = harness().await;
-    let mut writer = h.state.db.begin().await.unwrap();
-    sqlx::query("INSERT INTO settings (key, value) VALUES ('test-writer', 'held')")
-        .execute(&mut *writer)
-        .await
-        .unwrap();
     let principal = crate::auth::Principal::Admin {
         username: "admin".into(),
     };
+    let mut writer = h.state.db.begin().await.unwrap();
+    for key in ["writer-test", "cancel-writer-test"] {
+        crate::db::lock_scope(&mut writer, &format!("opkey:{}:{key}", principal.key()))
+            .await
+            .unwrap();
+    }
+    let unrelated: ism_core::dto::OperationRequest = serde_json::from_value(json!({
+        "idempotency_key": "unrelated-test",
+        "actions": [{ "kind": "create_folder", "target": { "root_id": "photos", "path": "2024/other" } }]
+    }))
+    .unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        crate::ops::insert(&h.state, &principal, &unrelated),
+    )
+    .await
+    .expect("a submission with another key must not wait for the held key")
+    .unwrap();
     let request: ism_core::dto::OperationRequest = serde_json::from_value(json!({
         "idempotency_key": "writer-test",
         "actions": [{ "kind": "create_folder", "target": { "root_id": "photos", "path": "2024/new" } }]
@@ -3757,13 +3775,13 @@ async fn operation_submission_and_key_cancellation_wait_for_sqlite_writer() {
         tokio::time::timeout(Duration::from_millis(250), &mut submission)
             .await
             .is_err(),
-        "submission must wait for the other writer rather than fail"
+        "submission must wait for its key rather than fail"
     );
     assert!(
         tokio::time::timeout(Duration::from_millis(250), &mut cancellation)
             .await
             .is_err(),
-        "cancellation must wait for the other writer rather than fail"
+        "cancellation must wait for its key rather than fail"
     );
     writer.commit().await.unwrap();
     submission.await.unwrap().unwrap();
@@ -5013,8 +5031,11 @@ async fn bookkeeping_failure_is_reported_as_recovery_required() {
     let h = harness().await;
     h.map_root().await;
     std::fs::write(h.root.join("2024/a.jpg"), b"original").unwrap();
-    sqlx::query(
-        "CREATE TRIGGER reject_trash BEFORE INSERT ON trash BEGIN SELECT RAISE(FAIL, 'test failure'); END",
+    sqlx::raw_sql(
+        "CREATE FUNCTION reject_trash() RETURNS trigger AS $$
+         BEGIN RAISE EXCEPTION 'test failure'; END $$ LANGUAGE plpgsql;
+         CREATE TRIGGER reject_trash BEFORE INSERT ON trash
+         FOR EACH ROW EXECUTE FUNCTION reject_trash()",
     )
     .execute(&h.state.db)
     .await
@@ -5415,7 +5436,7 @@ async fn an_upload_gets_its_asset_id_after_the_scoped_scan_fallback() {
         .await
         .unwrap();
     // Exercise scan-based publication with the fork's scoped-scan capability verified.
-    sqlx::query("UPDATE immich_servers SET direct_writes_enabled = 1, database_url_enc = 'unused', external_library_move_mode = 'db_only', external_library_api_capable = 1 WHERE id = 's1'")
+    sqlx::query("UPDATE immich_servers SET direct_writes_enabled = TRUE, database_url_enc = 'unused', external_library_move_mode = 'db_only', external_library_api_capable = TRUE WHERE id = 's1'")
         .execute(&h.state.db)
         .await
         .unwrap();
@@ -5523,7 +5544,7 @@ async fn an_upload_immich_cannot_import_is_not_announced_to_it() {
         .execute(&h.state.db)
         .await
         .unwrap();
-    sqlx::query("UPDATE immich_servers SET direct_writes_enabled = 1, database_url_enc = 'unused', external_library_move_mode = 'api_only', external_library_api_capable = 1 WHERE id = 's1'")
+    sqlx::query("UPDATE immich_servers SET direct_writes_enabled = TRUE, database_url_enc = 'unused', external_library_move_mode = 'api_only', external_library_api_capable = TRUE WHERE id = 's1'")
         .execute(&h.state.db)
         .await
         .unwrap();

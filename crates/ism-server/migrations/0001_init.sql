@@ -376,7 +376,7 @@ CREATE TABLE watch_settings (
 
 CREATE TABLE watch_snapshot (
     root_id TEXT NOT NULL REFERENCES mappings(root_id) ON DELETE CASCADE,
-    rel_path TEXT NOT NULL,
+    rel_path TEXT NOT NULL COLLATE "C",
     size BIGINT NOT NULL,
     mtime_ns BIGINT NOT NULL,
     inode BIGINT,

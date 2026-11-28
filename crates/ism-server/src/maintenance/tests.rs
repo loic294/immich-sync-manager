@@ -139,7 +139,7 @@ pub(crate) async fn fake_server(state: &AppState) -> (MockServer, FakeImmich) {
     }
     let now = crate::db::now();
     sqlx::query(
-        "INSERT INTO immich_servers (id, name, url, version, compatible, maintenance_json, created_at) VALUES ('s1', 'Home', $1, '3.4.1', 1, $2, $3)",
+        "INSERT INTO immich_servers (id, name, url, version, compatible, maintenance_json, created_at) VALUES ('s1', 'Home', $1, '3.4.1', TRUE, $2, $3)",
     )
     .bind(server.uri())
     .bind(serde_json::to_string(&MaintenanceState::default()).unwrap())
@@ -153,7 +153,7 @@ pub(crate) async fn fake_server(state: &AppState) -> (MockServer, FakeImmich) {
         .unwrap();
     sqlx::query(
         "INSERT INTO immich_accounts (id, server_id, label, email, immich_user_id, is_admin, api_key_enc, status, created_at)
-         VALUES ('a1', 's1', 'Admin', 'admin@ism.example', 'u1', 1, $1, 'ok', $2)",
+         VALUES ('a1', 's1', 'Admin', 'admin@ism.example', 'u1', TRUE, $1, 'ok', $2)",
     )
     .bind(key)
     .bind(&now)
@@ -587,33 +587,38 @@ async fn operation_recovery_resolution_is_atomic_and_idempotent() {
         .execute(&state.db)
         .await
         .unwrap();
-    sqlx::query("CREATE TRIGGER reject_resolution BEFORE UPDATE OF recovery_resolved ON operations BEGIN SELECT RAISE(FAIL, 'injected'); END")
-        .execute(&state.db)
-        .await
-        .unwrap();
+    sqlx::raw_sql(
+        "CREATE FUNCTION reject_resolution() RETURNS trigger AS $$
+         BEGIN RAISE EXCEPTION 'injected'; END $$ LANGUAGE plpgsql;
+         CREATE TRIGGER reject_resolution BEFORE UPDATE OF recovery_resolved ON operations
+           FOR EACH ROW EXECUTE FUNCTION reject_resolution()",
+    )
+    .execute(&state.db)
+    .await
+    .unwrap();
     assert!(crate::ops::resolve_recovery(&state, "op").await.is_err());
-    let resolved: i64 =
+    let resolved: bool =
         sqlx::query_scalar("SELECT recovery_resolved FROM operations WHERE id = 'op'")
             .fetch_one(&state.db)
             .await
             .unwrap();
-    assert_eq!(resolved, 0);
+    assert!(!resolved);
     let m = registry::server(&state, "s1").await.unwrap().maintenance;
     assert_eq!(m.phase, Phase::RecoveryRequired);
     assert_eq!(m.unresolved_recoveries, 1);
 
-    sqlx::query("DROP TRIGGER reject_resolution")
+    sqlx::query("DROP TRIGGER reject_resolution ON operations")
         .execute(&state.db)
         .await
         .unwrap();
     crate::ops::resolve_recovery(&state, "op").await.unwrap();
     crate::ops::resolve_recovery(&state, "op").await.unwrap();
-    let resolved: i64 =
+    let resolved: bool =
         sqlx::query_scalar("SELECT recovery_resolved FROM operations WHERE id = 'op'")
             .fetch_one(&state.db)
             .await
             .unwrap();
-    assert_eq!(resolved, 1);
+    assert!(resolved);
     let m = registry::server(&state, "s1").await.unwrap().maintenance;
     assert_eq!(m.phase, Phase::Idle);
     assert_eq!(m.unresolved_recoveries, 0);
@@ -643,10 +648,15 @@ async fn restart_recovery_rolls_back_if_recording_fails() {
         .execute(&state.db)
         .await
         .unwrap();
-    sqlx::query("CREATE TRIGGER fail_upload_recovery BEFORE UPDATE ON uploads BEGIN SELECT RAISE(FAIL, 'injected'); END")
-        .execute(&state.db)
-        .await
-        .unwrap();
+    sqlx::raw_sql(
+        "CREATE FUNCTION fail_upload_recovery() RETURNS trigger AS $$
+         BEGIN RAISE EXCEPTION 'injected'; END $$ LANGUAGE plpgsql;
+         CREATE TRIGGER fail_upload_recovery BEFORE UPDATE ON uploads
+           FOR EACH ROW EXECUTE FUNCTION fail_upload_recovery()",
+    )
+    .execute(&state.db)
+    .await
+    .unwrap();
     assert!(recover_after_restart(&state).await.is_err());
     let status: String = sqlx::query_scalar("SELECT status FROM operations WHERE id = 'op'")
         .fetch_one(&state.db)

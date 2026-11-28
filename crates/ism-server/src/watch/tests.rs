@@ -420,7 +420,7 @@ async fn targeted_scan_errors_are_visible_and_never_broadened() {
 async fn unsupported_servers_never_receive_a_scope_they_might_ignore() {
     let (dir, state, server, _fake) = setup().await;
     let (root, _) = map_root(&state, dir.path()).await;
-    sqlx::query("UPDATE immich_servers SET external_library_api_capable = 0 WHERE id = 's1'")
+    sqlx::query("UPDATE immich_servers SET external_library_api_capable = FALSE WHERE id = 's1'")
         .execute(&state.db)
         .await
         .unwrap();
@@ -594,9 +594,8 @@ async fn unsupported_recreated_file_does_not_block_supported_files_or_retain_the
     .await
     .unwrap();
     sqlx::query(
-        "WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 2499)
-         INSERT INTO scan_work (library_id, work_json)
-         SELECT 'lib1', json_object('path', $1, 'kind', 'Removed') FROM n",
+        "INSERT INTO scan_work (library_id, work_json)
+         SELECT 'lib1', jsonb_build_object('path', $1::text, 'kind', 'Removed')::text FROM generate_series(0, 2499)",
     )
     .bind("/library/trip/Thumbs.db")
     .execute(&state.db)
@@ -889,7 +888,7 @@ async fn real_immich_recreated_file_recovery_preserves_asset_identity() {
         .encrypt(registry::API_KEY_PURPOSE, &key)
         .unwrap();
     sqlx::query(
-        "UPDATE immich_servers SET url = $1, external_library_api_capable = 1 WHERE id = 's1'",
+        "UPDATE immich_servers SET url = $1, external_library_api_capable = TRUE WHERE id = 's1'",
     )
     .bind(&url)
     .execute(&state.db)
@@ -1004,7 +1003,7 @@ async fn requests_during_a_run_and_restart_keep_their_scopes() {
     )
     .await
     .unwrap();
-    sqlx::query("UPDATE scan_schedule SET running = 1, due_at = NULL, running_through = 1")
+    sqlx::query("UPDATE scan_schedule SET running = TRUE, due_at = NULL, running_through = 1")
         .execute(&state.db)
         .await
         .unwrap();
@@ -1536,19 +1535,13 @@ async fn stored_requests_without_a_path_keep_the_whole_batch_unacknowledged() {
 }
 
 #[tokio::test]
-async fn migrating_corrupt_stored_requests_keeps_them_unacknowledged() {
-    let (dir, state, server, _fake) = setup().await;
-    // Revert migration 0019 to recreate a database from before it, holding a valid request
-    // next to corrupt ones that its generated key previously could not index.
-    for statement in [
-        "DROP INDEX scan_work_key",
-        "ALTER TABLE scan_work DROP COLUMN work_key",
-        "ALTER TABLE scan_schedule DROP COLUMN acked_through",
-        "DELETE FROM _sqlx_migrations WHERE version = 19",
-        "INSERT INTO scan_schedule (library_id, server_id, due_at) VALUES ('lib1', 's1', 0)",
-    ] {
-        sqlx::query(statement).execute(&state.db).await.unwrap();
-    }
+async fn corrupt_stored_requests_without_a_key_stay_unacknowledged() {
+    let (_dir, state, server, _fake) = setup().await;
+    // A valid request next to corrupt ones that the generated key cannot index.
+    sqlx::query("INSERT INTO scan_schedule (library_id, server_id, due_at) VALUES ('lib1', 's1', 0)")
+        .execute(&state.db)
+        .await
+        .unwrap();
     for work in [
         r#"{"path":"/library/trip/old.jpg","kind":"Removed"}"#,
         "{",
@@ -1560,17 +1553,15 @@ async fn migrating_corrupt_stored_requests_keeps_them_unacknowledged() {
             .await
             .unwrap();
     }
-    let migrated = crate::db::connect(dir.path()).await.unwrap();
     let keys: Vec<Option<String>> =
         sqlx::query_scalar("SELECT work_key FROM scan_work ORDER BY id")
-            .fetch_all(&migrated)
+            .fetch_all(&state.db)
             .await
             .unwrap();
     assert_eq!(
         keys,
         [Some("file:/library/trip/old.jpg".into()), None, None]
     );
-    migrated.close().await;
 
     scheduler::step(&state, i64::MAX / 2).await.unwrap();
     wait_for_sync(&state).await;
@@ -1607,10 +1598,9 @@ async fn an_unreadable_request_after_a_full_page_stops_the_batch_before_dispatch
     // and an empty one. Streaming dispatch would reach
     // them only after sending the earlier paths to Immich.
     sqlx::query(
-        "WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 2000)
-         INSERT INTO scan_work (library_id, work_json)
-         SELECT 'lib1', json_object('path', printf('/library/trip/%05d.jpg', i), 'kind', 'Removed')
-         FROM n ORDER BY i",
+        "INSERT INTO scan_work (library_id, work_json)
+         SELECT 'lib1', jsonb_build_object('path', '/library/trip/' || lpad(i::text, 5, '0') || '.jpg', 'kind', 'Removed')::text
+         FROM generate_series(0, 2000) i ORDER BY i",
     )
     .execute(&state.db)
     .await
@@ -1758,10 +1748,9 @@ async fn admission_reads_a_bounded_window_of_a_large_legacy_backlog() {
     // Uncoalesced rows from before the migration: added, then many changes, so the oldest
     // row decides the result and lies far outside the admission window.
     sqlx::query(
-        "WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 2000)
-         INSERT INTO scan_work (library_id, work_json)
-         SELECT 'lib1', json_object('path', $1, 'kind', CASE i WHEN 0 THEN 'Added' ELSE 'Changed' END)
-         FROM n ORDER BY i",
+        "INSERT INTO scan_work (library_id, work_json)
+         SELECT 'lib1', jsonb_build_object('path', $1::text, 'kind', CASE i WHEN 0 THEN 'Added' ELSE 'Changed' END)::text
+         FROM generate_series(0, 2000) i ORDER BY i",
     )
     .bind(file)
     .execute(&state.db)
@@ -1778,7 +1767,7 @@ async fn admission_reads_a_bounded_window_of_a_large_legacy_backlog() {
             .unwrap();
     }
     let kinds: Vec<String> =
-        sqlx::query_scalar("SELECT json_extract(work_json, '$.kind') FROM scan_work ORDER BY id")
+        sqlx::query_scalar("SELECT (work_json::jsonb)->>'kind' FROM scan_work ORDER BY id")
             .fetch_all(&state.db)
             .await
             .unwrap();

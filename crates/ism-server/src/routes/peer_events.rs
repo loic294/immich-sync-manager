@@ -380,7 +380,7 @@ mod tests {
         sqlx::query("INSERT INTO mappings(root_id,name,container_path,created_at) VALUES('photos','Photos example',$1,$2)")
             .bind(instance._dir.path().to_string_lossy().as_ref())
             .bind(crate::db::now()).execute(&instance.state.db).await.unwrap();
-        sqlx::query("INSERT INTO shares(id,name,root_id,path,peer_ids_json,enabled) VALUES('share','Example','photos','','[\"peer\"]',1)")
+        sqlx::query("INSERT INTO shares(id,name,root_id,path,peer_ids_json,enabled) VALUES('share','Example','photos','','[\"peer\"]',true)")
             .execute(&instance.state.db).await.unwrap();
         let mut response = instance.subscribe().await;
         admin::delete_share(&instance.state, "share").await.unwrap();

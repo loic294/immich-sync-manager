@@ -296,11 +296,11 @@ fn report_unreadable(state: &AppState, id: &str) {
 }
 
 const RESOLVE_OLDER_OUTCOMES: &str =
-    "UPDATE background_activity SET resolved=1 WHERE resolved=0 AND task_key=$1 AND id!=$2
+    "UPDATE background_activity SET resolved=TRUE WHERE NOT resolved AND task_key=$1 AND id!=$2
      AND status IN ('failed','interrupted') AND (finished_at,revision) < ($3,$4)";
 
 const RESOLVE_LATE_OUTCOME: &str =
-    "UPDATE background_activity SET resolved=1 WHERE resolved=0 AND id=$1
+    "UPDATE background_activity SET resolved=TRUE WHERE NOT resolved AND id=$1
      AND status IN ('failed','interrupted') AND EXISTS (
          SELECT 1 FROM background_activity newer WHERE newer.task_key=$2
          AND (newer.finished_at,newer.revision) > ($3,$4))";
@@ -434,10 +434,10 @@ async fn flush(state: &AppState) -> AppResult<()> {
 pub async fn prune(state: &AppState) -> AppResult<()> {
     let cutoff = db::ts(chrono::Utc::now() - chrono::Duration::days(7));
     sqlx::query(
-        "DELETE FROM background_activity WHERE (status='completed' OR resolved=1) AND
+        "DELETE FROM background_activity WHERE (status='completed' OR resolved) AND
          (finished_at < $1 OR id IN (
-            SELECT id FROM background_activity WHERE status='completed' OR resolved=1
-            ORDER BY finished_at DESC,revision DESC,id DESC LIMIT -1 OFFSET 1000))",
+            SELECT id FROM background_activity WHERE status='completed' OR resolved
+            ORDER BY finished_at DESC NULLS LAST,revision DESC,id DESC OFFSET 1000))",
     )
     .bind(cutoff)
     .execute(&state.db)
@@ -465,7 +465,7 @@ pub async fn page(state: &AppState, limit: i64, offset: i64) -> AppResult<Backgr
     let rows: Vec<SavedActivity> = sqlx::query_as(
         "SELECT id,task_key,status,revision,updated_at,finished_at,activity_json FROM background_activity
          WHERE status IN ('running','waiting','blocked') OR
-         (status IN ('failed','interrupted') AND resolved=0) ORDER BY updated_at DESC,id",
+         (status IN ('failed','interrupted') AND NOT resolved) ORDER BY updated_at DESC,id",
     )
     .fetch_all(&state.db)
     .await?;
@@ -504,14 +504,14 @@ pub async fn page(state: &AppState, limit: i64, offset: i64) -> AppResult<Backgr
         }
     }
     let total = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM background_activity WHERE status='completed' OR resolved=1",
+        "SELECT COUNT(*) FROM background_activity WHERE status='completed' OR resolved",
     )
     .fetch_one(&state.db)
     .await?;
     let history: Vec<SavedActivity> = sqlx::query_as(
         "SELECT id,task_key,status,revision,updated_at,finished_at,activity_json
-         FROM background_activity WHERE status='completed' OR resolved=1
-         ORDER BY finished_at DESC,revision DESC,id DESC LIMIT $1 OFFSET $2",
+         FROM background_activity WHERE status='completed' OR resolved
+         ORDER BY finished_at DESC NULLS LAST,revision DESC,id DESC LIMIT $1 OFFSET $2",
     )
     .bind(limit)
     .bind(offset)
@@ -578,34 +578,33 @@ async fn group_transfer_batches(
             JOIN operations o ON o.id=h.operation_id
             WHERE o.status NOT IN ('completed','cancelled')
          ), items AS (
-            SELECT t.id,t.peer_id,t.share_id,t.run_id,t.queued_at,0 AS completed,
-                   0 AS publishing,0 AS publishing_running
+            SELECT t.id,t.peer_id,t.share_id,t.run_id,t.queued_at,0::bigint AS completed,
+                   0::bigint AS publishing,0::bigint AS publishing_running
             FROM transfers t
             UNION ALL
             SELECT h.id,h.peer_id,h.share_id,h.run_id,h.queued_at,
-                   CASE WHEN h.operation_id IS NULL OR o.status='completed' THEN 1 ELSE 0 END,
-                   CASE WHEN o.status IN ('queued','running','waiting_maintenance') THEN 1 ELSE 0 END,
-                   CASE WHEN o.status='running' THEN 1 ELSE 0 END
+                   (CASE WHEN h.operation_id IS NULL OR o.status='completed' THEN 1 ELSE 0 END)::bigint,
+                   (CASE WHEN o.status IN ('queued','running','waiting_maintenance') THEN 1 ELSE 0 END)::bigint,
+                   (CASE WHEN o.status='running' THEN 1 ELSE 0 END)::bigint
             FROM transfer_history h LEFT JOIN operations o ON o.id=h.operation_id
          )
          SELECT i.peer_id,i.share_id,i.run_id,p.name AS peer_name,s.name AS share_name,
-                COUNT(*) AS total,SUM(i.completed) AS done,MIN(i.queued_at) AS first_at,
-                json_group_array(i.id) FILTER (
-                    WHERE i.id IN (SELECT value FROM json_each($1))
-                ) AS ids,SUM(i.publishing) AS publishing,
-                SUM(i.publishing_running) AS publishing_running
+                COUNT(*) AS total,SUM(i.completed)::bigint AS done,MIN(i.queued_at) AS first_at,
+                COALESCE(array_agg(i.id) FILTER (WHERE i.id = ANY($1)),'{}') AS ids,
+                SUM(i.publishing)::bigint AS publishing,
+                SUM(i.publishing_running)::bigint AS publishing_running
          FROM items i JOIN active_runs a
            ON a.peer_id=i.peer_id AND a.share_id=i.share_id AND a.run_id=i.run_id
          JOIN peers p ON p.id=i.peer_id JOIN shares s ON s.id=i.share_id
          GROUP BY i.peer_id,i.share_id,i.run_id,p.name,s.name",
     )
-    .bind(serde_json::to_string(&observed_ids)?)
+    .bind(&observed_ids)
     .fetch_all(&state.db)
     .await?;
     for batch in batches {
         let peer: String = batch.try_get("peer_id")?;
         let share: String = batch.try_get("share_id")?;
-        let ids: Vec<String> = serde_json::from_str(&batch.try_get::<String, _>("ids")?)?;
+        let ids: Vec<String> = batch.try_get("ids")?;
         let keys: HashSet<_> = ids.iter().map(|id| format!("transfer:{id}")).collect();
         let queue = format!("transfer-queue:{peer}:{share}");
         let belongs = |a: &BackgroundActivity| {
@@ -689,8 +688,8 @@ pub(crate) fn worker_started(state: &AppState, name: &str, kind: crate::worker_e
 
 async fn resolve_worker_history(state: &AppState, key: &str, revision: i64) -> AppResult<()> {
     let result = sqlx::query(
-        "UPDATE background_activity SET resolved=1
-         WHERE resolved=0 AND task_key=$1 AND status IN ('failed','interrupted') AND revision < $2",
+        "UPDATE background_activity SET resolved=TRUE
+         WHERE NOT resolved AND task_key=$1 AND status IN ('failed','interrupted') AND revision < $2",
     )
     .bind(key)
     .bind(revision)
@@ -776,6 +775,19 @@ mod tests {
         (dir, state)
     }
 
+    async fn reject_resolved_rewrites(pool: &sqlx::PgPool) {
+        sqlx::raw_sql(
+            "CREATE FUNCTION reject_resolved_rewrite() RETURNS trigger AS $$
+             BEGIN RAISE EXCEPTION 'resolved history was rewritten'; END $$ LANGUAGE plpgsql;
+             CREATE TRIGGER reject_resolved_rewrite BEFORE UPDATE ON background_activity
+             FOR EACH ROW WHEN (OLD.resolved AND NEW.resolved)
+             EXECUTE FUNCTION reject_resolved_rewrite();",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
     #[tokio::test]
     async fn transfer_batch_keeps_one_row_and_counts_only_published_files_as_complete() {
         let (_dir, state) = harness().await;
@@ -789,7 +801,7 @@ mod tests {
         .unwrap();
         sqlx::query(
             "INSERT INTO shares(id,name,root_id,path,peer_ids_json,enabled)
-                    VALUES ('share','Archive','photos','','[]',1)",
+                    VALUES ('share','Archive','photos','','[]',true)",
         )
         .execute(&state.db)
         .await
@@ -998,7 +1010,7 @@ mod tests {
         for id in ["queued", "observed", "idle"] {
             sqlx::query(
                 "INSERT INTO shares(id,name,root_id,path,peer_ids_json,enabled)
-                 VALUES ($1,$2,'photos','','[]',1)",
+                 VALUES ($1,$2,'photos','','[]',true)",
             )
             .bind(id)
             .bind(id)
@@ -1061,14 +1073,7 @@ mod tests {
             .unwrap();
         drop(interrupted);
         flush(&state).await.unwrap();
-        sqlx::query(
-            "CREATE TRIGGER reject_resolved_rewrite BEFORE UPDATE ON background_activity
-             WHEN OLD.resolved=1 AND NEW.resolved=1
-             BEGIN SELECT RAISE(ABORT, 'resolved history was rewritten'); END",
-        )
-        .execute(&state.db)
-        .await
-        .unwrap();
+        reject_resolved_rewrites(&state.db).await;
         let restart_revision = state.activity.revision();
         let fresh = Task::start(&state, key, "Worker", "ISM", None)
             .await
@@ -1084,7 +1089,7 @@ mod tests {
         ));
         assert!(events.try_recv().is_err());
         let unresolved: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM background_activity WHERE task_key=$1 AND resolved=0",
+            "SELECT count(*) FROM background_activity WHERE task_key=$1 AND NOT resolved",
         )
         .bind(key)
         .fetch_one(&state.db)
@@ -1275,7 +1280,7 @@ mod tests {
         .unwrap();
         sqlx::query(
             "INSERT INTO shares(id,name,root_id,path,peer_ids_json,enabled)
-             VALUES ('share','Archive','photos','','[\"peer\"]',1)",
+             VALUES ('share','Archive','photos','','[\"peer\"]',true)",
         )
         .execute(&state.db)
         .await
@@ -1349,7 +1354,7 @@ mod tests {
         .unwrap();
         sqlx::query(
             "INSERT INTO shares(id,name,root_id,path,peer_ids_json,enabled)
-             VALUES ('share','Archive','photos','','[\"peer\"]',1)",
+             VALUES ('share','Archive','photos','','[\"peer\"]',true)",
         )
         .execute(&state.db)
         .await
@@ -1742,13 +1747,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn observed_work_and_outcomes_do_not_wait_for_another_sqlite_writer() {
+    async fn observed_work_and_outcomes_do_not_wait_for_another_database_writer() {
         let (_dir, state) = harness().await;
         let mut writer = state.db.begin().await.unwrap();
-        sqlx::query("INSERT INTO settings(key,value) VALUES ('writer-lock','held')")
-            .execute(&mut *writer)
-            .await
-            .unwrap();
+        sqlx::query(
+            "INSERT INTO background_activity(id,task_key,status,revision,updated_at,activity_json)
+             VALUES ('writer-lock','writer-lock','blocked',0,$1,'{}')",
+        )
+        .bind(db::now())
+        .execute(&mut *writer)
+        .await
+        .unwrap();
         let mut reporter = None;
         let observed_state = &state;
         let outcome = tokio::time::timeout(
@@ -1765,7 +1774,7 @@ mod tests {
             }),
         )
         .await
-        .expect("activity recording must not wait for the SQLite writer");
+        .expect("activity recording must not wait for another database writer");
         assert_eq!(outcome.unwrap_err().message(), "Actual work failed");
         let snapshot = page(&state, 25, 0).await.unwrap();
         assert_eq!(snapshot.current[0].status, BackgroundStatus::Failed);
@@ -1783,7 +1792,7 @@ mod tests {
             .unwrap();
         tokio::time::timeout(Duration::from_millis(250), completed.finish(&Ok(())))
             .await
-            .expect("finishing must not wait for the SQLite writer")
+            .expect("finishing must not wait for another database writer")
             .unwrap();
         assert!(
             page(&state, 25, 0)
@@ -1803,9 +1812,11 @@ mod tests {
     #[tokio::test]
     async fn failed_persistence_keeps_terminal_evidence_visible_until_retry() {
         let (_dir, state) = harness().await;
-        sqlx::query(
-            "CREATE TRIGGER reject_activity BEFORE INSERT ON background_activity
-             BEGIN SELECT RAISE(ABORT, 'synthetic recording failure'); END",
+        sqlx::raw_sql(
+            "CREATE FUNCTION reject_activity() RETURNS trigger AS $$
+             BEGIN RAISE EXCEPTION 'synthetic recording failure'; END $$ LANGUAGE plpgsql;
+             CREATE TRIGGER reject_activity BEFORE INSERT ON background_activity
+             FOR EACH ROW EXECUTE FUNCTION reject_activity();",
         )
         .execute(&state.db)
         .await
@@ -1823,7 +1834,7 @@ mod tests {
         assert_eq!(snapshot.current[0].status, BackgroundStatus::Completed);
         assert_eq!(snapshot.total, 0);
         assert!(!snapshot.warnings.is_empty());
-        sqlx::query("DROP TRIGGER reject_activity")
+        sqlx::query("DROP TRIGGER reject_activity ON background_activity")
             .execute(&state.db)
             .await
             .unwrap();
@@ -1856,10 +1867,16 @@ mod tests {
             .execute(&state.db)
             .await
             .unwrap();
-        sqlx::query(
-            "CREATE TRIGGER reject_one_activity BEFORE INSERT ON background_activity
-             WHEN EXISTS(SELECT 1 FROM rejected_activity_keys WHERE task_key = NEW.task_key)
-             BEGIN SELECT RAISE(FAIL, 'synthetic batch failure'); END",
+        sqlx::raw_sql(
+            "CREATE FUNCTION reject_one_activity() RETURNS trigger AS $$
+             BEGIN
+                 IF EXISTS(SELECT 1 FROM rejected_activity_keys WHERE task_key = NEW.task_key) THEN
+                     RAISE EXCEPTION 'synthetic batch failure';
+                 END IF;
+                 RETURN NEW;
+             END $$ LANGUAGE plpgsql;
+             CREATE TRIGGER reject_one_activity BEFORE INSERT ON background_activity
+             FOR EACH ROW EXECUTE FUNCTION reject_one_activity();",
         )
         .execute(&state.db)
         .await
@@ -1881,14 +1898,7 @@ mod tests {
     #[tokio::test]
     async fn repeated_recovery_outcomes_preserve_history_without_rewriting_resolved_failures() {
         let (_dir, state) = harness().await;
-        sqlx::query(
-            "CREATE TRIGGER reject_resolved_rewrite BEFORE UPDATE ON background_activity
-             WHEN OLD.resolved=1 AND NEW.resolved=1
-             BEGIN SELECT RAISE(ABORT, 'resolved history was rewritten'); END",
-        )
-        .execute(&state.db)
-        .await
-        .unwrap();
+        reject_resolved_rewrites(&state.db).await;
         for n in 0..8 {
             let message = if n < 4 {
                 "Peer evidence unavailable"
@@ -1971,7 +1981,7 @@ mod tests {
             .await
             .unwrap();
         flush(&state).await.unwrap();
-        sqlx::query("DROP TRIGGER reject_resolved_rewrite")
+        sqlx::query("DROP TRIGGER reject_resolved_rewrite ON background_activity")
             .execute(&state.db)
             .await
             .unwrap();
@@ -2002,16 +2012,19 @@ mod tests {
         .unwrap_err();
         flush(&state).await.unwrap();
         sqlx::query(
-            "WITH RECURSIVE history(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM history WHERE n<3000)
-             INSERT INTO background_activity
-             SELECT 'history-'||n,task_key,status,1,revision,updated_at,finished_at,
-                    json_set(activity_json,'$.id','history-'||n)
-             FROM history CROSS JOIN background_activity WHERE task_key=$1",
+            "INSERT INTO background_activity
+             SELECT 'history-'||n,task_key,status,TRUE,revision,updated_at,finished_at,
+                    jsonb_set(activity_json::jsonb,'{id}',to_jsonb('history-'||n))::text
+             FROM generate_series(1,3000) n CROSS JOIN background_activity WHERE task_key=$1",
         )
         .bind(key)
         .execute(&state.db)
         .await
         .unwrap();
+        sqlx::query("ANALYZE background_activity")
+            .execute(&state.db)
+            .await
+            .unwrap();
         for (sql, first, second, index, range) in [
             (
                 RESOLVE_OLDER_OUTCOMES,
@@ -2028,18 +2041,26 @@ mod tests {
                 ">",
             ),
         ] {
-            let plan: Vec<(i64, i64, i64, String)> =
-                sqlx::query_as(sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {sql}")))
+            let mut tx = state.db.begin().await.unwrap();
+            sqlx::query("SET LOCAL enable_seqscan=off")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            let plan: Vec<String> =
+                sqlx::query_scalar(sqlx::AssertSqlSafe(format!("EXPLAIN {sql}")))
                     .bind(first)
                     .bind(second)
                     .bind(db::now())
                     .bind(state.activity.revision())
-                    .fetch_all(&state.db)
+                    .fetch_all(&mut *tx)
                     .await
                     .unwrap();
+            tx.rollback().await.unwrap();
             assert!(
-                plan.iter().any(|(_, _, _, detail)| detail.contains(index)
-                    && detail.contains(&format!("(finished_at,revision){range}"))),
+                plan.iter().any(|line| line.contains(index))
+                    && plan
+                        .iter()
+                        .any(|line| line.contains(&format!("(finished_at, revision) {range}"))),
                 "expected an indexed outcome range, got {plan:?}"
             );
         }
@@ -2066,14 +2087,7 @@ mod tests {
     #[tokio::test]
     async fn delayed_outcomes_resolve_by_finish_order_not_flush_order() {
         let (_dir, state) = harness().await;
-        sqlx::query(
-            "CREATE TRIGGER reject_resolved_rewrite BEFORE UPDATE ON background_activity
-             WHEN OLD.resolved=1 AND NEW.resolved=1
-             BEGIN SELECT RAISE(ABORT, 'resolved history was rewritten'); END",
-        )
-        .execute(&state.db)
-        .await
-        .unwrap();
+        reject_resolved_rewrites(&state.db).await;
         let failed = Task::start(&state, "scan", "Scan", "Archive", None)
             .await
             .unwrap();
@@ -2129,7 +2143,7 @@ mod tests {
                             .bind(root.to_string_lossy().as_ref()).bind(db::now()).execute(&state.db).await.unwrap();
         sqlx::query("INSERT INTO peers(id,name,url,secret_enc,status,created_at) VALUES ('peer','Peer example','http://peer.example','unused','online',$1)")
                             .bind(db::now()).execute(&state.db).await.unwrap();
-        sqlx::query("INSERT INTO shares(id,name,root_id,path,peer_ids_json,enabled) VALUES ('share','Archive','photos','','[\"peer\"]',1)")
+        sqlx::query("INSERT INTO shares(id,name,root_id,path,peer_ids_json,enabled) VALUES ('share','Archive','photos','','[\"peer\"]',true)")
                             .execute(&state.db).await.unwrap();
         sqlx::query("INSERT INTO transfers(id,peer_id,share_id,rel_path,sha256,size,vv_json,status,queued_at,updated_at)
                             VALUES ('download','peer','share','photo.jpg','example',1024,'{}','queued',$1,$2)")
@@ -2219,7 +2233,7 @@ mod tests {
             .bind(root.to_string_lossy().as_ref()).bind(db::now()).execute(&state.db).await.unwrap();
         sqlx::query("INSERT INTO peers(id,name,url,secret_enc,status,created_at) VALUES ('peer','Peer example','http://peer.example','unused','online',$1)")
             .bind(db::now()).execute(&state.db).await.unwrap();
-        sqlx::query("INSERT INTO shares(id,name,root_id,path,peer_ids_json,enabled) VALUES ('share','Archive','photos','','[\"peer\"]',1)")
+        sqlx::query("INSERT INTO shares(id,name,root_id,path,peer_ids_json,enabled) VALUES ('share','Archive','photos','','[\"peer\"]',true)")
             .execute(&state.db).await.unwrap();
         for i in 0..11 {
             let id = format!("queued-{i:02}");
@@ -2284,7 +2298,7 @@ mod tests {
             .bind(root.to_string_lossy().as_ref()).bind(db::now()).execute(&state.db).await.unwrap();
         sqlx::query("INSERT INTO peers(id,name,url,secret_enc,status,created_at) VALUES ('peer','Peer example','http://peer.example','unused','online',$1)")
             .bind(db::now()).execute(&state.db).await.unwrap();
-        sqlx::query("INSERT INTO shares(id,name,root_id,path,peer_ids_json,enabled) VALUES ('share','Archive','photos','','[\"peer\"]',1)")
+        sqlx::query("INSERT INTO shares(id,name,root_id,path,peer_ids_json,enabled) VALUES ('share','Archive','photos','','[\"peer\"]',true)")
             .execute(&state.db).await.unwrap();
         sqlx::query(
             "INSERT INTO peer_sync_state(peer_id,cursor,progress_json,updated_at)

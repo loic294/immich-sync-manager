@@ -113,7 +113,7 @@ pub async fn set_settings(
 /// emptied on purpose): forget the snapshot; the next pass records a new baseline.
 pub async fn reset_baseline(state: &AppState, root_id: &str) -> AppResult<()> {
     files::root(&state.db, root_id).await?;
-    let mut tx = crate::db::begin_write(&state.db, "global").await?;
+    let mut tx = crate::db::begin_write(&state.db, &format!("watch-root:{root_id}")).await?;
     sqlx::query("DELETE FROM watch_snapshot WHERE root_id = $1")
         .bind(root_id)
         .execute(&mut *tx)

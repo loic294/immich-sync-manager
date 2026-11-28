@@ -214,7 +214,7 @@ async fn setup(
         ));
     }
     let hash = hash_password(&req.password);
-    let mut tx = state.db.begin().await?;
+    let mut tx = db::begin_write(&state.db, "admin-setup").await?;
     let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM admin_users")
         .fetch_one(&mut *tx)
         .await?;
@@ -322,7 +322,7 @@ async fn overview(State(state): State<AppState>, Admin(_): Admin) -> AppResult<J
         .await?,
         operations_attention: count(
             "SELECT COUNT(*) FROM operations WHERE handled_at IS NULL AND
-             ((status = 'recovery_required' AND recovery_resolved = 0) OR status IN ('failed','partial'))",
+             ((status = 'recovery_required' AND NOT recovery_resolved) OR status IN ('failed','partial'))",
         )
         .await?,
         transfers_queued: count("SELECT COUNT(*) FROM transfers WHERE status IN ('queued','running')").await?,
@@ -453,7 +453,7 @@ async fn create_server(
     .bind(&name)
     .bind(&url)
     .bind(&db_enc)
-    .bind(input.direct_writes_enabled as i64)
+    .bind(input.direct_writes_enabled)
     .bind(input.external_library_move_mode.as_str())
     .bind(serde_json::to_string(&MaintenanceState::default())?)
     .bind(db::now())
@@ -507,7 +507,7 @@ async fn update_server(
         .bind(&name)
         .bind(&url)
         .bind(&db_enc)
-        .bind(input.direct_writes_enabled as i64)
+        .bind(input.direct_writes_enabled)
         .bind(input.external_library_move_mode.as_str())
         .bind(&id)
         .execute(&state.db)
@@ -607,7 +607,7 @@ type AccountRow = (
     String,
     String,
     String,
-    i64,
+    bool,
     String,
     Option<String>,
     String,
@@ -620,7 +620,7 @@ fn account_view(r: AccountRow) -> AccountView {
         label: r.2,
         email: r.3,
         immich_user_id: r.4,
-        is_admin: r.5 != 0,
+        is_admin: r.5,
         status: r.6,
         last_error: r.7,
         created_at: r.8,
@@ -682,7 +682,7 @@ async fn create_account(
     .bind(label)
     .bind(email)
     .bind(&user_id)
-    .bind(is_admin as i64)
+    .bind(is_admin)
     .bind(&key_enc)
     .bind(&key_id)
     .bind(db::now())

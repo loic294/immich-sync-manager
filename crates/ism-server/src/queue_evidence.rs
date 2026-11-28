@@ -57,6 +57,80 @@ pub(crate) struct Snapshot {
 }
 
 #[derive(FromRow)]
+struct QueuedTransfer {
+    peer_id: String,
+    peer_name: String,
+    peer_status: String,
+    share_id: String,
+    share_name: String,
+    root_id: String,
+    root_path: Option<String>,
+    size: i64,
+    bytes_done: i64,
+    queued_at: String,
+    updated_at: String,
+    attempts: i64,
+}
+
+/// Groups queued transfers per peer and share. A retry time is only derived from a canonical
+/// timestamp; any other value with attempts counts as an unclassified backoff.
+fn group_queued(transfers: Vec<QueuedTransfer>, now: &str) -> Vec<QueueRow> {
+    let mut groups: HashMap<(String, String), QueueRow> = HashMap::new();
+    for t in transfers {
+        let canonical = db::parse_ts(&t.updated_at).map(db::ts).as_deref() == Some(&t.updated_at);
+        let retry_at = (t.attempts > 0 && canonical)
+            .then(|| {
+                db::parse_ts(&t.updated_at)
+                    .and_then(|at| at.checked_add_signed(chrono::Duration::minutes(t.attempts)))
+                    .map(db::ts)
+            })
+            .flatten();
+        let future_retry = retry_at.filter(|at| at.as_str() > now);
+        let row = groups
+            .entry((t.peer_id.clone(), t.share_id.clone()))
+            .or_insert_with(|| QueueRow {
+                peer_id: t.peer_id,
+                peer_name: t.peer_name,
+                peer_status: t.peer_status,
+                share_id: t.share_id,
+                share_name: t.share_name,
+                root_id: t.root_id,
+                root_path: t.root_path,
+                count: 0,
+                size: 0,
+                done: 0,
+                first_at: t.queued_at.clone(),
+                last_at: t.updated_at.clone(),
+                backoff_count: 0,
+                unclassified_backoff: 0,
+                next_retry: None,
+            });
+        row.count += 1;
+        row.size += t.size;
+        row.done += t.bytes_done;
+        if t.queued_at < row.first_at {
+            row.first_at = t.queued_at;
+        }
+        if t.updated_at > row.last_at {
+            row.last_at = t.updated_at;
+        }
+        if t.attempts > 0 && !canonical {
+            row.unclassified_backoff += 1;
+        }
+        if let Some(at) = future_retry {
+            row.backoff_count += 1;
+            if row.next_retry.as_ref().is_none_or(|next| at < *next) {
+                row.next_retry = Some(at);
+            }
+        }
+    }
+    let mut rows: Vec<QueueRow> = groups.into_values().collect();
+    rows.sort_by(|a, b| {
+        (&a.first_at, &a.peer_id, &a.share_id).cmp(&(&b.first_at, &b.peer_id, &b.share_id))
+    });
+    rows
+}
+
 struct QueueRow {
     peer_id: String,
     peer_name: String,
@@ -155,7 +229,7 @@ pub(crate) async fn root_availability(
 pub(crate) async fn snapshot(state: &AppState) -> AppResult<Snapshot> {
     let now = chrono::Utc::now();
     let now_string = db::ts(now);
-    let mut tx = state.db.begin().await?;
+    let mut tx = db::begin_read_snapshot(&state.db).await?;
     let raw: Option<String> = sqlx::query_scalar("SELECT value FROM settings WHERE key = $1")
         .bind(crate::peers::admin::SCHEDULE_KEY)
         .fetch_optional(&mut *tx)
@@ -186,35 +260,17 @@ pub(crate) async fn snapshot(state: &AppState) -> AppResult<Snapshot> {
     let running: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM transfers WHERE status='running'")
         .fetch_one(&mut *tx)
         .await?;
-    let rows: Vec<QueueRow> = sqlx::query_as(
-        "WITH queued AS (
-             SELECT t.peer_id,t.share_id,t.size,t.bytes_done,t.queued_at,t.updated_at,t.attempts,
-                    CASE WHEN t.attempts > 0
-                         AND strftime('%Y-%m-%dT%H:%M:%fZ',julianday(t.updated_at))=t.updated_at
-                         THEN strftime('%Y-%m-%dT%H:%M:%fZ',
-                                       julianday(t.updated_at)+t.attempts/1440.0)
-                    END AS retry_at
-             FROM transfers t WHERE t.status='queued'
-         )
-         SELECT p.id AS peer_id,p.name AS peer_name,p.status AS peer_status,
+    let queued_rows: Vec<QueuedTransfer> = sqlx::query_as(
+        "SELECT p.id AS peer_id,p.name AS peer_name,p.status AS peer_status,
                 s.id AS share_id,s.name AS share_name,s.root_id,m.container_path AS root_path,
-                COUNT(*) AS count,COALESCE(SUM(t.size),0) AS size,
-                COALESCE(SUM(t.bytes_done),0) AS done,
-                MIN(t.queued_at) AS first_at,MAX(t.updated_at) AS last_at,
-                SUM(CASE WHEN t.retry_at > $1 THEN 1 ELSE 0 END) AS backoff_count,
-                SUM(CASE WHEN t.attempts > 0 AND COALESCE(
-                    strftime('%Y-%m-%dT%H:%M:%fZ',julianday(t.updated_at)),''
-                ) != t.updated_at THEN 1 ELSE 0 END) AS unclassified_backoff,
-                MIN(CASE WHEN t.retry_at > $2 THEN t.retry_at END) AS next_retry
-         FROM queued t JOIN peers p ON p.id=t.peer_id JOIN shares s ON s.id=t.share_id
+                t.size,t.bytes_done,t.queued_at,t.updated_at,t.attempts
+         FROM transfers t JOIN peers p ON p.id=t.peer_id JOIN shares s ON s.id=t.share_id
          LEFT JOIN mappings m ON m.root_id=s.root_id
-         GROUP BY p.id,p.name,p.status,s.id,s.name,s.root_id,m.container_path
-         ORDER BY first_at,p.id,s.id",
+         WHERE t.status='queued'",
     )
-    .bind(&now_string)
-    .bind(&now_string)
     .fetch_all(&mut *tx)
     .await?;
+    let rows = group_queued(queued_rows, &now_string);
     let failures: Vec<FailedRow> = sqlx::query_as(
         "SELECT p.id AS peer_id,p.name AS peer_name,s.id AS share_id,s.name AS share_name,
                 COUNT(*) AS count
