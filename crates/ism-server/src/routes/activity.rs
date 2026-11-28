@@ -77,10 +77,10 @@ impl PageQuery {
 
 fn operation_filter(status: Option<&str>) -> AppResult<&'static str> {
     Ok(match status {
-        None | Some("") => "1",
+        None | Some("") => "TRUE",
         Some("recent") => "o.status IN ('queued','waiting_maintenance','running','completed')",
         Some("attention") => {
-            "o.handled_at IS NULL AND (o.status IN ('failed','partial') OR (o.status = 'recovery_required' AND o.recovery_resolved = 0))"
+            "o.handled_at IS NULL AND (o.status IN ('failed','partial') OR (o.status = 'recovery_required' AND NOT o.recovery_resolved))"
         }
         Some("handled") => "o.handled_at IS NOT NULL",
         Some(
@@ -92,7 +92,7 @@ fn operation_filter(status: Option<&str>) -> AppResult<&'static str> {
             | "failed"
             | "cancelled"
             | "recovery_required",
-        ) => "o.status = ?",
+        ) => "o.status = {arg}",
         _ => {
             return Err(AppError::bad_request(
                 "invalid_status",
@@ -109,12 +109,14 @@ async fn operation_page(
 ) -> AppResult<OperationPage> {
     let (limit, offset) = q.bounds()?;
     let filter = operation_filter(q.status.as_deref())?;
-    let filter = if id.is_some() { "o.id = ?" } else { filter };
+    let filter = if id.is_some() { "o.id = {arg}" } else { filter };
     let argument = id.or(q.status.as_deref()).unwrap_or_default();
+    let takes_argument = filter.contains("{arg}");
     let mut count = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(format!(
-        "SELECT COUNT(*) FROM operations o WHERE {filter}"
+        "SELECT COUNT(*) FROM operations o WHERE {}",
+        filter.replace("{arg}", "$1")
     )));
-    if filter.contains('?') {
+    if takes_argument {
         count = count.bind(argument);
     }
     let total = count.fetch_one(&state.db).await?;
@@ -123,47 +125,53 @@ async fn operation_page(
     } else {
         ""
     };
+    let filter = filter.replace("{arg}", "$4");
     let sql = format!(
         "SELECT o.id, o.label, o.status, o.created_at, o.finished_at, o.handled_at,
-            CASE WHEN o.status = 'partial' AND o.admitted_server_ids_json = '[]' THEN 1 ELSE o.recovery_resolved END AS recovery_resolved,
+            CASE WHEN o.status = 'partial' AND o.admitted_server_ids_json = '[]' THEN TRUE ELSE o.recovery_resolved END AS recovery_resolved,
             CASE WHEN o.source = 'peer' THEN 'ISM: ' || COALESCE(p.name, 'removed peer')
                  WHEN o.source = 'admin' THEN 'ISM: ' || $1
                  ELSE upper(o.source) || CASE WHEN c.name IS NULL THEN '' ELSE ': ' || c.name END END AS source,
-            (SELECT json_extract(step.value,'$.label') FROM operation_items item,
-                json_each(item.progress_json,'$.steps') step
-             WHERE item.operation_id=o.id AND json_extract(step.value,'$.status')='running'
-             ORDER BY item.idx,step.key LIMIT 1) AS phase,
+            (SELECT step.value ->> 'label' FROM operation_items item,
+                jsonb_array_elements(CASE WHEN jsonb_typeof((item.progress_json::jsonb) -> 'steps') = 'array'
+                                          THEN (item.progress_json::jsonb) -> 'steps' ELSE '[]'::jsonb END)
+                    WITH ORDINALITY AS step(value, ord)
+             WHERE item.operation_id = o.id AND step.value ->> 'status' = 'running'
+             ORDER BY item.idx, step.ord LIMIT 1) AS phase,
             COUNT(i.idx) AS total,
-            COALESCE(SUM(i.status NOT IN ('pending','running')),0) AS done,
-            group_concat(DISTINCT CASE
+            COUNT(i.idx) FILTER (WHERE i.status NOT IN ('pending','running')) AS done,
+            string_agg(DISTINCT CASE
                 WHEN i.kind IN ('move','move_folder','rename') THEN 'Move'
                 WHEN i.kind IN ('publish_upload','create_folder') THEN 'Add'
                 WHEN i.kind IN ('trash','trash_folder','trash_if_asset_matches') THEN 'Trash'
                 WHEN i.kind = 'restore' THEN 'Restore'
-                WHEN i.kind = 'purge' THEN 'Purge' ELSE 'Update' END) AS title,
-            group_concat(DISTINCT CASE WHEN s.name IS NOT NULL THEN 'Immich - ' || s.name ELSE 'ISM: ' || $2 END) AS destination
+                WHEN i.kind = 'purge' THEN 'Purge' ELSE 'Update' END, ',') AS title,
+            string_agg(DISTINCT CASE WHEN s.name IS NOT NULL THEN 'Immich - ' || s.name ELSE 'ISM: ' || $1 END, ',') AS destination
          FROM (SELECT * FROM operations o WHERE {filter}
-               ORDER BY {order} o.created_at DESC, o.id DESC LIMIT $3 OFFSET $4) o
+               ORDER BY {order} o.created_at DESC, o.id DESC LIMIT $2 OFFSET $3) o
          LEFT JOIN operation_items i ON i.operation_id = o.id
          LEFT JOIN client_tokens c ON o.principal = 'token:' || c.id
          LEFT JOIN peers p ON o.principal = 'peer:' || p.id
-         LEFT JOIN uploads u ON u.id = json_extract(i.action_json, '$.upload_id')
-         LEFT JOIN trash tr ON tr.id = json_extract(i.action_json, '$.trash_id')
+         LEFT JOIN uploads u ON u.id = (i.action_json::jsonb) ->> 'upload_id'
+         LEFT JOIN trash tr ON tr.id = (i.action_json::jsonb) ->> 'trash_id'
          LEFT JOIN mappings m ON m.root_id = COALESCE(
-             json_extract(i.action_json, '$.target.root_id'),
-             json_extract(u.request_json, '$.target.root_id'),
-             json_extract(i.action_json, '$.source.root_id'), tr.root_id)
+             (i.action_json::jsonb) #>> '{{target,root_id}}',
+             (u.request_json::jsonb) #>> '{{target,root_id}}',
+             (i.action_json::jsonb) #>> '{{source,root_id}}', tr.root_id)
          LEFT JOIN immich_servers s ON s.id = m.server_id
-         GROUP BY o.id ORDER BY {order} o.created_at DESC, o.id DESC"
+         GROUP BY o.id, o.label, o.status, o.created_at, o.finished_at, o.handled_at,
+                  o.admitted_server_ids_json, o.recovery_resolved, o.source, p.name, c.name
+         ORDER BY {order} o.created_at DESC, o.id DESC"
     );
     let name = state.instance_name().await;
     let mut query = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(&name)
-        .bind(&name);
-    if filter.contains('?') {
+        .bind(limit)
+        .bind(offset);
+    if takes_argument {
         query = query.bind(argument);
     }
-    let rows = query.bind(limit).bind(offset).fetch_all(&state.db).await?;
+    let rows = query.fetch_all(&state.db).await?;
     let rows = rows
         .into_iter()
         .map(|r| {
@@ -185,7 +193,7 @@ async fn operation_page(
                 created_at: r.try_get("created_at")?,
                 finished_at: r.try_get("finished_at")?,
                 handled_at: r.try_get("handled_at")?,
-                recovery_resolved: r.try_get::<i64, _>("recovery_resolved")? != 0,
+                recovery_resolved: r.try_get::<bool, _>("recovery_resolved")?,
                 phase: r.try_get::<Option<String>, _>("phase")?.or_else(|| {
                     match r.try_get::<String, _>("status").ok()?.as_str() {
                         "waiting_maintenance" => {

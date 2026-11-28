@@ -36,6 +36,15 @@ pub(crate) async fn begin_write(
     Ok(tx)
 }
 
+/// Begins a read-only transaction whose statements all see one consistent snapshot.
+pub(crate) async fn begin_read_snapshot(pool: &PgPool) -> sqlx::Result<Transaction<'static, Postgres>> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        .execute(&mut *tx)
+        .await?;
+    Ok(tx)
+}
+
 /// One write transaction, with pool/lock wait separated from body and commit.
 /// Dropping an unfinished clock also reports errors or cancellation without logging input data.
 pub(crate) struct WriterClock {

@@ -203,7 +203,7 @@ impl FromRequestParts<AppState> for Client {
         if refresh_usage
             && let Err(error) = sqlx::query(
                 "UPDATE client_tokens SET last_used_at = $1
-                 WHERE id = $2 AND revoked_at IS NULL AND last_used_at IS $3",
+                 WHERE id = $2 AND revoked_at IS NULL AND last_used_at IS NOT DISTINCT FROM $3",
             )
             .bind(db::ts(now))
             .bind(&token_id)

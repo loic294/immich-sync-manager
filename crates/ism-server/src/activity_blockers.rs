@@ -45,16 +45,21 @@ const REASONS: usize = 5;
 // Keep the full count and oldest timestamp, but only materialize the displayed examples.
 // NOT MATERIALIZED avoids storing the entire backlog in a temporary CTE table.
 // Seek to the first matching rowid so sampling does not reread an unrelated upload prefix.
+// Rows whose has_original is NULL hold unreadable request JSON; evaluating it fails closed.
 const UPLOAD_ASSET_QUERY: &str = "WITH matched AS NOT MATERIALIZED (
     SELECT u.id,u.operation_id,u.created_at,u.rowid AS upload_rowid FROM uploads u
     JOIN operation_items i ON i.operation_id=u.operation_id
     WHERE i.kind='publish_upload' AND i.status='done' AND i.result_json IS NOT NULL
-      AND json_extract(i.result_json,'$.asset_id') IS NULL
-      AND u.has_original IS NOT 0
-      AND (u.has_original=1
-           OR json_extract(u.request_json,'$.existing_original.name') IS NOT NULL
-           OR EXISTS(SELECT 1 FROM json_each(u.request_json,'$.files') f
-                     WHERE json_extract(f.value,'$.role')='original'))
+      AND CASE WHEN i.kind='publish_upload' AND i.status='done' AND i.result_json IS NOT NULL
+               THEN (i.result_json::jsonb)->>'asset_id' END IS NULL
+      AND u.has_original IS DISTINCT FROM FALSE
+      AND CASE u.has_original
+            WHEN TRUE THEN TRUE
+            ELSE (SELECT COUNT((f #>> '{}')::jsonb) >= 0
+                  FROM jsonb_array_elements(
+                      CASE WHEN jsonb_typeof((u.request_json::jsonb)->'files')='array'
+                           THEN (u.request_json::jsonb)->'files' ELSE '[]'::jsonb END) f)
+          END
 ), summary AS (
     SELECT COUNT(*) AS count, MIN(created_at) AS first_at, MIN(upload_rowid) AS first_rowid
     FROM matched

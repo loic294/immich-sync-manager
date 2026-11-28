@@ -97,7 +97,7 @@ fn decode(
 
 pub(crate) async fn snapshot(state: &AppState) -> AppResult<Snapshot> {
     let mut cache = state.peer_evidence.lock().await;
-    let mut tx = state.db.begin().await?;
+    let mut tx = crate::db::begin_read_snapshot(&state.db).await?;
     let (revision, deleted_revision): (i64, i64) = sqlx::query_as(
         "SELECT revision,deleted_revision FROM outgoing_sync_revision WHERE singleton=1",
     )

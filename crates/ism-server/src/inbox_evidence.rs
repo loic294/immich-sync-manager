@@ -180,7 +180,7 @@ fn event(raw: &str, seq: i64, origin: &str, origin_seq: i64, share: &str) -> Opt
 }
 
 pub(crate) async fn snapshot(state: &AppState) -> AppResult<Snapshot> {
-    let mut tx = state.db.begin().await?;
+    let mut tx = crate::db::begin_read_snapshot(&state.db).await?;
     let mut groups = Vec::new();
     let mut indexes = HashMap::new();
     let mut unreadable = 0;

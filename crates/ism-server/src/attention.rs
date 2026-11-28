@@ -37,7 +37,7 @@ pub async fn snapshot(state: &AppState) -> AppResult<AttentionSnapshot> {
         "SELECT id,status,handled_at,recovery_resolved,admitted_server_ids_json
          FROM operations
          WHERE (handled_at IS NULL AND status IN ('failed','partial','recovery_required'))
-            OR (recovery_resolved=0 AND
+            OR (NOT recovery_resolved AND
                 (status='recovery_required' OR (status='partial' AND admitted_server_ids_json!='[]')))
          ORDER BY created_at DESC,id",
     )

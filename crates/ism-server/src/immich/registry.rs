@@ -48,13 +48,11 @@ fn server_from_row(row: &sqlx::postgres::PgRow) -> AppResult<Server> {
         name: row.try_get("name")?,
         url: row.try_get("url")?,
         database_url_enc: row.try_get("database_url_enc")?,
-        direct_writes_enabled: row.try_get::<i64, _>("direct_writes_enabled")? != 0,
+        direct_writes_enabled: row.try_get("direct_writes_enabled")?,
         external_library_move_mode: move_mode,
-        external_library_api_capable: row
-            .try_get::<Option<i64>, _>("external_library_api_capable")?
-            .map(|value| value != 0),
+        external_library_api_capable: row.try_get("external_library_api_capable")?,
         version: row.try_get("version")?,
-        compatible: row.try_get::<i64, _>("compatible")? != 0,
+        compatible: row.try_get("compatible")?,
         compatibility_detail: row.try_get("compatibility_detail")?,
         maintenance: serde_json::from_str(&maintenance)?,
     })
@@ -111,7 +109,7 @@ pub fn maintenance_view(m: &MaintenanceState) -> MaintenanceView {
 
 pub async fn server_view(state: &AppState, s: &Server) -> AppResult<ImmichServerView> {
     let admin: Option<String> = sqlx::query_scalar(
-        "SELECT id FROM immich_accounts WHERE server_id = $1 AND is_admin = 1 AND status = 'ok' ORDER BY created_at LIMIT 1",
+        "SELECT id FROM immich_accounts WHERE server_id = $1 AND is_admin AND status = 'ok' ORDER BY created_at LIMIT 1",
     )
     .bind(&s.id)
     .fetch_optional(&state.db)
@@ -195,7 +193,7 @@ pub async fn admin_api_candidates(
 ) -> AppResult<Vec<AdminApiCandidate>> {
     let rows: Vec<(String, String, String, String)> = sqlx::query_as(
         "SELECT id, label, immich_user_id, api_key_enc FROM immich_accounts
-         WHERE server_id = $1 AND is_admin = 1 AND status = 'ok' ORDER BY created_at",
+         WHERE server_id = $1 AND is_admin AND status = 'ok' ORDER BY created_at",
     )
     .bind(&server.id)
     .fetch_all(&state.db)
@@ -364,9 +362,9 @@ async fn check_compatibility_inner(state: &AppState, server_id: &str) -> AppResu
          external_library_api_capable = $4 WHERE id = $5",
     )
     .bind(&version)
-    .bind(compatible as i64)
+    .bind(compatible)
     .bind(&detail)
-    .bind(external_library_api_capable.map(i64::from))
+    .bind(external_library_api_capable)
     .bind(&server.id)
     .execute(&state.db)
     .await?;
@@ -401,11 +399,7 @@ async fn refresh_libraries_inner(
         .map_err(|e| AppError::conflict("immich_error", e.to_string()))?;
     let now = crate::db::now();
     let wanted = exclusion_patterns();
-    let mut tx = state.db.begin().await?;
-    sqlx::query("DELETE FROM immich_libraries WHERE server_id = $1")
-        .bind(&server.id)
-        .execute(&mut *tx)
-        .await?;
+    let mut reconciled = Vec::with_capacity(libraries.len());
     for (done, lib) in libraries.iter().enumerate() {
         task.progress(
             done as u64,
@@ -425,6 +419,14 @@ async fn refresh_libraries_inner(
                 patterns = lib.exclusion_patterns.clone();
             }
         }
+        reconciled.push(patterns);
+    }
+    let mut tx = crate::db::begin_write(&state.db, &format!("libraries:{}", server.id)).await?;
+    sqlx::query("DELETE FROM immich_libraries WHERE server_id = $1")
+        .bind(&server.id)
+        .execute(&mut *tx)
+        .await?;
+    for (lib, patterns) in libraries.iter().zip(&reconciled) {
         sqlx::query(
             "INSERT INTO immich_libraries (id, server_id, name, owner_user_id, import_paths_json, exclusion_patterns_json, asset_count, refreshed_at)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
@@ -434,7 +436,7 @@ async fn refresh_libraries_inner(
         .bind(&lib.name)
         .bind(&lib.owner_id)
         .bind(serde_json::to_string(&lib.import_paths)?)
-        .bind(serde_json::to_string(&patterns)?)
+        .bind(serde_json::to_string(patterns)?)
         .bind(lib.asset_count)
         .bind(&now)
         .execute(&mut *tx)

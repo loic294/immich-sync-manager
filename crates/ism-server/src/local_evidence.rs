@@ -190,7 +190,7 @@ pub(crate) async fn selected_snapshot(
             sqlx::query_as(
                 "SELECT s.id,s.name,f.reason,f.observed_at,s.root_id,s.path,f.paths_json
          FROM share_scan_failures f
-         JOIN shares s ON s.id=f.share_id WHERE s.enabled=1 ORDER BY s.id",
+         JOIN shares s ON s.id=f.share_id WHERE s.enabled ORDER BY s.id",
             )
             .fetch_all(&state.db)
             .await?;
@@ -247,17 +247,15 @@ pub(crate) async fn selected_snapshot(
                     COUNT(*) OVER (PARTITION BY c.share_id,c.peer_id) AS count,
                     ROW_NUMBER() OVER (
                         PARTITION BY c.share_id,c.peer_id ORDER BY c.created_at,c.id
-                    ) AS position
+                    ) AS place
              FROM conflicts c JOIN shares s ON s.id=c.share_id WHERE c.status='open'
-                 AND ($1 IS NULL OR c.share_id IN (SELECT value FROM json_each($2)))
-                 AND ($3 IS NULL OR c.peer_id=$4)
+                 AND ($1::text IS NULL OR c.share_id IN (SELECT jsonb_array_elements_text($1::jsonb)))
+                 AND ($2::text IS NULL OR c.peer_id=$2)
          )
          SELECT share_id,share_name,peer_id,rel_path,count FROM decisions
-         WHERE position<=5 ORDER BY share_id,peer_id,position",
+         WHERE place<=5 ORDER BY share_id,peer_id,place",
     )
     .bind(&share_ids)
-    .bind(&share_ids)
-    .bind(peer_id)
     .bind(peer_id)
     .fetch_all(&state.db)
     .await?;
@@ -336,12 +334,11 @@ pub(crate) async fn selected_snapshot(
     }
     let watches: Vec<Watch> = sqlx::query_as(
         "SELECT m.root_id,m.name,w.last_pass_at FROM watch_status w
-         JOIN mappings m ON m.root_id=w.root_id WHERE w.paused=1 AND
+         JOIN mappings m ON m.root_id=w.root_id WHERE w.paused AND
          (m.library_id IS NOT NULL OR EXISTS(SELECT 1 FROM shares s WHERE s.root_id=m.root_id))
-         AND ($1 IS NULL OR m.root_id IN (SELECT value FROM json_each($2)))
+         AND ($1::text IS NULL OR m.root_id IN (SELECT jsonb_array_elements_text($1::jsonb)))
          ORDER BY m.root_id",
     )
-    .bind(&root_ids)
     .bind(&root_ids)
     .fetch_all(&state.db)
     .await?;
@@ -362,11 +359,10 @@ pub(crate) async fn selected_snapshot(
                 (SELECT COUNT(*) FROM scan_work w
                  WHERE w.library_id=s.library_id AND w.id>s.acked_through) AS pending
          FROM scan_schedule s LEFT JOIN immich_libraries l ON l.id=s.library_id
-         WHERE s.running=0 AND s.last_error IS NOT NULL
-             AND ($1 IS NULL OR s.library_id IN (SELECT value FROM json_each($2)))
+         WHERE NOT s.running AND s.last_error IS NOT NULL
+             AND ($1::text IS NULL OR s.library_id IN (SELECT jsonb_array_elements_text($1::jsonb)))
          ORDER BY s.library_id",
     )
-    .bind(&library_ids)
     .bind(&library_ids)
     .fetch_all(&state.db)
     .await?;

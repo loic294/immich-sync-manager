@@ -730,10 +730,12 @@ async fn awaiting_asset_id(state: &AppState, id: &str) -> bool {
         "SELECT EXISTS (SELECT 1 FROM operation_items i JOIN operations o ON o.id = i.operation_id
          JOIN uploads u ON u.operation_id = o.id
          WHERE i.operation_id = $1 AND i.kind = 'publish_upload' AND i.status = 'done'
-           AND i.result_json IS NOT NULL AND json_extract(i.result_json, '$.asset_id') IS NULL
-           AND (json_extract(u.request_json, '$.existing_original.name') IS NOT NULL
-                OR EXISTS (SELECT 1 FROM json_each(u.request_json, '$.files') f
-                           WHERE json_extract(f.value, '$.role') = 'original'))
+           AND i.result_json IS NOT NULL AND (i.result_json::jsonb) ->> 'asset_id' IS NULL
+           AND ((u.request_json::jsonb) -> 'existing_original' ->> 'name' IS NOT NULL
+                OR EXISTS (SELECT 1 FROM jsonb_array_elements(
+                               CASE WHEN jsonb_typeof((u.request_json::jsonb) -> 'files') = 'array'
+                                    THEN (u.request_json::jsonb) -> 'files' ELSE '[]'::jsonb END) f
+                           WHERE f ->> 'role' = 'original'))
            AND (o.finished_at IS NULL OR o.finished_at >= $2))",
     )
     .bind(id)
