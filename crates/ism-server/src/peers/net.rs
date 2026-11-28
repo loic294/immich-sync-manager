@@ -160,7 +160,8 @@ pub(super) fn http_failure(status: reqwest::StatusCode, body: &str) -> String {
 pub async fn mark(state: &AppState, peer_id: &str, result: Result<(), String>) {
     let time = chrono::Utc::now();
     let now = crate::db::ts(time);
-    let current: Result<Option<(String, Option<String>, Option<String>)>, _> =
+    type PeerConnection = (String, Option<String>, Option<String>);
+    let current: Result<Option<PeerConnection>, _> =
         sqlx::query_as("SELECT status, last_seen_at, last_error FROM peers WHERE id = $1")
             .bind(peer_id)
             .fetch_optional(&state.db)
