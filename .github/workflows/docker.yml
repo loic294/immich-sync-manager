@@ -16,8 +16,31 @@ env:
   IMAGE: ghcr.io/${{ github.repository }}
 
 jobs:
+  test:
+    name: Rust tests (PostgreSQL)
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s
+          --health-retries 12
+    env:
+      ISM_TEST_DATABASE_URL: postgres://postgres:ci@127.0.0.1:5432/postgres
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Run Rust tests
+        run: cargo test --workspace
+
   build:
     name: Build ${{ matrix.arch }}
+    needs: test
     if: github.ref == 'refs/heads/main'
     strategy:
       fail-fast: false
@@ -58,8 +81,16 @@ jobs:
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
         run: |
-          trap 'docker logs ism-smoke; docker rm -f ism-smoke' EXIT
-          docker run -d --name ism-smoke \
+          trap 'docker logs ism-smoke; docker rm -f ism-smoke ism-smoke-pg; docker network rm ism-smoke-net' EXIT
+          docker network create ism-smoke-net
+          docker run -d --name ism-smoke-pg --network ism-smoke-net \
+            -e POSTGRES_PASSWORD=smoke postgres:16
+          for attempt in {1..30}; do
+            docker exec ism-smoke-pg pg_isready -U postgres && break
+            sleep 2
+          done
+          docker run -d --name ism-smoke --network ism-smoke-net \
+            -e ISM_DATABASE_URL=postgres://postgres:smoke@ism-smoke-pg:5432/postgres \
             --tmpfs /data:uid=1000,gid=1000 \
             -p 127.0.0.1:18080:8080 "$IMAGE@$DIGEST"
           for attempt in {1..30}; do

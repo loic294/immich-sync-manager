@@ -28,10 +28,16 @@ services:
       # CHANGE ME: every library folder Immich imports, mounted under /mnt. The paths do not need to
       # match Immich's: the Mappings page links each folder to its Immich import path.
       - /example/photos:/mnt/photos
-      # Database and encryption key. Must be writable by the user above.
+      # Encryption key and staging data. Must be writable by the user above.
       - ./ism-data:/data
 
+    depends_on:
+      db:
+        condition: service_healthy
+
     environment:
+      # CHANGE ME: use the same password as POSTGRES_PASSWORD below.
+      ISM_DATABASE_URL: postgres://ism:CHANGE_ME@db:5432/ism
       # CHANGE ME: your time zone (used for allowed sync hours unless a schedule sets its own).
       TZ: UTC
       # Set to "true" when the UI is served over HTTPS (reverse proxy).
@@ -56,6 +62,24 @@ services:
       options:
         max-size: "10m"
         max-file: "3"
+
+  # ISM's own state database (not Immich's). Keep its volume: it holds every setting and sync record.
+  db:
+    image: postgres:16
+    container_name: immich-sync-manager-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ism
+      # CHANGE ME: a long random password, the same one as in ISM_DATABASE_URL above.
+      POSTGRES_PASSWORD: CHANGE_ME
+      POSTGRES_DB: ism
+    volumes:
+      - ./ism-db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ism -d ism"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
 
 # networks:
 #   immich:

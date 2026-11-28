@@ -42,7 +42,7 @@ does not schedule another scan.
 Each detected outside change (or ISM request) in a library's import path sets its synchronization
 to run **2 minutes** later (`ISM_SCAN_DELAY_SECS`); every further change restarts the timer. A due
 batch waits while a managed operation holds or prepares the server's write barrier. Exact paths,
-change kinds and requests arriving during a running batch are saved in SQLite and survive restarts.
+change kinds and requests arriving during a running batch are saved in the database and survive restarts.
 
 Outside additions and removals first use the fork's `/libraries/:id/files/add` and `files/remove`
 APIs. Successfully handled files cause **no scan**. Modified files have no direct update endpoint,

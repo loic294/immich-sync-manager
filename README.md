@@ -158,7 +158,7 @@ default to 25. Available page sizes range from 25 to 5,000.
 
 ## Development
 
-Rust (Axum, SQLx/SQLite) in `crates/`, Lit + DaisyUI web UI in `web/`, the same layout as
+Rust (Axum, SQLx/PostgreSQL) in `crates/`, Lit + DaisyUI web UI in `web/`, the same layout as
 Open Photo Manager. `make check` runs every gate; `make clean` removes generated Rust build
 artifacts. See [AGENTS.md](AGENTS.md).
 Development and test builds disable debug symbols and incremental compilation to limit disk use.

@@ -3,7 +3,9 @@
 ISM is one container. It needs:
 
 - the **same library folders Immich imports**, mounted under `/mnt` (read-write);
-- a writable **data folder** at `/data` (SQLite database and the key that encrypts stored passwords);
+- a writable **data folder** at `/data` (the key that encrypts stored passwords);
+- a **PostgreSQL 16** database for ISM's own state (the example compose file adds one next to ISM;
+  set `ISM_DATABASE_URL`);
 - network access to the **Immich server** (HTTP API) and, for path/owner changes, to **Immich's
   PostgreSQL** database;
 - for peer sync, a private network between instances (for example Netbird).
@@ -41,6 +43,15 @@ publication is private, the package owner can change visibility in the package's
 To use it, replace the example service's `image:` with the address above and remove its `build:`
 block. Then run `docker compose pull && docker compose up -d` from the directory containing your
 Compose file. Windows Docker Desktop must use Linux containers.
+
+## Upgrading from the SQLite version
+
+On first start with an empty PostgreSQL database, ISM imports only the configuration from
+`/data/ism.sqlite` (admin users, Immich servers and libraries, mappings, peers, shares, watch
+settings and tokens). Sync progress, operations, failures and recoveries are not imported: the
+folders are scanned afresh and anything that needs a decision is raised for that file only. The old
+file is never modified; keep it as a backup. Upgrade all linked instances at about the same time,
+because their sync progress restarts together.
 
 ## Linux
 
@@ -100,7 +111,9 @@ Docker log history.
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `ISM_LISTEN` | `0.0.0.0:8080` | Listen address. |
-| `ISM_DATA_DIR` | `/data` | Database and key. |
+| `ISM_DATABASE_URL` | required | ISM's PostgreSQL database, e.g. `postgres://ism:<password>@db:5432/ism`. |
+| `ISM_DATA_DIR` | `/data` | Encryption key and staging data. |
+| `ISM_LEGACY_IMPORT` | unset | Set to `off` to skip the one-time import of settings from an old `/data/ism.sqlite`. |
 | `ISM_MOUNTS_DIR` | `/mnt` | Folders offered on the Mappings page. |
 | `ISM_WEB_DIR` | `/app/web` | Built web UI. |
 | `ISM_SECURE_COOKIES` | unset | `true` when served over HTTPS. |

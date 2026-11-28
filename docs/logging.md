@@ -44,9 +44,9 @@ filter over global `debug` or `trace`, which also enables third-party library di
 At `debug`, `collected imported upload asset activity` records the query's elapsed milliseconds,
 exact matching item count, and returned row count (at most five). The count includes all published
 uploads still awaiting an asset ID; the row limit applies only to examples. This is a fresh database
-snapshot, not a cache. Its duration alone does not identify a SQLite lock holder.
+snapshot, not a cache. Its duration alone does not identify a database lock holder.
 
-Instrumented immediate SQLite transactions log `pool_wait_ms`, `begin_wait_ms`, `body_ms`, and
+Instrumented write transactions (each takes a narrow per-scope lock) log `pool_wait_ms`, `begin_wait_ms`, `body_ms`, and
 `commit_ms` separately, with a static `op` name and an `items` count. This covers peer event and
 inventory receipts, peer activity and outgoing recovery snapshots, and scan-backlog writes.
 Peer counts describe incoming page/snapshot rows, not rows actually written; scan collection
@@ -170,7 +170,7 @@ Retained peer inbox and inventory errors describe the last recorded attempt; gen
 by themselves establish that work is still blocked.
 
 Activity starts, progress, and outcomes are recorded in memory immediately, then persisted by a
-retrying background reporter. SQLite contention or recording failures do not delay the observed
+retrying background reporter. Database contention or recording failures do not delay the observed
 work or replace its actual result. Unsaved outcomes stay in the live section until committed;
 warnings distinguish in-memory evidence from durable history and report persistence failures.
 If ISM stops before a start is saved, that run cannot be recovered. If only its start/progress was

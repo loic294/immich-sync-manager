@@ -1,6 +1,6 @@
 # Immich Sync Manager: rules for coding agents
 
-Rust workspace (`crates/ism-core`: pure logic and DTOs; `crates/ism-server`: Axum server, SQLite,
+Rust workspace (`crates/ism-core`: pure logic and DTOs; `crates/ism-server`: Axum server, PostgreSQL state database,
 Immich API/DB access, workers) plus the web UI in `web/` (its own rules: `web/AGENTS.md`).
 
 ## Commands

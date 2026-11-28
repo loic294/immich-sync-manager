@@ -13,7 +13,8 @@ ISM_LISTEN ?= 127.0.0.1:8080
 check: check-rust check-web check-scripts
 
 check-rust:
-	cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace
+	cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings
+	ISM_TEST_DATABASE_URL="$${ISM_TEST_DATABASE_URL:-$$(scripts/test-postgres.sh start)}" cargo test --workspace
 
 check-web:
 	test -d web/node_modules || npm --prefix web ci
