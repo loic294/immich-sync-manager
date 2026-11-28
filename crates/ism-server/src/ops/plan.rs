@@ -215,7 +215,7 @@ impl<'a> Ctx<'a> {
                  WHERE p.operation_id=$1 AND p.kind='delete'
                  AND (p.peer_id=$2 OR ($3 AND EXISTS(SELECT 1 FROM conflicts c WHERE
                     c.id=p.conflict_id AND c.peer_id=p.peer_id AND c.status='resolving'
-                    AND json_extract(c.remote_json,'$.deleted')=1)))",
+                    AND (c.remote_json::jsonb)->>'deleted'='true')))",
             )
             .bind(operation_id)
             .bind(peer_id)
@@ -1354,7 +1354,7 @@ struct TrashRow {
 
 #[allow(clippy::type_complexity)]
 async fn trash_row(ctx: &Ctx<'_>, trash_id: &str) -> AppResult<TrashRow> {
-    let row: Option<(String, String, String, String, Option<String>, Option<String>, Option<String>, i64, Option<String>)> = sqlx::query_as(
+    let row: Option<(String, String, String, String, Option<String>, Option<String>, Option<String>, bool, Option<String>)> = sqlx::query_as(
         "SELECT root_id, path, quarantine_rel, asset_ids_json, server_id, restored_at, purged_at, is_folder, file_inventory_json FROM trash WHERE id = $1",
     )
     .bind(trash_id)
@@ -1392,7 +1392,7 @@ async fn trash_row(ctx: &Ctx<'_>, trash_id: &str) -> AppResult<TrashRow> {
         quarantine_rel,
         asset_ids: serde_json::from_str(&ids)?,
         server_id,
-        is_folder: is_folder != 0,
+        is_folder,
         file_inventory: inventory
             .map(|json| serde_json::from_str(&json))
             .transpose()?,

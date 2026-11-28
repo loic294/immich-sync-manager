@@ -727,10 +727,9 @@ async fn fill_asset_ids_reporting(
         "SELECT u.request_json, i.operation_id, i.idx FROM uploads u
          JOIN operation_items i ON i.operation_id = u.operation_id
          WHERE i.kind = 'publish_upload' AND i.status = 'done' AND i.result_json IS NOT NULL
-           AND json_extract(i.result_json, '$.asset_id') IS NULL AND u.created_at >= $1
-           AND (json_extract(u.request_json, '$.existing_original.name') IS NOT NULL
-                OR EXISTS (SELECT 1 FROM json_each(u.request_json, '$.files') f
-                           WHERE json_extract(f.value, '$.role') = 'original'))
+           AND (CASE WHEN i.result_json IS JSON THEN (i.result_json::jsonb)->>'asset_id' END) IS NULL
+           AND u.created_at >= $1
+           AND u.has_original IS DISTINCT FROM FALSE
          ORDER BY u.created_at LIMIT 500",
     )
     .bind(&cutoff)
@@ -772,8 +771,10 @@ async fn fill_asset_ids_reporting(
             continue;
         };
         let updated = sqlx::query(
-            "UPDATE operation_items SET result_json = json_set(result_json, '$.asset_id', $1)
-             WHERE operation_id = $2 AND idx = $3 AND json_extract(result_json, '$.asset_id') IS NULL",
+            "UPDATE operation_items SET result_json = jsonb_set(result_json::jsonb, '{asset_id}', to_jsonb($1::text))::text
+             WHERE operation_id = $2 AND idx = $3
+               AND (CASE WHEN result_json IS JSON OBJECT THEN (result_json::jsonb)->>'asset_id' END) IS NULL
+               AND result_json IS JSON OBJECT",
         )
         .bind(&asset_id)
         .bind(&operation_id)

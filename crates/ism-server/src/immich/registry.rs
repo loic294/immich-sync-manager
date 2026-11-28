@@ -48,13 +48,11 @@ fn server_from_row(row: &sqlx::postgres::PgRow) -> AppResult<Server> {
         name: row.try_get("name")?,
         url: row.try_get("url")?,
         database_url_enc: row.try_get("database_url_enc")?,
-        direct_writes_enabled: row.try_get::<i64, _>("direct_writes_enabled")? != 0,
+        direct_writes_enabled: row.try_get::<bool, _>("direct_writes_enabled")?,
         external_library_move_mode: move_mode,
-        external_library_api_capable: row
-            .try_get::<Option<i64>, _>("external_library_api_capable")?
-            .map(|value| value != 0),
+        external_library_api_capable: row.try_get::<Option<bool>, _>("external_library_api_capable")?,
         version: row.try_get("version")?,
-        compatible: row.try_get::<i64, _>("compatible")? != 0,
+        compatible: row.try_get::<bool, _>("compatible")?,
         compatibility_detail: row.try_get("compatibility_detail")?,
         maintenance: serde_json::from_str(&maintenance)?,
     })
