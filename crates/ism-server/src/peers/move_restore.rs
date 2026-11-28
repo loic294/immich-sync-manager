@@ -200,7 +200,8 @@ async fn request_choice(
     } else {
         None
     };
-    let mut tx = crate::db::begin_write(&state.db, "global").await?;
+    let mut tx =
+        crate::db::begin_write(&state.db, &format!("op:{}", plan.operation_id)).await?;
     if let Some(id) = &plan.conflict_id {
         let (status, recovery_state): (String, Option<String>) = sqlx::query_as(
             "SELECT c.status,r.state FROM conflicts c
@@ -290,8 +291,9 @@ async fn request_choice(
         }
     }
     sqlx::query(
-        "INSERT OR IGNORE INTO sync_recovery_links(recovery_id,kind,target_id)
-         SELECT id,'conflict',$1 FROM sync_recovery WHERE kind='operation' AND target_id=$2",
+        "INSERT INTO sync_recovery_links(recovery_id,kind,target_id)
+         SELECT id,'conflict',$1::text FROM sync_recovery WHERE kind='operation' AND target_id=$2
+         ON CONFLICT DO NOTHING",
     )
     .bind(&plan.conflict_id)
     .bind(&plan.operation_id)
@@ -425,7 +427,8 @@ pub(in crate::peers) async fn approve(
         children: Vec::new(),
         goals: BTreeMap::new(),
     });
-    let mut tx = crate::db::begin_write(&state.db, "global").await?;
+    let mut tx =
+        crate::db::begin_write(&state.db, &format!("op:{}", plan.operation_id)).await?;
     let updated = sqlx::query(
         "UPDATE conflicts SET status='resolving',resolution=$1 WHERE id=$2 AND status='open'",
     )
@@ -535,7 +538,8 @@ async fn reassociate_orphan(state: &AppState, plan: &mut Restoration) -> AppResu
             "the restoration changed during conflict recovery",
         ));
     }
-    let mut tx = crate::db::begin_write(&state.db, "global").await?;
+    let mut tx =
+        crate::db::begin_write(&state.db, &format!("op:{}", plan.operation_id)).await?;
     let conflicts: Vec<(String, String, String, Option<String>, String)> = sqlx::query_as(
         "SELECT id,kind,peer_id,remote_from,status FROM conflicts
          WHERE share_id=$1 AND rel_path=$2 AND status IN ('open','resolving')",
@@ -583,8 +587,9 @@ async fn reassociate_orphan(state: &AppState, plan: &mut Restoration) -> AppResu
                 return Err(unverified("restoration changed during conflict recovery"));
             }
             sqlx::query(
-                "INSERT OR IGNORE INTO sync_recovery_links(recovery_id,kind,target_id)
-                 SELECT id,'conflict',$1 FROM sync_recovery WHERE kind='operation' AND target_id=$2",
+                "INSERT INTO sync_recovery_links(recovery_id,kind,target_id)
+                 SELECT id,'conflict',$1::text FROM sync_recovery WHERE kind='operation' AND target_id=$2
+                 ON CONFLICT DO NOTHING",
             )
             .bind(id)
             .bind(&plan.operation_id)
@@ -865,7 +870,8 @@ pub(in crate::peers) async fn restore_missing_folder(
     // Authenticate the whole current tree before taking the local replication lock.
     let remote = move_decisions::evidence(state, &c).await?;
     let journaled: bool = sqlx::query_scalar(
-        "SELECT COALESCE(json_type(journal_json,'$.execution_steps')='array',0)
+        "SELECT COALESCE(CASE WHEN journal_json IS JSON OBJECT
+                THEN jsonb_typeof((journal_json::jsonb)->'execution_steps')='array' END, FALSE)
          FROM operation_items WHERE operation_id=$1 AND idx=0",
     )
     .bind(operation_id)
@@ -903,12 +909,13 @@ pub(in crate::peers) async fn restore_missing_folder(
             "local folder changed during evidence collection",
         ));
     }
-    let mut tx = crate::db::begin_write(&state.db, "global").await?;
+    let mut tx = crate::db::begin_write(&state.db, &format!("op:{operation_id}")).await?;
     let sentinel = format!("folder-restore:{operation_id}");
     sqlx::query(
-        "INSERT OR IGNORE INTO pending_peer_ops
+        "INSERT INTO pending_peer_ops
          (operation_id,idx,share_id,kind,from_path,to_path,vv_json,peer_id)
-         VALUES ($1,0,$2,'folder_restore',$3,$4,$5,$6)",
+         SELECT $1,0,$2,'folder_restore',$3,$4,$5,$6
+         WHERE NOT EXISTS(SELECT 1 FROM pending_peer_ops WHERE operation_id=$1 AND kind='folder_restore')",
     )
     .bind(&sentinel)
     .bind(&plan.share_id)
@@ -921,8 +928,9 @@ pub(in crate::peers) async fn restore_missing_folder(
     // A missing-operation sentinel prevents prerequisite downloads being mistaken for final
     // move completion. The authoritative original operation remains the final target.
     sqlx::query(
-        "INSERT OR IGNORE INTO sync_recovery_links(recovery_id,kind,target_id)
-         SELECT id,'operation',$1 FROM sync_recovery WHERE kind='operation' AND target_id=$2",
+        "INSERT INTO sync_recovery_links(recovery_id,kind,target_id)
+         SELECT id,'operation',$1::text FROM sync_recovery WHERE kind='operation' AND target_id=$2
+         ON CONFLICT DO NOTHING",
     )
     .bind(&sentinel)
     .bind(operation_id)
@@ -957,9 +965,10 @@ pub(in crate::peers) async fn restore_missing_folder(
         .execute(&mut *tx)
         .await?;
         sqlx::query(
-            "INSERT OR IGNORE INTO sync_recovery_links(recovery_id,kind,target_id)
+            "INSERT INTO sync_recovery_links(recovery_id,kind,target_id)
              SELECT r.id,'transfer',t.id FROM sync_recovery r JOIN transfers t ON t.restore_parent_operation_id=r.target_id
-             WHERE r.kind='operation' AND r.target_id=$1",
+             WHERE r.kind='operation' AND r.target_id=$1
+             ON CONFLICT DO NOTHING",
         ).bind(operation_id).execute(&mut *tx).await?;
     }
     tx.commit().await?;
@@ -1092,7 +1101,7 @@ async fn validate_manifest_for_resume(
             ));
         }
         plan.remote = current;
-        let mut tx = crate::db::begin_write(&state.db, "global").await?;
+        let mut tx = crate::db::begin_write(&state.db, &format!("op:{operation_id}")).await?;
         for file in &plan.remote.files {
             let target = move_decisions::rebase(&file.path, &plan.remote.location, &plan.source)?;
             sqlx::query(
@@ -1233,7 +1242,7 @@ async fn cleanup_finished_plan(
 ) -> AppResult<()> {
     let sentinel = format!("folder-restore:{operation_id}");
     let _guard = state.replication_operation_lock.lock().await;
-    let mut tx = crate::db::begin_write(&state.db, "global").await?;
+    let mut tx = crate::db::begin_write(&state.db, &format!("op:{operation_id}")).await?;
     let raw: Option<String> = sqlx::query_scalar(
         "SELECT p.vv_json FROM pending_peer_ops p
          LEFT JOIN conflicts c ON c.id=p.conflict_id
@@ -1455,7 +1464,8 @@ async fn create_file_child(
         .ok_or_else(|| unverified("approved generation disappeared"))?;
     generation.goals.insert(remote.path.clone(), goal);
     generation.children.push(child.clone());
-    let mut tx = crate::db::begin_write(&state.db, "global").await?;
+    let mut tx =
+        crate::db::begin_write(&state.db, &format!("op:{}", plan.operation_id)).await?;
     sqlx::query(
         "INSERT INTO conflicts(id,share_id,rel_path,kind,detail,local_json,remote_json,remote_vv_json,peer_id,status,resolution,created_at)
          VALUES($1,$2,$3,'content','Explicit approved folder restoration generation',$4,$5,$6,$7,'open',$8,$9)",
@@ -1478,8 +1488,9 @@ async fn create_file_child(
     .execute(&mut *tx)
     .await?;
     sqlx::query(
-        "INSERT OR IGNORE INTO sync_recovery_links(recovery_id,kind,target_id)
-         SELECT id,'conflict',$1 FROM sync_recovery WHERE kind='operation' AND target_id=$2",
+        "INSERT INTO sync_recovery_links(recovery_id,kind,target_id)
+         SELECT id,'conflict',$1::text FROM sync_recovery WHERE kind='operation' AND target_id=$2
+         ON CONFLICT DO NOTHING",
     )
     .bind(&child)
     .bind(&plan.operation_id)
@@ -1749,7 +1760,8 @@ async fn finish_tree_generation(
         .ok_or_else(|| unverified("approved generation disappeared"))?
         .children
         .push(child.clone());
-    let mut tx = crate::db::begin_write(&state.db, "global").await?;
+    let mut tx =
+        crate::db::begin_write(&state.db, &format!("op:{}", plan.operation_id)).await?;
     sqlx::query(
         "INSERT INTO conflicts(id,share_id,rel_path,kind,detail,local_json,remote_json,remote_vv_json,peer_id,status,resolution,created_at,remote_from)
          VALUES($1,$2,$3,'folder_move','Approved folder restoration tree choice',$4,$5,$6,$7,'open',$8,$9,$10)",
@@ -1774,8 +1786,9 @@ async fn finish_tree_generation(
     .execute(&mut *tx)
     .await?;
     sqlx::query(
-        "INSERT OR IGNORE INTO sync_recovery_links(recovery_id,kind,target_id)
-         SELECT id,'conflict',$1 FROM sync_recovery WHERE kind='operation' AND target_id=$2",
+        "INSERT INTO sync_recovery_links(recovery_id,kind,target_id)
+         SELECT id,'conflict',$1::text FROM sync_recovery WHERE kind='operation' AND target_id=$2
+         ON CONFLICT DO NOTHING",
     )
     .bind(&child)
     .bind(&plan.operation_id)
@@ -1858,7 +1871,8 @@ async fn discard_unstarted_tree_child(
         return Err(unverified("tree changed during its managed decision"));
     }
     generation.children.retain(|id| id != child);
-    let mut tx = crate::db::begin_write(&state.db, "global").await?;
+    let mut tx =
+        crate::db::begin_write(&state.db, &format!("op:{}", plan.operation_id)).await?;
     sqlx::query("DELETE FROM sync_recovery_links WHERE kind='conflict' AND target_id=$1")
         .bind(child)
         .execute(&mut *tx)
