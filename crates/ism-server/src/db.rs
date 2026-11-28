@@ -729,29 +729,3 @@ mod tests {
         db.close().await;
     }
 }
-
-/// Temporary compile shim for tests that counted SQLite VM opcodes; they must be rewritten.
-#[cfg(test)]
-pub(crate) trait OpcodeShim {
-    async fn lock_handle(&mut self) -> anyhow::Result<OpcodeHandle>;
-}
-
-#[cfg(test)]
-pub(crate) struct OpcodeHandle;
-
-#[cfg(test)]
-impl OpcodeHandle {
-    pub(crate) fn set_progress_handler<F: FnMut() -> bool + Send + 'static>(
-        &mut self,
-        _ops: i32,
-        _handler: F,
-    ) {
-    }
-}
-
-#[cfg(test)]
-impl OpcodeShim for sqlx::pool::PoolConnection<sqlx::Postgres> {
-    async fn lock_handle(&mut self) -> anyhow::Result<OpcodeHandle> {
-        Ok(OpcodeHandle)
-    }
-}
