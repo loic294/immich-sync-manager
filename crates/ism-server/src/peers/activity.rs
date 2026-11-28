@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use ism_core::dto::{Location, SyncActivity, SyncPage, SyncProgress};
 use serde::{Deserialize, Serialize};
-use sqlx::{Row, PgConnection};
+use sqlx::{PgConnection, Row};
 
 use super::net;
 use crate::db;
@@ -121,7 +121,7 @@ pub(super) async fn refresh_snapshot(
 const CTE: &str = "
 WITH received AS (
     SELECT id,peer_id,share_id,rel_path,size,bytes_done,error,queued_at,
-           NULL AS finished_at,NULL AS operation_id,status,run_id,0 AS readd_available
+           NULL::text AS finished_at,NULL::text AS operation_id,status,run_id,false AS readd_available
     FROM transfers
     UNION ALL
     SELECT h.id,h.peer_id,h.share_id,h.rel_path,h.size,h.size,
@@ -132,7 +132,7 @@ WITH received AS (
            CASE WHEN h.operation_id IS NULL OR o.status = 'completed' THEN 'completed'
                 WHEN o.status IN ('failed','partial','recovery_required') THEN 'failed'
                 WHEN o.status = 'cancelled' THEN 'cancelled' ELSE 'publishing' END,
-           h.run_id,0
+           h.run_id,false
     FROM transfer_history h LEFT JOIN operations o ON o.id = h.operation_id
     UNION ALL
     SELECT 'operation:' || p.operation_id || ':' || p.idx,p.peer_id,p.share_id,
@@ -142,34 +142,32 @@ WITH received AS (
                 WHEN o.status = 'running' THEN 'publishing'
                 WHEN o.status IN ('failed','partial','recovery_required','cancelled') THEN 'failed'
                 ELSE 'completed' END,'',
-           CASE WHEN o.status IN ('failed','partial','cancelled')
-                OR (o.status = 'recovery_required' AND o.recovery_resolved != 0)
-                THEN 1 ELSE 0 END
+           o.status IN ('failed','partial','cancelled')
+                OR (o.status = 'recovery_required' AND o.recovery_resolved)
     FROM pending_peer_ops p JOIN operations o ON o.id = p.operation_id
     JOIN operation_items i ON i.operation_id = p.operation_id AND i.idx = p.idx
     UNION ALL
     SELECT 'operation:' || p.operation_id || ':0',p.peer_id,p.share_id,
-           json_extract(p.event_json,'$.data.path'),0,0,i.error_message,
+           (CASE WHEN p.event_json IS JSON THEN p.event_json::jsonb END)->'data'->>'path',0,0,i.error_message,
            o.created_at,o.finished_at,p.operation_id,
            CASE WHEN o.status IN ('queued','waiting_maintenance') THEN 'queued'
                 WHEN o.status = 'running' THEN 'publishing'
                 WHEN o.status IN ('failed','partial','recovery_required','cancelled') THEN 'failed'
                 ELSE 'completed' END,'',
-           CASE WHEN o.status IN ('failed','partial','cancelled')
-                OR (o.status = 'recovery_required' AND o.recovery_resolved != 0)
-                THEN 1 ELSE 0 END
+           o.status IN ('failed','partial','cancelled')
+                OR (o.status = 'recovery_required' AND o.recovery_resolved)
     FROM pending_peer_events p JOIN operations o ON o.id = p.operation_id
     JOIN operation_items i ON i.operation_id = p.operation_id AND i.idx = 0
 ), activity AS (
-    SELECT received.*,0 AS outgoing,NULL AS remote_destination FROM received
+    SELECT received.*,false AS outgoing,NULL::text AS remote_destination FROM received
     UNION ALL
-    SELECT c.id,c.peer_id,s.id,json_extract(c.activity_json,'$.relative_path'),
-           json_extract(c.activity_json,'$.size'),json_extract(c.activity_json,'$.bytes_done'),
-           json_extract(c.activity_json,'$.error'),json_extract(c.activity_json,'$.queued_at'),
-           json_extract(c.activity_json,'$.finished_at'),json_extract(c.activity_json,'$.operation_id'),
-           json_extract(c.activity_json,'$.status'),'',0,1,
-           json_extract(c.activity_json,'$.destination_path')
-    FROM outgoing_sync c JOIN shares s ON s.name = json_extract(c.activity_json,'$.share_name')
+    SELECT c.id,c.peer_id,s.id,c.activity_json::jsonb->>'relative_path',
+           (c.activity_json::jsonb->>'size')::bigint,(c.activity_json::jsonb->>'bytes_done')::bigint,
+           c.activity_json::jsonb->>'error',c.activity_json::jsonb->>'queued_at',
+           c.activity_json::jsonb->>'finished_at',c.activity_json::jsonb->>'operation_id',
+           c.activity_json::jsonb->>'status','',false,true,
+           c.activity_json::jsonb->>'destination_path'
+    FROM outgoing_sync c JOIN shares s ON s.name = c.activity_json::jsonb->>'share_name'
 )";
 
 struct Selection<'a> {
@@ -186,9 +184,9 @@ async fn select(
     name: &str,
     q: Selection<'_>,
 ) -> AppResult<(Vec<SyncActivity>, i64)> {
-    let filter = "t.outgoing <= $1 AND ($2 IS NULL OR t.peer_id = $2)
-        AND ($3 IS NULL OR t.id IN (SELECT value FROM json_each($3)))
-        AND ($4 = 'all' OR ($4 = 'completed') = (t.status = 'completed'))";
+    let filter = "t.outgoing <= $1 AND ($2::text IS NULL OR t.peer_id = $2)
+        AND ($3::text IS NULL OR t.id IN (SELECT jsonb_array_elements_text($3::text::jsonb)))
+        AND ($4::text = 'all' OR ($4::text = 'completed') = (t.status = 'completed'))";
     let total = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "{CTE} SELECT COUNT(*) FROM activity t
          JOIN shares s ON s.id = t.share_id JOIN mappings m ON m.root_id = s.root_id
@@ -253,7 +251,7 @@ async fn select(
                 queued_at: r.try_get("queued_at")?,
                 finished_at: r.try_get("finished_at")?,
                 operation_id: r.try_get("operation_id")?,
-                readd_available: r.try_get::<i64, _>("readd_available")? != 0,
+                readd_available: r.try_get("readd_available")?,
             })
         })
         .collect::<Result<Vec<_>, sqlx::Error>>()?;
@@ -272,16 +270,16 @@ fn estimate(progress: &mut SyncProgress) {
 async fn progress(conn: &mut PgConnection, peer: Option<&str>) -> AppResult<SyncProgress> {
     let row = sqlx::query(sqlx::AssertSqlSafe(format!(
         "{CTE} SELECT COUNT(*) AS files_total,
-            COALESCE(SUM(t.status = 'completed'),0) AS files_completed,
-            COALESCE(SUM(t.size),0) AS bytes_total,
-            COALESCE(SUM(min(t.size,max(t.bytes_done,0))),0) AS bytes_done,
-            COALESCE(SUM(t.status = 'queued'),0) AS queued,
-            COALESCE(SUM(t.status = 'running'),0) AS running,
-            COALESCE(SUM(t.status = 'publishing'),0) AS publishing,
-            COALESCE(SUM(t.status IN ('failed','cancelled')),0) AS failed
+            COUNT(*) FILTER (WHERE t.status = 'completed') AS files_completed,
+            COALESCE(SUM(t.size),0)::bigint AS bytes_total,
+            COALESCE(SUM(LEAST(t.size,GREATEST(t.bytes_done,0))),0)::bigint AS bytes_done,
+            COUNT(*) FILTER (WHERE t.status = 'queued') AS queued,
+            COUNT(*) FILTER (WHERE t.status = 'running') AS running,
+            COUNT(*) FILTER (WHERE t.status = 'publishing') AS publishing,
+            COUNT(*) FILTER (WHERE t.status IN ('failed','cancelled')) AS failed
          FROM received t LEFT JOIN sync_runs r ON r.peer_id = t.peer_id
          WHERE (t.run_id = '' OR r.run_id = t.run_id)
-           AND ($1 IS NULL OR t.peer_id = $1)"
+           AND ($1::text IS NULL OR t.peer_id = $1)"
     )))
     .bind(peer)
     .fetch_one(&mut *conn)
@@ -299,9 +297,9 @@ async fn progress(conn: &mut PgConnection, peer: Option<&str>) -> AppResult<Sync
     };
     let now = chrono::Utc::now();
     let rates: Vec<(i64, String)> = sqlx::query_as(
-        "SELECT SUM(s.bytes),r.started_at FROM sync_byte_samples s
+        "SELECT SUM(s.bytes)::bigint,r.started_at FROM sync_byte_samples s
          JOIN sync_runs r ON r.peer_id = s.peer_id
-         WHERE s.at > $1 AND ($2 IS NULL OR s.peer_id = $3) GROUP BY s.peer_id",
+         WHERE s.at > $1 AND ($2::text IS NULL OR s.peer_id = $3) GROUP BY s.peer_id, r.started_at",
     )
     .bind(now.timestamp_millis() - 60_000)
     .bind(peer)
@@ -383,7 +381,7 @@ pub async fn page(
         }
     }
     let recovering: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM operations WHERE status='recovery_required' AND recovery_resolved=0",
+        "SELECT COUNT(*) FROM operations WHERE status='recovery_required' AND NOT recovery_resolved",
     )
     .fetch_one(&mut *tx)
     .await?;
@@ -419,7 +417,7 @@ pub async fn page(
 
 pub async fn ensure_run(conn: &mut PgConnection, peer: &str) -> AppResult<String> {
     let current: Option<String> =
-        sqlx::query_scalar("SELECT run_id FROM sync_runs WHERE peer_id = $1")
+        sqlx::query_scalar("SELECT run_id FROM sync_runs WHERE peer_id = $1 FOR UPDATE")
             .bind(peer)
             .fetch_optional(&mut *conn)
             .await?;
@@ -460,7 +458,7 @@ pub async fn record_progress(
     done: u64,
     delta: u64,
 ) -> AppResult<bool> {
-    let mut tx = crate::db::begin_write(&state.db, "global").await?;
+    let mut tx = state.db.begin().await?;
     let updated = sqlx::query(
         "UPDATE transfers SET bytes_done = $1,updated_at = $2 WHERE id = $3 AND status = 'running'",
     )
@@ -480,10 +478,13 @@ pub async fn record_progress(
             .bind(i64::try_from(delta).map_err(AppError::internal)?)
             .execute(&mut *tx)
             .await?;
-        sqlx::query("DELETE FROM sync_byte_samples WHERE at <= $1")
-            .bind(now - 60_000)
-            .execute(&mut *tx)
-            .await?;
+        sqlx::query(
+            "DELETE FROM sync_byte_samples WHERE ctid IN
+             (SELECT ctid FROM sync_byte_samples WHERE at <= $1 FOR UPDATE SKIP LOCKED)",
+        )
+        .bind(now - 60_000)
+        .execute(&mut *tx)
+        .await?;
     }
     tx.commit().await?;
     state.emit(ServerEvent::SyncChanged);
@@ -545,7 +546,7 @@ pub async fn changes(state: &AppState, peer: &str, after: i64) -> AppResult<Chan
     };
     let targets: Vec<_> = rows.iter().map(target).collect();
     // Returned rows must carry their recovery, so discovery for them fails closed; it is bounded
-    // to this page so unrelated backlog never holds the response behind the SQLite writer.
+    // to this page so unrelated backlog never holds the response behind a writer.
     super::recovery::discover_targets(
         state,
         &targets
@@ -638,7 +639,10 @@ pub async fn refresh(state: &AppState, peer: &net::Peer) -> Result<(), String> {
         let mut clock =
             db::WriterClock::start("peer_activity_snapshot", batch.changes.len() as u64);
         let mut conn = clock.acquire(&state.db).await.map_err(|e| e.to_string())?;
-        let mut tx = clock.begin(&mut conn, &format!("peer-activity:{}", peer.id)).await.map_err(|e| e.to_string())?;
+        let mut tx = clock
+            .begin(&mut conn, &format!("peer-activity:{}", peer.id))
+            .await
+            .map_err(|e| e.to_string())?;
         for change in &mut batch.changes {
             if let Some(row) = &mut change.activity {
                 if row.id != change.id
@@ -721,7 +725,7 @@ pub async fn unavailable(state: &AppState, peer: &str, error: &str) {
     let updated = sqlx::query(
         "INSERT INTO peer_sync_state (peer_id,error) VALUES ($1,$2)
          ON CONFLICT(peer_id) DO UPDATE SET error = excluded.error
-         WHERE peer_sync_state.error IS NOT excluded.error",
+         WHERE peer_sync_state.error IS DISTINCT FROM excluded.error",
     )
     .bind(peer)
     .bind(error)

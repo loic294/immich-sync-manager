@@ -117,7 +117,7 @@ pub(super) async fn report_retained_waits(state: &AppState) -> AppResult<()> {
         Option<String>,
         Option<String>,
         String,
-        i64,
+        bool,
     );
     let mut after = i64::MIN;
     loop {
@@ -147,7 +147,7 @@ pub(super) async fn report_retained_waits(state: &AppState) -> AppResult<()> {
                     "when peer events are replayed after the operation finishes or is recovered",
                     "peer event waiting for a managed operation",
                 );
-            } else if dependency != 0 {
+            } else if dependency {
                 report_event_wait(
                     state,
                     &peer,
@@ -242,7 +242,7 @@ async fn backfill_share_in(
     state: &AppState,
     share_id: &str,
 ) -> AppResult<Option<Share>> {
-    let row: Option<(String, String, String, String, i64)> = sqlx::query_as(
+    let row: Option<(String, String, String, String, bool)> = sqlx::query_as(
         "SELECT name, root_id, path, peer_ids_json, enabled FROM shares WHERE id = $1",
     )
     .bind(share_id)
@@ -255,7 +255,7 @@ async fn backfill_share_in(
             root_id,
             path: files::parse_rel(&path)?,
             peer_ids: serde_json::from_str(&peers)?,
-            enabled: enabled != 0,
+            enabled,
             junk: state.junk_rules(),
         })
     })
@@ -274,7 +274,7 @@ pub(super) async fn begin_backfill(
     peer: &net::Peer,
     request: &BackfillRequest,
 ) -> AppResult<Option<Share>> {
-    let mut tx = crate::db::begin_write(&state.db, "global").await?;
+    let mut tx = crate::db::begin_write(&state.db, &format!("peer-inbox:{}", peer.id)).await?;
     let share = backfill_share_in(&mut tx, state, &request.share_id).await?;
     let active = share.as_ref().is_some_and(|share| share.includes(&peer.id));
     let result = if active {
@@ -401,7 +401,9 @@ pub(super) async fn admit_inventory(
 ) -> AppResult<()> {
     let mut clock = db::WriterClock::start("peer_inventory_receipt", page.entries.len() as u64);
     let mut conn = clock.acquire(&state.db).await?;
-    let mut tx = clock.begin(&mut conn, &format!("peer-inbox:{}", peer.id)).await?;
+    let mut tx = clock
+        .begin(&mut conn, &format!("peer-inbox:{}", peer.id))
+        .await?;
     let current = backfill_share_in(&mut tx, state, &request.share_id).await?;
     if !current.as_ref().is_some_and(|current| {
         current.includes(&peer.id)
@@ -428,8 +430,8 @@ pub(super) async fn admit_inventory(
         sqlx::query(
             "INSERT INTO peer_backfill_inbox(peer_id, share_id, path, entry_json) VALUES ($1, $2, $3, $4)
              ON CONFLICT(peer_id, share_id, path) DO UPDATE SET
-                 next_entry_json = CASE WHEN operation_id IS NOT NULL THEN excluded.entry_json ELSE NULL END,
-                 entry_json = CASE WHEN operation_id IS NULL THEN excluded.entry_json ELSE entry_json END",
+                 next_entry_json = CASE WHEN peer_backfill_inbox.operation_id IS NOT NULL THEN excluded.entry_json ELSE NULL END,
+                 entry_json = CASE WHEN peer_backfill_inbox.operation_id IS NULL THEN excluded.entry_json ELSE peer_backfill_inbox.entry_json END",
         )
         .bind(&peer.id).bind(&share.id).bind(&entry.path).bind(serde_json::to_string(entry)?)
         .execute(&mut *tx).await?;
@@ -519,7 +521,7 @@ async fn replay_inventory(
             Err(error) => {
                 let updated = sqlx::query(
                     "UPDATE peer_backfill_inbox SET error = $1
-                     WHERE peer_id = $2 AND share_id = $3 AND path = $4 AND error IS NOT $5",
+                     WHERE peer_id = $2 AND share_id = $3 AND path = $4 AND error IS DISTINCT FROM $5",
                 )
                 .bind(error.message())
                 .bind(&peer.id)
@@ -614,7 +616,7 @@ async fn apply_inventory(
             ));
         }
     }
-    let mut tx = crate::db::begin_write(&state.db, "global").await?;
+    let mut tx = crate::db::begin_write(&state.db, &format!("peer-inbox:{}", peer.id)).await?;
     let accepted =
         insert_batch_in(&mut tx, peer, crate::crypto::new_id("peer-backfill"), batch).await?;
     if let Some(accepted) = &accepted {
@@ -723,7 +725,9 @@ pub(super) async fn admit(
 ) -> AppResult<()> {
     let mut clock = db::WriterClock::start("peer_event_receipt", page.events.len() as u64);
     let mut conn = clock.acquire(&state.db).await?;
-    let mut tx = clock.begin(&mut conn, &format!("peer-inbox:{}", peer.id)).await?;
+    let mut tx = clock
+        .begin(&mut conn, &format!("peer-inbox:{}", peer.id))
+        .await?;
     let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM peer_inbox WHERE peer_id = $1")
         .bind(&peer.id)
         .fetch_one(&mut *tx)
@@ -746,8 +750,8 @@ pub(super) async fn admit(
             ));
         }
         sqlx::query(
-            "INSERT OR IGNORE INTO peer_event_receipts(origin, origin_seq, share_name, kind, data_json)
-             VALUES ($1, $2, $3, $4, $5)",
+            "INSERT INTO peer_event_receipts(origin, origin_seq, share_name, kind, data_json)
+             VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING",
         )
         .bind(&event.origin)
         .bind(event.origin_seq)
@@ -853,7 +857,7 @@ pub(super) async fn admit(
 /// Advance only the contiguous application watermark; receipt may be much further ahead.
 async fn advance_in(tx: &mut sqlx::PgConnection, peer_id: &str) -> AppResult<()> {
     sqlx::query(
-        "UPDATE peers SET cursor = MAX(cursor, MIN(received_cursor,
+        "UPDATE peers SET cursor = GREATEST(cursor, LEAST(received_cursor,
              COALESCE((SELECT MIN(seq) - 1 FROM peer_inbox WHERE peer_id = $1 AND status != 'done'), received_cursor)))
          WHERE id = $2",
     )
@@ -879,9 +883,10 @@ pub(super) async fn done_in(
     advertise: bool,
 ) -> AppResult<()> {
     if advertise {
+        super::lock_event_log(&mut *tx).await?;
         sqlx::query(
-            "INSERT OR IGNORE INTO event_log(origin, origin_seq, share_name, kind, data_json, at)
-             VALUES ($1, $2, $3, $4, $5, $6)",
+            "INSERT INTO event_log(origin, origin_seq, share_name, kind, data_json, at)
+             VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING",
         )
         .bind(&event.origin)
         .bind(event.origin_seq)
@@ -915,7 +920,7 @@ pub(super) async fn finish_operation_in(
     let verified: bool = sqlx::query_scalar(
         "SELECT NOT EXISTS(SELECT 1 FROM operation_items i JOIN operations o ON o.id = i.operation_id
              WHERE i.operation_id = $1 AND i.status != 'done'
-               AND NOT (i.status = 'recovery_required' AND o.recovery_resolved != 0))",
+               AND NOT (i.status = 'recovery_required' AND o.recovery_resolved))",
     ).bind(operation_id).fetch_one(&mut *tx).await?;
     if !verified {
         return Ok(());
@@ -938,6 +943,7 @@ pub(super) async fn finish_operation_in(
     .fetch_all(&mut *tx)
     .await?;
     for (peer_id, raw) in rows {
+        crate::db::lock_scope(&mut *tx, &format!("peer-inbox:{peer_id}")).await?;
         let event: PeerEvent = serde_json::from_str(&raw)?;
         done_in(tx, &peer_id, &event, true).await?;
     }
@@ -1030,7 +1036,7 @@ async fn record_error(
     path: Option<&str>,
 ) -> AppResult<bool> {
     let updated = sqlx::query(
-        "UPDATE peer_inbox SET error = $1 WHERE peer_id = $2 AND seq = $3 AND error IS NOT $4",
+        "UPDATE peer_inbox SET error = $1 WHERE peer_id = $2 AND seq = $3 AND error IS DISTINCT FROM $4",
     )
     .bind(error)
     .bind(peer_id)
@@ -1226,7 +1232,7 @@ async fn apply_received(
         .find(|s| s.name == event.share && s.includes(&peer.id));
     let advertise = !known && share.is_some_and(|s| !event.data.excluded(&s.junk));
     if !advertise {
-        let mut tx = crate::db::begin_write(&state.db, "global").await?;
+        let mut tx = crate::db::begin_write(&state.db, &format!("peer-inbox:{}", peer.id)).await?;
         done_in(&mut tx, &peer.id, event, false).await?;
         tx.commit().await?;
         return Ok(false);
@@ -1238,7 +1244,8 @@ async fn apply_received(
     }
     if let Some(resolution) = conflict_decision(state, share, event).await? {
         if matches!(resolution.as_str(), "keep_local" | "skip") {
-            let mut tx = crate::db::begin_write(&state.db, "global").await?;
+            let mut tx =
+                crate::db::begin_write(&state.db, &format!("peer-inbox:{}", peer.id)).await?;
             done_in(&mut tx, &peer.id, event, false).await?;
             tx.commit().await?;
             return Ok(true);
@@ -1254,7 +1261,7 @@ async fn apply_received(
         }
     }
     if event.kind == SHARE_ENABLED {
-        let mut tx = crate::db::begin_write(&state.db, "global").await?;
+        let mut tx = crate::db::begin_write(&state.db, &format!("peer-inbox:{}", peer.id)).await?;
         mark_backfill_in(&mut tx, &share.id, &peer.id).await?;
         done_in(&mut tx, &peer.id, event, true).await?;
         tx.commit().await?;
@@ -1328,7 +1335,7 @@ async fn apply_received(
             ));
         }
     }
-    let mut tx = crate::db::begin_write(&state.db, "global").await?;
+    let mut tx = crate::db::begin_write(&state.db, &format!("peer-inbox:{}", peer.id)).await?;
     let accepted = insert_batch_in(
         &mut tx,
         peer,
@@ -1422,7 +1429,7 @@ async fn conflict_decision(
 /// The awaited file is now under an ignored name: nothing is left to replicate, so the event
 /// completes instead of failing on every replay.
 async fn finish_ignored(state: &AppState, peer: &net::Peer, event: &PeerEvent) -> AppResult<bool> {
-    let mut tx = crate::db::begin_write(&state.db, "global").await?;
+    let mut tx = crate::db::begin_write(&state.db, &format!("peer-inbox:{}", peer.id)).await?;
     done_in(&mut tx, &peer.id, event, false).await?;
     tx.commit().await?;
     Ok(true)
@@ -1490,7 +1497,8 @@ pub(super) async fn verify_content(
             }
             let rel = share.root_rel(&current)?;
             crate::ops::exec::verified_file_absence_at_root(state, &root, &rel).await?;
-            let mut tx = crate::db::begin_write(&state.db, "global").await?;
+            let mut tx =
+                crate::db::begin_write(&state.db, &format!("peer-inbox:{}", peer.id)).await?;
             if super::row_in(&mut tx, &share.id, &current).await?.as_ref() != Some(&row)
                 || root.abs(&rel)?.symlink_metadata().is_ok()
             {
@@ -1511,7 +1519,7 @@ pub(super) async fn verify_content(
     if event.data.vv.compare(&row.vv) == Causality::DominatedBy
         && (row.deleted || row.sha256 != event.data.sha256)
     {
-        let mut tx = crate::db::begin_write(&state.db, "global").await?;
+        let mut tx = crate::db::begin_write(&state.db, &format!("peer-inbox:{}", peer.id)).await?;
         done_in(&mut tx, &peer.id, event, false).await?;
         tx.commit().await?;
         return Ok(true);
@@ -1526,7 +1534,7 @@ pub(super) async fn verify_content(
     if !verified {
         return Ok(false);
     }
-    let mut tx = crate::db::begin_write(&state.db, "global").await?;
+    let mut tx = crate::db::begin_write(&state.db, &format!("peer-inbox:{}", peer.id)).await?;
     done_in(&mut tx, &peer.id, event, true).await?;
     tx.commit().await?;
     Ok(true)
@@ -1656,10 +1664,10 @@ async fn operation_footprints_for(
             .await?;
     let rows: Vec<(String, String, String, String, i64)> = sqlx::query_as(
         "SELECT id, request_json, admitted_server_ids_json, server_ids_json,
-                CASE WHEN recovery_resolved = 0 AND status IN ('partial','recovery_required') THEN 1 ELSE 0 END
+                (CASE WHEN NOT recovery_resolved AND status IN ('partial','recovery_required') THEN 1 ELSE 0 END)::bigint
          FROM operations o WHERE
              status IN ('running','waiting_maintenance')
-             OR (recovery_resolved = 0 AND status IN ('queued','failed','cancelled','partial','recovery_required'))
+             OR (NOT recovery_resolved AND status IN ('queued','failed','cancelled','partial','recovery_required'))
              OR EXISTS(SELECT 1 FROM pending_peer_ops WHERE operation_id = o.id)
              OR EXISTS(SELECT 1 FROM pending_peer_events WHERE operation_id = o.id)",
     ).fetch_all(&state.db).await?;
@@ -1750,23 +1758,26 @@ pub(super) async fn publication_conflict_parents(
          JOIN sync_recovery_links l ON l.kind='conflict' AND l.target_id=c.id
          JOIN sync_recovery r ON r.id=l.recovery_id AND r.kind='operation' AND r.state='needs_decision'
          JOIN operations o ON o.id=r.target_id AND o.source='peer' AND o.status='failed'
-             AND o.recovery_resolved=0 AND o.cancel_requested=0
+             AND o.recovery_resolved=false AND o.cancel_requested=false
          JOIN operation_items i ON i.operation_id=o.id AND i.idx=0 AND i.kind='publish_upload'
              AND i.status='failed' AND i.error_code='destination_exists' AND i.journal_json IS NULL
+         JOIN LATERAL (SELECT CASE WHEN i.action_json IS JSON THEN i.action_json::jsonb END AS j) aj ON true
          JOIN uploads u ON u.operation_id=o.id AND u.principal=o.principal AND u.status='failed'
-             AND json_extract(i.action_json,'$.upload_id')=u.id
+             AND aj.j ->> 'upload_id'=u.id
+         JOIN LATERAL (SELECT CASE WHEN u.request_json IS JSON THEN u.request_json::jsonb END AS j) uj ON true
          JOIN transfer_history h ON h.operation_id=o.id AND o.principal='peer:'||h.peer_id
              AND u.idempotency_key='peer-transfer:'||h.id
              AND h.vv_json IS NOT NULL
-             AND json_extract(u.request_json,'$.idempotency_key')=u.idempotency_key
-             AND json_extract(u.request_json,'$.on_conflict')='fail'
-             AND json_array_length(u.request_json,'$.files')=1
-             AND lower(json_extract(u.request_json,'$.files[0].sha256'))=lower(h.sha256)
-             AND json_extract(u.request_json,'$.files[0].size')=h.size
-             AND json_extract(u.request_json,'$.target.root_id')=$1
-             AND CASE WHEN json_extract(u.request_json,'$.target.path')=''
-                 THEN json_extract(u.request_json,'$.files[0].name')
-                 ELSE json_extract(u.request_json,'$.target.path')||'/'||json_extract(u.request_json,'$.files[0].name') END
+             AND uj.j ->> 'idempotency_key'=u.idempotency_key
+             AND uj.j ->> 'on_conflict'='fail'
+             AND CASE WHEN jsonb_typeof(uj.j -> 'files')='array'
+                 THEN jsonb_array_length(uj.j -> 'files') END=1
+             AND lower(uj.j #>> '{files,0,sha256}')=lower(h.sha256)
+             AND uj.j #>> '{files,0,size}'=h.size::text
+             AND uj.j #>> '{target,root_id}'=$1
+             AND CASE WHEN uj.j #>> '{target,path}'=''
+                 THEN uj.j #>> '{files,0,name}'
+                 ELSE (uj.j #>> '{target,path}')||'/'||(uj.j #>> '{files,0,name}') END
                = CASE WHEN s.path='' THEN c.rel_path ELSE s.path||'/'||c.rel_path END
          WHERE c.id=$2 AND c.share_id=$3 AND c.status IN ('open','resolving')
              AND c.peer_id=h.peer_id AND c.share_id=h.share_id AND c.rel_path=h.rel_path
@@ -1791,10 +1802,12 @@ pub(super) async fn retained_choice_transfers(
         "SELECT t.id FROM transfers t JOIN pending_peer_ops p ON p.share_id=t.share_id AND p.peer_id=t.peer_id
          WHERE p.kind='move_decision_open' AND p.conflict_id=$1 AND p.share_id=$2
          AND t.status='cancelled' AND t.error='choice evidence changed; bytes retained'
-         AND (EXISTS(SELECT 1 FROM json_each(p.vv_json,'$.files') f
-           WHERE json_extract(f.value,'$.download')=1 AND json_extract(f.value,'$.path')=t.rel_path
-           AND json_extract(f.value,'$.sha256')=t.sha256 AND json_extract(f.value,'$.size')=t.size)
-           OR EXISTS(SELECT 1 FROM json_each(p.vv_json,'$.retained_transfers') r WHERE r.value=t.id))",
+         AND (EXISTS(SELECT 1 FROM jsonb_array_elements(CASE WHEN jsonb_typeof(p.vv_json::jsonb -> 'files')='array'
+                 THEN p.vv_json::jsonb -> 'files' ELSE '[]'::jsonb END) f
+           WHERE f.value ->> 'download'='true' AND f.value ->> 'path'=t.rel_path
+           AND f.value ->> 'sha256'=t.sha256 AND f.value ->> 'size'=t.size::text)
+           OR EXISTS(SELECT 1 FROM jsonb_array_elements_text(CASE WHEN jsonb_typeof(p.vv_json::jsonb -> 'retained_transfers')='array'
+                 THEN p.vv_json::jsonb -> 'retained_transfers' ELSE '[]'::jsonb END) r WHERE r.value=t.id))",
     ).bind(conflict_id).bind(&share.id).fetch_all(&state.db).await.map_err(Into::into)
 }
 
@@ -2105,7 +2118,7 @@ mod tests {
         .unwrap();
         sqlx::query("INSERT INTO peers(id,name,url,secret_enc,status,created_at) VALUES('peer','Peer','https://peer.example','unused','offline',$1)")
             .bind(crate::db::now()).execute(&state.db).await.unwrap();
-        sqlx::query("INSERT INTO shares(id,name,root_id,path,peer_ids_json,enabled) VALUES('share','Archive','photos','','[\"peer\"]',1)")
+        sqlx::query("INSERT INTO shares(id,name,root_id,path,peer_ids_json,enabled) VALUES('share','Archive','photos','','[\"peer\"]',true)")
             .execute(&state.db).await.unwrap();
         sqlx::query("INSERT INTO operations(id,idempotency_key,principal,source,request_json,status,created_at) VALUES('op','op','admin:test','admin','{}','queued',$1)")
             .bind(crate::db::now()).execute(&state.db).await.unwrap();
@@ -2247,7 +2260,7 @@ mod tests {
         .unwrap();
         sqlx::query("INSERT INTO peers(id,name,url,secret_enc,status,created_at) VALUES('peer','Peer','https://peer.example','unused','online',$1)")
             .bind(crate::db::now()).execute(&state.db).await.unwrap();
-        sqlx::query("INSERT INTO shares(id,name,root_id,path,peer_ids_json,enabled) VALUES('share','Archive','missing','','[\"peer\"]',1)")
+        sqlx::query("INSERT INTO shares(id,name,root_id,path,peer_ids_json,enabled) VALUES('share','Archive','missing','','[\"peer\"]',true)")
             .execute(&state.db).await.unwrap();
         sqlx::query("INSERT INTO peer_backfill_inbox(peer_id,share_id,path,entry_json) VALUES('peer','share','photo.example.jpg',$1)")
             .bind(serde_json::json!({"path":"photo.example.jpg","size":10,"mtime_ns":0,"deleted":false,"vv":{}}).to_string())

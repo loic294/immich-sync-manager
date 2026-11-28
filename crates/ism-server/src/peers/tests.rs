@@ -3087,13 +3087,14 @@ async fn inbox_replay_lets_queued_operations_claim_the_gate_between_events() {
     let task_key = format!("pull:{}", peer.id);
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            let count: i64 =
-                sqlx::query_scalar("SELECT COUNT(*) FROM peer_inbox WHERE peer_id = $1 AND seq > $2")
-                    .bind(&peer.id)
-                    .bind(cursor)
-                    .fetch_one(&b.state.db)
-                    .await
-                    .unwrap();
+            let count: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM peer_inbox WHERE peer_id = $1 AND seq > $2",
+            )
+            .bind(&peer.id)
+            .bind(cursor)
+            .fetch_one(&b.state.db)
+            .await
+            .unwrap();
             let activity = crate::activity::page(&b.state, 10, 0).await.unwrap();
             if count == 3
                 && activity.current.iter().any(|row| {
@@ -8066,11 +8067,13 @@ async fn publication_bookkeeping_fails_closed_without_its_exact_upload() {
         "no version is recorded without the exact upload"
     );
     let pending = || async {
-        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM pending_peer_ops WHERE operation_id = $1")
-            .bind(&operation_id)
-            .fetch_one(&b.state.db)
-            .await
-            .unwrap()
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM pending_peer_ops WHERE operation_id = $1",
+        )
+        .bind(&operation_id)
+        .fetch_one(&b.state.db)
+        .await
+        .unwrap()
     };
     assert_eq!(pending().await, 1);
 
@@ -11701,12 +11704,13 @@ async fn stalled_conflict_does_not_block_independent_conflict_from_same_peer() {
         }
     })
     .await;
-    let held_state: String =
-        sqlx::query_scalar("SELECT state FROM sync_recovery WHERE kind='conflict' AND target_id=$1")
-            .bind(&held)
-            .fetch_one(&b.state.db)
-            .await
-            .unwrap();
+    let held_state: String = sqlx::query_scalar(
+        "SELECT state FROM sync_recovery WHERE kind='conflict' AND target_id=$1",
+    )
+    .bind(&held)
+    .fetch_one(&b.state.db)
+    .await
+    .unwrap();
     released.notify_waiters();
     assert!(completed.is_ok(), "same-peer recovery did not progress");
     assert_eq!(held_state, "fixing");
