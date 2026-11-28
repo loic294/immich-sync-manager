@@ -12,6 +12,7 @@ mod error;
 mod files;
 mod immich;
 mod inbox_evidence;
+mod legacy_import;
 mod local_evidence;
 mod maintenance;
 mod ops;
@@ -48,6 +49,9 @@ async fn main() -> anyhow::Result<()> {
     std::fs::create_dir_all(&config.data_dir)
         .with_context(|| format!("cannot create {}", config.data_dir.display()))?;
     let pool = db::connect_url(&config.database_url).await?;
+    legacy_import::run_if_needed(&pool, &config.data_dir)
+        .await
+        .context("cannot import the previous SQLite configuration")?;
     let secrets =
         SecretBox::open_or_create(&config.data_dir).context("cannot open the key file")?;
     let listen = config.listen;
