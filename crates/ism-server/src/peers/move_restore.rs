@@ -1334,14 +1334,24 @@ async fn finish_generation(
             continue;
         }
         let row = peers::row(state, &share.id, &file.path).await?;
+        let mut waiting = false;
         let published = row.is_some_and(|row| {
             row.sha256.as_ref() == Some(&file.sha256)
                 && row.vv.get(&state.instance_id) > 0
-                && matches!(
-                    file.vv.compare(&row.vv),
-                    ism_core::version::Causality::Equal | ism_core::version::Causality::Dominates
-                )
+                && match file.vv.compare(&row.vv) {
+                    ism_core::version::Causality::Equal
+                    | ism_core::version::Causality::Dominates => true,
+                    // The peer holds the same bytes but has not recorded our version yet.
+                    ism_core::version::Causality::DominatedBy => {
+                        waiting = true;
+                        false
+                    }
+                    ism_core::version::Causality::Concurrent => false,
+                }
         });
+        if waiting {
+            return Ok(false);
+        }
         if !published {
             request_choice(state, &mut plan, &current, false).await?;
             return Ok(false);

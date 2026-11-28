@@ -84,7 +84,7 @@ jobs:
           trap 'docker logs ism-smoke; docker rm -f ism-smoke ism-smoke-pg; docker network rm ism-smoke-net' EXIT
           docker network create ism-smoke-net
           docker run -d --name ism-smoke-pg --network ism-smoke-net \
-            -e POSTGRES_PASSWORD=smoke postgres:16
+            -e POSTGRES_PASSWORD=smoke -e POSTGRES_INITDB_ARGS="--locale=C --encoding=UTF8" postgres:16
           for attempt in {1..30}; do
             docker exec ism-smoke-pg pg_isready -U postgres && break
             sleep 2

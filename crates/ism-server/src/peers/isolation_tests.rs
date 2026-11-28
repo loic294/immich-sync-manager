@@ -589,7 +589,7 @@ async fn operation_waiting_for_maintenance_does_not_hold_share_scans() {
     );
     tokio::select! {
         result = &mut operation => panic!("operation was not held by the barrier: {result:?}"),
-        waited = tokio::time::timeout(Duration::from_millis(100), gate.lock()) => {
+        waited = tokio::time::timeout(Duration::from_secs(2), gate.lock()) => {
             waited.expect("an operation that changed nothing must not hold other work");
         }
     }

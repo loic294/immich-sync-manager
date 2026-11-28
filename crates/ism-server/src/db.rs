@@ -215,6 +215,16 @@ async fn connect_options(options: PgConnectOptions, max: u32) -> anyhow::Result<
         .acquire_timeout(Duration::from_secs(30))
         .connect_with(options)
         .await?;
+    let collation: String =
+        sqlx::query_scalar("SELECT datcollate FROM pg_database WHERE datname=current_database()")
+            .fetch_one(&pool)
+            .await?;
+    // Path ordering and range scans must match byte order on every installation.
+    anyhow::ensure!(
+        collation == "C" || collation == "POSIX",
+        "the database uses the {collation:?} collation; create it with LOCALE 'C' and ENCODING 'UTF8' \
+         (for the postgres image: POSTGRES_INITDB_ARGS=--locale=C --encoding=UTF8)"
+    );
     sqlx::migrate!("./migrations").run(&pool).await?;
     // Unexpired staging might belong to another active connection. It stays unreadable;
     // expiry prevents its publication and makes cleanup safe without stealing its lease.
@@ -279,6 +289,10 @@ mod harness {
                     .execute(&mut conn)
                     .await?;
                 let mut hash: u64 = 0xcbf29ce484222325;
+                // Databases are created with the C locale; keep them apart from older templates.
+                for byte in b"locale=C" {
+                    hash = (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3);
+                }
                 for migration in sqlx::migrate!("./migrations").iter() {
                     for byte in migration.sql.as_str().as_bytes() {
                         hash = (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3);
@@ -299,7 +313,7 @@ mod harness {
                     .execute(&mut conn)
                     .await?;
                     sqlx::query(sqlx::AssertSqlSafe(format!(
-                        "CREATE DATABASE \"{staging}\""
+                        "CREATE DATABASE \"{staging}\" TEMPLATE template0 ENCODING 'UTF8' LOCALE 'C'"
                     )))
                     .execute(&mut conn)
                     .await?;

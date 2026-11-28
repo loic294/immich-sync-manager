@@ -5,7 +5,9 @@ ISM is one container. It needs:
 - the **same library folders Immich imports**, mounted under `/mnt` (read-write);
 - a writable **data folder** at `/data` (the key that encrypts stored passwords);
 - a **PostgreSQL 16** database for ISM's own state (the example compose file adds one next to ISM;
-  set `ISM_DATABASE_URL`);
+  set `ISM_DATABASE_URL`). Create it with the `C` locale and UTF-8 encoding
+  (`POSTGRES_INITDB_ARGS=--locale=C --encoding=UTF8` for the postgres image); ISM refuses to start
+  on any other collation because file paths must sort in byte order;
 - network access to the **Immich server** (HTTP API) and, for path/owner changes, to **Immich's
   PostgreSQL** database;
 - for peer sync, a private network between instances (for example Netbird).

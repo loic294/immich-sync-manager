@@ -73,6 +73,8 @@ services:
       # CHANGE ME: a long random password, the same one as in ISM_DATABASE_URL above.
       POSTGRES_PASSWORD: CHANGE_ME
       POSTGRES_DB: ism
+      # Required: file paths must sort in byte order.
+      POSTGRES_INITDB_ARGS: --locale=C --encoding=UTF8
     volumes:
       - ./ism-db:/var/lib/postgresql/data
     healthcheck:
