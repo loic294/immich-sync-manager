@@ -109,7 +109,7 @@ pub fn maintenance_view(m: &MaintenanceState) -> MaintenanceView {
 
 pub async fn server_view(state: &AppState, s: &Server) -> AppResult<ImmichServerView> {
     let admin: Option<String> = sqlx::query_scalar(
-        "SELECT id FROM immich_accounts WHERE server_id = $1 AND is_admin = 1 AND status = 'ok' ORDER BY created_at LIMIT 1",
+        "SELECT id FROM immich_accounts WHERE server_id = $1 AND is_admin AND status = 'ok' ORDER BY created_at LIMIT 1",
     )
     .bind(&s.id)
     .fetch_optional(&state.db)
@@ -193,7 +193,7 @@ pub async fn admin_api_candidates(
 ) -> AppResult<Vec<AdminApiCandidate>> {
     let rows: Vec<(String, String, String, String)> = sqlx::query_as(
         "SELECT id, label, immich_user_id, api_key_enc FROM immich_accounts
-         WHERE server_id = $1 AND is_admin = 1 AND status = 'ok' ORDER BY created_at",
+         WHERE server_id = $1 AND is_admin AND status = 'ok' ORDER BY created_at",
     )
     .bind(&server.id)
     .fetch_all(&state.db)
