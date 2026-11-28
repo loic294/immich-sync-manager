@@ -105,7 +105,7 @@ async fn stable(state: &AppState, share: &Share, wanted: &Wanted) -> AppResult<R
     // The lock excludes an executing write step; do not make unrelated roots wait.
     let active: Vec<String> = sqlx::query_scalar(
         "SELECT request_json FROM operations WHERE status IN ('queued','running','waiting_maintenance','partial','recovery_required')
-         OR (recovery_resolved=0 AND status IN ('failed','cancelled'))")
+         OR (NOT recovery_resolved AND status IN ('failed','cancelled'))")
         .fetch_all(&state.db).await?;
     let target = share.root_rel(&wanted.path)?;
     for raw in active {
@@ -246,7 +246,7 @@ async fn locate(
     let wanted_rel = share.root_rel(&wanted.path)?;
     match locator {
         Locator::Trash { id, inventory } => {
-            type Trash = (String, String, String, i64, Option<String>, Option<String>);
+            type Trash = (String, String, String, bool, Option<String>, Option<String>);
             let row: Option<Trash> = sqlx::query_as(
                 "SELECT path,quarantine_rel,root_id,is_folder,file_inventory_json,operation_id FROM trash
                  WHERE id=$1 AND purged_at IS NULL AND restored_at IS NULL")
@@ -267,7 +267,7 @@ async fn locate(
                 .unwrap_or_else(ism_core::paths::RelPath::root);
             let entries: Vec<TrashEntry> =
                 serde_json::from_str(inventory).map_err(|_| unverified())?;
-            let (tree_rel, entry_name) = if folder != 0 {
+            let (tree_rel, entry_name) = if folder {
                 if !wanted_rel.starts_with(&original) || wanted_rel == original {
                     return Err(unverified());
                 }
@@ -295,7 +295,7 @@ async fn locate(
             // Validate the entire frozen inventory before trusting its exact path entry.
             let tree = held_path(root, &tree_rel)?;
             let mut actual = folder_inventory(&tree).map_err(|_| unverified())?;
-            if folder == 0 {
+            if !folder {
                 actual.retain(|entry| !entry.name.is_empty());
             }
             if actual != entries {
@@ -374,13 +374,13 @@ pub async fn discover(
         .unwrap_or_else(ism_core::paths::RelPath::root);
     let mut locators = Vec::new();
     let mut complete = true;
-    type Trash = (String, String, i64, Option<String>);
+    type Trash = (String, String, bool, Option<String>);
     let trash: Vec<Trash> = sqlx::query_as(
         "SELECT id,path,is_folder,file_inventory_json FROM trash WHERE root_id=$1 AND purged_at IS NULL AND restored_at IS NULL")
         .bind(&share.root_id).fetch_all(&state.db).await?;
     for (id, path, folder, inventory) in trash {
         let path = files::parse_rel(&path)?;
-        let applicable = if folder != 0 {
+        let applicable = if folder {
             wanted_rel.starts_with(&path)
         } else {
             path.parent().unwrap_or_else(ism_core::paths::RelPath::root) == parent
@@ -388,7 +388,7 @@ pub async fn discover(
         if !applicable {
             continue;
         }
-        let potentially_grouped = folder != 0
+        let potentially_grouped = folder
             || path == wanted_rel
             || path.name().is_some_and(|original| {
                 wanted_rel.name().is_some_and(|wanted_name| {
@@ -416,12 +416,12 @@ pub async fn discover(
                 continue;
             }
         };
-        let name = if folder != 0 && wanted_rel != path {
+        let name = if folder && wanted_rel != path {
             wanted_rel.as_str()[path.as_str().len() + 1..].to_owned()
         } else {
             wanted_rel.name().unwrap_or_default().to_owned()
         };
-        if folder == 0 && path != wanted_rel && !entries.iter().any(|e| e.name == name) {
+        if !folder && path != wanted_rel && !entries.iter().any(|e| e.name == name) {
             continue;
         }
         locators.push(Locator::Trash { id, inventory });
@@ -454,7 +454,7 @@ pub async fn discover(
         }
     }
     let uploads: Vec<(String, String, String, Option<String>)> =
-        sqlx::query_as("SELECT id,request_json,status,operation_id FROM uploads WHERE json_extract(request_json,'$.target.root_id')=$1")
+        sqlx::query_as("SELECT id,request_json,status,operation_id FROM uploads WHERE (request_json::jsonb)->'target'->>'root_id'=$1")
             .bind(&share.root_id).fetch_all(&state.db).await?;
     for (id, request, status, operation) in uploads {
         let req: CreateUpload = serde_json::from_str(&request)?;
@@ -512,7 +512,7 @@ pub async fn discover(
             )
             .as_bytes(),
         );
-        sqlx::query("INSERT OR IGNORE INTO retained_sources(token,peer_id,share_id,wanted_json,locator_json) VALUES($1,$2,$3,$4,$5)")
+        sqlx::query("INSERT INTO retained_sources(token,peer_id,share_id,wanted_json,locator_json) VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING")
             .bind(&token).bind(peer).bind(&share.id).bind(wanted_json).bind(locator_json).execute(&state.db).await?;
         sources.push(Source {
             token,
@@ -530,7 +530,7 @@ pub async fn resolve(
     token: &str,
 ) -> AppResult<(PathBuf, Wanted)> {
     let row: Option<(String, String, String)> = sqlx::query_as(
-        "SELECT share_id,wanted_json,locator_json FROM retained_sources WHERE token=$1 AND peer_id IS $2")
+        "SELECT share_id,wanted_json,locator_json FROM retained_sources WHERE token=$1 AND peer_id IS NOT DISTINCT FROM $2")
         .bind(token).bind(peer).fetch_optional(&state.db).await?;
     let Some((share_id, wanted, locator)) = row else {
         return Err(AppError::not_found("retained source not found"));

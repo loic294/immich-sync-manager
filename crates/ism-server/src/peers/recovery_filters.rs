@@ -155,14 +155,12 @@ fn add_scope(scopes: &mut ScopeSets, kind: &str, id: &str, share: &str, path: &s
         .insert((share.to_owned(), path.to_owned()));
 }
 
-fn ids(targets: &[RecoveryTarget], kind: RecoveryKind) -> AppResult<String> {
-    Ok(serde_json::to_string(
-        &targets
-            .iter()
-            .filter(|target| target.kind == kind && target.peer_id.is_none())
-            .map(|target| &target.id)
-            .collect::<Vec<_>>(),
-    )?)
+fn ids(targets: &[RecoveryTarget], kind: RecoveryKind) -> AppResult<Vec<String>> {
+    Ok(targets
+        .iter()
+        .filter(|target| target.kind == kind && target.peer_id.is_none())
+        .map(|target| target.id.clone())
+        .collect())
 }
 
 fn collect_upload_locations(raw: &str) -> AppResult<Vec<Location>> {
@@ -206,15 +204,14 @@ async fn local_scopes(state: &AppState, targets: &[RecoveryTarget]) -> AppResult
     let mut scopes = ScopeSets::new();
     let direct: Vec<(String, String, String, String)> = sqlx::query_as(
         "SELECT 'conflict',c.id,s.name,c.rel_path FROM conflicts c
-         JOIN shares s ON s.id=c.share_id WHERE c.id IN (SELECT value FROM json_each($1))
+         JOIN shares s ON s.id=c.share_id WHERE c.id = ANY($1)
          UNION ALL SELECT 'transfer',t.id,s.name,t.rel_path FROM transfers t
-         JOIN shares s ON s.id=t.share_id WHERE t.id IN (SELECT value FROM json_each($2))
+         JOIN shares s ON s.id=t.share_id WHERE t.id = ANY($2)
          UNION ALL SELECT 'transfer',h.id,s.name,h.rel_path FROM transfer_history h
-         JOIN shares s ON s.id=h.share_id WHERE h.id IN (SELECT value FROM json_each($3))
+         JOIN shares s ON s.id=h.share_id WHERE h.id = ANY($2)
          AND NOT EXISTS(SELECT 1 FROM transfers t WHERE t.id=h.id)",
     )
     .bind(&conflict_ids)
-    .bind(&transfer_ids)
     .bind(&transfer_ids)
     .fetch_all(&state.db)
     .await?;
@@ -223,7 +220,7 @@ async fn local_scopes(state: &AppState, targets: &[RecoveryTarget]) -> AppResult
     }
 
     let operations: Vec<(String, String)> = sqlx::query_as(
-        "SELECT id,request_json FROM operations WHERE id IN (SELECT value FROM json_each($1))",
+        "SELECT id,request_json FROM operations WHERE id = ANY($1)",
     )
     .bind(&operation_ids)
     .fetch_all(&state.db)
@@ -265,13 +262,12 @@ async fn local_scopes(state: &AppState, targets: &[RecoveryTarget]) -> AppResult
             }
         }
 
-        let upload_ids = serde_json::to_string(&uploads.keys().collect::<Vec<_>>())?;
-        let saved_uploads: Vec<(String, String)> = sqlx::query_as(
-            "SELECT id,request_json FROM uploads WHERE id IN (SELECT value FROM json_each($1))",
-        )
-        .bind(upload_ids)
-        .fetch_all(&state.db)
-        .await?;
+        let upload_ids: Vec<String> = uploads.keys().cloned().collect();
+        let saved_uploads: Vec<(String, String)> =
+            sqlx::query_as("SELECT id,request_json FROM uploads WHERE id = ANY($1)")
+            .bind(upload_ids)
+            .fetch_all(&state.db)
+            .await?;
         for (id, raw) in saved_uploads {
             let found = match collect_upload_locations(&raw) {
                 Ok(found) => found,
@@ -290,13 +286,12 @@ async fn local_scopes(state: &AppState, targets: &[RecoveryTarget]) -> AppResult
             }
         }
 
-        let trash_ids = serde_json::to_string(&trash.keys().collect::<Vec<_>>())?;
-        let saved_trash: Vec<(String, String, String)> = sqlx::query_as(
-            "SELECT id,root_id,path FROM trash WHERE id IN (SELECT value FROM json_each($1))",
-        )
-        .bind(trash_ids)
-        .fetch_all(&state.db)
-        .await?;
+        let trash_ids: Vec<String> = trash.keys().cloned().collect();
+        let saved_trash: Vec<(String, String, String)> =
+            sqlx::query_as("SELECT id,root_id,path FROM trash WHERE id = ANY($1)")
+            .bind(trash_ids)
+            .fetch_all(&state.db)
+            .await?;
         for (id, root_id, path) in saved_trash {
             if let Some(owners) = trash.get(&id) {
                 for owner in owners {
@@ -322,7 +317,7 @@ async fn local_scopes(state: &AppState, targets: &[RecoveryTarget]) -> AppResult
     let pending: Vec<PendingOperation> = sqlx::query_as(
         "SELECT p.operation_id,s.name,p.from_path,p.to_path FROM pending_peer_ops p
          JOIN shares s ON s.id=p.share_id
-         WHERE p.operation_id IN (SELECT value FROM json_each($1))",
+         WHERE p.operation_id = ANY($1)",
     )
     .bind(&operation_ids)
     .fetch_all(&state.db)
@@ -339,7 +334,7 @@ async fn local_scopes(state: &AppState, targets: &[RecoveryTarget]) -> AppResult
     let events: Vec<(String, String, String)> = sqlx::query_as(
         "SELECT p.operation_id,s.name,p.event_json FROM pending_peer_events p
          JOIN shares s ON s.id=p.share_id
-         WHERE p.operation_id IN (SELECT value FROM json_each($1))",
+         WHERE p.operation_id = ANY($1)",
     )
     .bind(&operation_ids)
     .fetch_all(&state.db)

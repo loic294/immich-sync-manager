@@ -140,9 +140,9 @@ async fn operation_plan_evidence(
             Ok(serde_json::json!({"hash":hash,"revision":files::revision(&meta),"permissions":permissions}))
         }).await.map_err(AppError::internal)??;
         let server_configuration: Option<String> = sqlx::query_scalar(
-            "SELECT json_object('url',s.url,'database',s.database_url_enc,'version',s.version,
-                'accounts',(SELECT json_group_array(api_key_enc) FROM
-                    (SELECT api_key_enc FROM immich_accounts WHERE server_id=s.id ORDER BY id)))
+            "SELECT jsonb_build_object('url',s.url,'database',s.database_url_enc,'version',s.version,
+                'accounts',COALESCE((SELECT jsonb_agg(a.api_key_enc ORDER BY a.id) FROM immich_accounts a
+                    WHERE a.server_id=s.id),'[]'::jsonb))::text
              FROM immich_servers s JOIN mappings m ON m.server_id=s.id WHERE m.root_id=$1",
         )
         .bind(&location.root_id)
@@ -284,7 +284,7 @@ pub(super) async fn outgoing(
         "SELECT q.view_json,s.error,q.updated_at,q.state!='accepted' FROM outgoing_recovery_requests q
          LEFT JOIN peer_recovery_state s ON s.peer_id=q.peer_id
          WHERE q.peer_id=$1 AND q.kind=$2 AND q.target_id=$3
-         UNION ALL SELECT r.view_json,s.error,s.updated_at,0 FROM outgoing_recovery r
+         UNION ALL SELECT r.view_json,s.error,s.updated_at,false FROM outgoing_recovery r
          LEFT JOIN peer_recovery_state s ON s.peer_id=r.peer_id
          WHERE r.peer_id=$1 AND r.kind=$2 AND r.target_id=$3
          AND NOT EXISTS(SELECT 1 FROM outgoing_recovery_requests q
@@ -386,41 +386,44 @@ macro_rules! insert_sql {
     ($o:literal, $t:literal, $c:literal) => {
         [
             concat!(
-                "INSERT OR IGNORE INTO sync_recovery (id,kind,target_id,created_at,updated_at)
+                "INSERT INTO sync_recovery (id,kind,target_id,created_at,updated_at)
                  SELECT 'operation:' || o.id,'operation',o.id,$1,$2 FROM operations o WHERE ",
                 $o,
-                operation_recoverable!()
+                operation_recoverable!(),
+                " ON CONFLICT DO NOTHING"
             ),
             concat!(
-                "INSERT OR IGNORE INTO sync_recovery (id,kind,target_id,created_at,updated_at)
+                "INSERT INTO sync_recovery (id,kind,target_id,created_at,updated_at)
                  SELECT 'transfer:' || t.id,'transfer',t.id,$1,$2 FROM transfers t WHERE ",
                 $t,
-                transfer_recoverable!()
+                transfer_recoverable!(),
+                " ON CONFLICT DO NOTHING"
             ),
             concat!(
-                "INSERT OR IGNORE INTO sync_recovery
+                "INSERT INTO sync_recovery
                      (id,kind,target_id,state,code,created_at,updated_at)
                  SELECT 'conflict:' || c.id,'conflict',c.id,'needs_decision','choose_version',$1,$2
                  FROM conflicts c WHERE ",
                 $c,
-                conflict_recoverable!()
+                conflict_recoverable!(),
+                " ON CONFLICT DO NOTHING"
             ),
         ]
     };
 }
 const SCOPED_MISSING: &str = missing_sql!(
-    "o.id IN (SELECT value FROM json_each($1)) AND ",
-    "t.id IN (SELECT value FROM json_each($1)) AND ",
-    "c.id IN (SELECT value FROM json_each($1)) AND "
+    "o.id = ANY($1) AND ",
+    "t.id = ANY($2) AND ",
+    "c.id = ANY($3) AND "
 );
 const SCOPED_INSERTS: [&str; 3] = insert_sql!(
-    "o.id IN (SELECT value FROM json_each($1)) AND ",
-    "t.id IN (SELECT value FROM json_each($1)) AND ",
-    "c.id IN (SELECT value FROM json_each($1)) AND "
+    "o.id = ANY($3) AND ",
+    "t.id = ANY($3) AND ",
+    "c.id = ANY($3) AND "
 );
 
 pub async fn discover(state: &AppState) -> AppResult<()> {
-    // Reads run on every page load; only take the write lock when something is missing.
+    // Reads run on every page load; only write when something is missing.
     let missing: bool = sqlx::query_scalar(missing_sql!("", "", ""))
         .fetch_one(&state.db)
         .await?;
@@ -442,24 +445,22 @@ pub async fn discover(state: &AppState) -> AppResult<()> {
 }
 
 /// Discovers only the given targets, with the same eligibility as [`discover`]. One read decides
-/// whether any of them is missing; only then does it take the writer, and it inserts nothing else.
+/// whether any of them is missing; only then does it write, and it inserts nothing else.
 pub async fn discover_targets(state: &AppState, targets: &[(RecoveryKind, &str)]) -> AppResult<()> {
     if targets.is_empty() {
         return Ok(());
     }
-    let ids = |want: RecoveryKind| {
-        serde_json::to_string(
-            &targets
-                .iter()
-                .filter(|(kind, _)| *kind == want)
-                .map(|(_, id)| *id)
-                .collect::<Vec<_>>(),
-        )
+    let ids = |want: RecoveryKind| -> Vec<String> {
+        targets
+            .iter()
+            .filter(|(kind, _)| *kind == want)
+            .map(|(_, id)| (*id).to_owned())
+            .collect()
     };
     let scopes = [
-        ids(RecoveryKind::Operation)?,
-        ids(RecoveryKind::Transfer)?,
-        ids(RecoveryKind::Conflict)?,
+        ids(RecoveryKind::Operation),
+        ids(RecoveryKind::Transfer),
+        ids(RecoveryKind::Conflict),
     ];
     let missing: bool = sqlx::query_scalar(SCOPED_MISSING)
         .bind(&scopes[0])
@@ -512,7 +513,7 @@ pub async fn page_filtered(
     let outgoing: Vec<OutgoingRow> = sqlx::query_as(
         "SELECT q.peer_id,q.view_json,s.error,q.updated_at,q.state!='accepted' AS pending
          FROM outgoing_recovery_requests q LEFT JOIN peer_recovery_state s ON s.peer_id=q.peer_id
-         UNION ALL SELECT r.peer_id,r.view_json,s.error,s.updated_at,0 FROM outgoing_recovery r
+         UNION ALL SELECT r.peer_id,r.view_json,s.error,s.updated_at,false FROM outgoing_recovery r
          LEFT JOIN peer_recovery_state s ON s.peer_id=r.peer_id
          WHERE NOT EXISTS(SELECT 1 FROM outgoing_recovery_requests q
              WHERE q.peer_id=r.peer_id AND q.kind=r.kind AND q.target_id=r.target_id)
@@ -560,7 +561,7 @@ pub(super) async fn peer_conflicts(state: &AppState) -> AppResult<Vec<RecoveryVi
         "SELECT q.peer_id,q.target_id,q.view_json,s.error,q.updated_at,q.state!='accepted' AS pending
          FROM outgoing_recovery_requests q LEFT JOIN peer_recovery_state s ON s.peer_id=q.peer_id
          WHERE q.kind='conflict'
-         UNION ALL SELECT r.peer_id,r.target_id,r.view_json,s.error,s.updated_at,0 FROM outgoing_recovery r
+         UNION ALL SELECT r.peer_id,r.target_id,r.view_json,s.error,s.updated_at,false FROM outgoing_recovery r
          LEFT JOIN peer_recovery_state s ON s.peer_id=r.peer_id
          WHERE r.kind='conflict' AND NOT EXISTS(SELECT 1 FROM outgoing_recovery_requests q
              WHERE q.peer_id=r.peer_id AND q.kind=r.kind AND q.target_id=r.target_id)
@@ -666,7 +667,7 @@ pub async fn refresh(state: &AppState, peer: &net::Peer) -> AppResult<()> {
             ));
         }
     }
-    // A deferred WAL read does not take the writer lock; the write path rechecks everything.
+    // The write path below rechecks everything under the peer's recovery scope.
     let mut read = state.db.begin().await?;
     let unchanged = recovery_unchanged(&mut read, &peer.id, &snapshot, generation).await?;
     read.rollback().await?;
@@ -770,9 +771,9 @@ pub(crate) mod refresh_timing {
         pub fetch: Duration,
         /// Serialization and the deferred read-only comparison.
         pub check: Duration,
-        /// Time to acquire `BEGIN IMMEDIATE`; `None` when the read-only path returned.
+        /// Time to acquire the peer's recovery scope; `None` when the read-only path returned.
         pub lock_wait: Option<Duration>,
-        /// Writer-lock hold from acquisition through commit.
+        /// Scope-lock hold from acquisition through commit.
         pub hold: Option<Duration>,
     }
 
@@ -844,7 +845,7 @@ pub async fn unavailable(state: &AppState, peer: &str, error: &AppError) -> AppR
     sqlx::query(
         "INSERT INTO peer_recovery_state (peer_id,error) VALUES ($1,$2)
         ON CONFLICT(peer_id) DO UPDATE SET error=excluded.error
-        WHERE peer_recovery_state.error IS NOT excluded.error",
+        WHERE peer_recovery_state.error IS DISTINCT FROM excluded.error",
     )
     .bind(peer)
     .bind(format!("{}: {}", error.code(), error.message()))
@@ -950,10 +951,14 @@ async fn submit_one(
     let mut items = Vec::new();
     if let Some(peer_id) = &target.peer_id {
         let peer = net::peer(state, peer_id).await?;
-        let mut tx = crate::db::begin_write(&state.db, "global").await?;
+        let mut tx = crate::db::begin_write(
+            &state.db,
+            &format!("recovery-request:{peer_id}:{}:{}", kind_name(target.kind), target.id),
+        )
+        .await?;
         let existing: Option<(String, Option<String>, String, Option<String>)> = sqlx::query_as(
             "SELECT view_json,resolution,state,decision_revision FROM outgoing_recovery_requests
-             WHERE peer_id=$1 AND kind=$2 AND target_id=$3",
+             WHERE peer_id=$1 AND kind=$2 AND target_id=$3 FOR UPDATE",
         )
         .bind(peer_id)
         .bind(kind_name(target.kind))
@@ -1032,11 +1037,17 @@ async fn submit_one(
     let resolution = resolution
         .map(|value| serde_json::to_string(&value))
         .transpose()?;
-    let mut tx = crate::db::begin_write(&state.db, "global").await?;
+    let mut tx = crate::db::begin_write(&state.db, &format!("recovery:{kind}:{}", target.id)).await?;
+    if target.kind == RecoveryKind::Conflict {
+        sqlx::query("SELECT id FROM conflicts WHERE id=$1 FOR UPDATE")
+            .bind(&target.id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    }
     let prior: Option<(Option<String>, String, bool)> = sqlx::query_as(
         "SELECT resolution,state,EXISTS(SELECT 1 FROM conflicts c
             WHERE sync_recovery.kind='conflict' AND c.id=sync_recovery.target_id AND c.status!='open')
-         FROM sync_recovery WHERE kind=$1 AND target_id=$2",
+         FROM sync_recovery WHERE kind=$1 AND target_id=$2 FOR UPDATE",
     ).bind(kind).bind(&target.id).fetch_optional(&mut *tx).await?;
     if let Some((previous, status, decision_started)) = prior
         && resolution.is_some()
@@ -1088,7 +1099,12 @@ async fn queue_local_decisions(
     }
     let local_instance = state.instance_name().await;
     let resolution = serde_json::to_string(&resolution)?;
-    let mut tx = crate::db::begin_write(&state.db, "global").await?;
+    let mut tx = state.db.begin().await?;
+    let ids: Vec<String> = decisions.iter().map(|d| d.target.id.clone()).collect();
+    sqlx::query("SELECT id FROM conflicts WHERE id = ANY($1) ORDER BY id FOR UPDATE")
+        .bind(&ids)
+        .fetch_all(&mut *tx)
+        .await?;
     type AdmissionRow = (
         Option<String>,
         Option<String>,
@@ -1100,14 +1116,14 @@ async fn queue_local_decisions(
     );
     let rows: Vec<AdmissionRow> = sqlx::query_as(
         "SELECT c.rel_path,c.status,p.name,r.resolution,r.state,r.decision_revision,s.name
-         FROM json_each($1) d
-         LEFT JOIN conflicts c ON c.id=json_extract(d.value,'$.target.id')
+         FROM unnest($1::text[]) WITH ORDINALITY AS d(id,n)
+         LEFT JOIN conflicts c ON c.id=d.id
          LEFT JOIN peers p ON p.id=c.peer_id
          LEFT JOIN shares s ON s.id=c.share_id
          LEFT JOIN sync_recovery r ON r.kind='conflict' AND r.target_id=c.id
-         ORDER BY CAST(d.key AS INTEGER)",
+         ORDER BY d.n",
     )
-    .bind(serde_json::to_string(decisions)?)
+    .bind(&ids)
     .fetch_all(&mut *tx)
     .await?;
     let mut items = Vec::new();
@@ -1179,9 +1195,8 @@ async fn queue_local_decisions(
         let queued: Vec<QueuedRow> = sqlx::query_as(
             "INSERT INTO sync_recovery
                 (id,kind,target_id,state,resolution,decision_revision,created_at,updated_at)
-             SELECT 'conflict:' || json_extract(d.value,'$.target.id'),'conflict',
-                json_extract(d.value,'$.target.id'),'queued',$1,
-                json_extract(d.value,'$.revision'),$2,$3 FROM json_each($4) d WHERE 1
+             SELECT 'conflict:' || d.id,'conflict',d.id,'queued',$1,d.revision,$2,$3
+             FROM unnest($4::text[],$5::text[]) AS d(id,revision)
              ON CONFLICT(kind,target_id) DO UPDATE SET
                 state=CASE WHEN sync_recovery.state IN ('fixing','fixed','not_retryable')
                     THEN sync_recovery.state ELSE 'queued' END,
@@ -1196,7 +1211,8 @@ async fn queue_local_decisions(
         .bind(&resolution)
         .bind(db::now())
         .bind(db::now())
-        .bind(serde_json::to_string(&accepted)?)
+        .bind(accepted.iter().map(|d| d.target.id.clone()).collect::<Vec<_>>())
+        .bind(accepted.iter().map(|d| d.revision.clone()).collect::<Vec<_>>())
         .fetch_all(&mut *tx)
         .await?;
         for (id, status, code, detail, replacement) in queued {
@@ -1412,14 +1428,7 @@ async fn path_after_event(
     let invalid: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM event_log WHERE share_name=$1
          AND kind IN ('file_changed','file_moved','folder_created','folder_moved','folder_pruned')
-         AND CASE WHEN json_valid(data_json) THEN
-             json_type(data_json) IS NOT 'object'
-             OR json_type(data_json,'$.path') IS NOT 'text'
-             OR (json_type(data_json,'$.from') IS NOT NULL
-                 AND json_type(data_json,'$.from') NOT IN ('text','null'))
-             OR (json_type(data_json,'$.vv') IS NOT NULL
-                 AND json_type(data_json,'$.vv') IS NOT 'object')
-             ELSE 1 END
+         AND NOT ism_event_is_wellformed(data_json)
          AND seq<=$2)",
     )
     .bind(&share.name)
@@ -1436,7 +1445,7 @@ async fn path_after_event(
     let mut lineage = version.clone();
     let mut anchor = None;
     if let Some((origin, seq)) = event {
-        anchor=sqlx::query_scalar("SELECT seq FROM event_log WHERE share_name=$1 AND origin=$2 AND origin_seq=$3 AND json_extract(data_json,'$.path')=$4 AND seq<=$5")
+        anchor=sqlx::query_scalar("SELECT seq FROM event_log WHERE share_name=$1 AND origin=$2 AND origin_seq=$3 AND data_json IS JSON AND (data_json::jsonb)->>'path'=$4 AND seq<=$5")
             .bind(&share.name).bind(origin).bind(seq).bind(rel).bind(watermark).fetch_optional(&mut *tx).await?;
         if anchor.is_none() {
             return Err(AppError::conflict(
@@ -1450,8 +1459,8 @@ async fn path_after_event(
         loop {
             let candidates: Vec<(i64, String)> = sqlx::query_as(
                 "SELECT seq,data_json FROM event_log WHERE share_name=$1
-                 AND kind IN ('file_changed','file_moved') AND json_valid(data_json)
-                 AND json_extract(data_json,'$.path')=$2 AND seq<=$3
+                 AND kind IN ('file_changed','file_moved') AND data_json IS JSON
+                 AND (data_json::jsonb)->>'path'=$2 AND seq<=$3
                  ORDER BY seq DESC LIMIT $4",
             )
             .bind(&share.name)
@@ -1492,13 +1501,12 @@ async fn path_after_event(
         );
         let next: Option<(i64, String, String)> = sqlx::query_as(
             "SELECT seq,kind,data_json FROM event_log
-             WHERE share_name=$1 AND kind IN ('file_moved','folder_moved') AND json_valid(data_json)
-               AND seq>$2 AND seq<=$6 AND kind='file_moved' AND json_extract(data_json,'$.from')=$3
+             WHERE share_name=$1 AND kind='file_moved' AND data_json IS JSON
+               AND seq>$2 AND seq<=$6 AND (data_json::jsonb)->>'from'=$3
              UNION ALL
              SELECT seq,kind,data_json FROM event_log
-             WHERE share_name=$1 AND kind IN ('file_moved','folder_moved') AND json_valid(data_json)
-               AND seq>$2 AND seq<=$6 AND $5 AND kind='folder_moved' AND json_extract(data_json,'$.from')
-                   IN (SELECT value FROM json_each($4))
+             WHERE share_name=$1 AND kind='folder_moved' AND data_json IS JSON
+               AND seq>$2 AND seq<=$6 AND $5 AND (data_json::jsonb)->>'from' = ANY($4)
              UNION ALL
              SELECT seq,kind,data_json FROM event_log
              WHERE share_name=$1 AND kind='folder_pruned' AND seq>$2 AND seq<=$6
@@ -1507,7 +1515,7 @@ async fn path_after_event(
         .bind(&share.name)
         .bind(after)
         .bind(&path)
-        .bind(serde_json::to_string(&ancestors)?)
+        .bind(&ancestors)
         .bind(anchor.is_some())
         .bind(watermark)
         .fetch_optional(&mut *tx)
@@ -1571,14 +1579,13 @@ async fn reject_pending_prunes(
     loop {
         let rows: Vec<(String, i64, String)> = sqlx::query_as(
             "SELECT peer_id,seq,event_json FROM peer_inbox
-             WHERE share_name=$1 AND status != 'done' AND json_extract(event_json,'$.kind')=$2
-               AND ($3 IS NULL OR peer_id>$4 OR (peer_id=$5 AND seq>$6))
+             WHERE share_name=$1 AND status != 'done'
+               AND CASE WHEN event_json IS JSON THEN (event_json::jsonb)->>'kind' END=$2
+               AND ($3::text IS NULL OR (peer_id,seq) > ($3::text,$4::bigint))
              ORDER BY peer_id,seq LIMIT 128",
         )
         .bind(share)
         .bind(super::FOLDER_PRUNED)
-        .bind(cursor.as_ref().map(|(peer, _)| peer))
-        .bind(cursor.as_ref().map(|(peer, _)| peer))
         .bind(cursor.as_ref().map(|(peer, _)| peer))
         .bind(cursor.as_ref().map(|(_, seq)| seq))
         .fetch_all(&mut **tx)
@@ -1866,8 +1873,9 @@ async fn repair_transfer(state: &AppState, id: &str) -> AppResult<bool> {
             )
             .await?;
             discover(state).await?;
-            sqlx::query("INSERT OR IGNORE INTO sync_recovery_links (recovery_id,kind,target_id)
-                SELECT $1,'conflict',id FROM conflicts WHERE share_id=$2 AND rel_path=$3 AND status='open'")
+            sqlx::query("INSERT INTO sync_recovery_links (recovery_id,kind,target_id)
+                SELECT $1,'conflict',id FROM conflicts WHERE share_id=$2 AND rel_path=$3 AND status='open'
+                ON CONFLICT DO NOTHING")
                 .bind(format!("transfer:{id}")).bind(&share.id).bind(&rel).execute(&state.db).await?;
             return Err(AppError::conflict(
                 "choose_version",
@@ -1919,9 +1927,10 @@ async fn repair_transfer(state: &AppState, id: &str) -> AppResult<bool> {
                     allow_owner_transfer: false,
                     allow_partial: false,
                 };
-                let mut tx = crate::db::begin_write(&state.db, "global").await?;
+                let mut tx =
+                    crate::db::begin_write(&state.db, &format!("transfer-repair:{id}")).await?;
                 let unchanged: Option<String> = sqlx::query_scalar(
-                    "SELECT vv_json FROM transfers WHERE id=$1 AND status='failed'",
+                    "SELECT vv_json FROM transfers WHERE id=$1 AND status='failed' FOR UPDATE",
                 )
                 .bind(id)
                 .fetch_optional(&mut *tx)
@@ -2164,12 +2173,13 @@ async fn recover_absent_deletion(
     }
     let _guard = state.replication_operation_lock.lock().await;
     root.ensure_available()?;
-    let mut tx = crate::db::begin_write(&state.db, "global").await?;
-    let unchanged: Option<String> =
-        sqlx::query_scalar("SELECT vv_json FROM transfers WHERE id=$1 AND status='failed'")
-            .bind(id)
-            .fetch_optional(&mut *tx)
-            .await?;
+    let mut tx = crate::db::begin_write(&state.db, &format!("transfer-repair:{id}")).await?;
+    let unchanged: Option<String> = sqlx::query_scalar(
+        "SELECT vv_json FROM transfers WHERE id=$1 AND status='failed' FOR UPDATE",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?;
     if unchanged.as_deref() != Some(saved_version) {
         return Err(AppError::conflict(
             "recovery_changed",
@@ -2299,12 +2309,13 @@ async fn verify_applied_folder_event(state: &AppState, id: &str) -> AppResult<bo
             "folder changed during verification",
         ));
     }
-    let mut tx = crate::db::begin_write(&state.db, "global").await?;
-    let saved: Option<String> =
-        sqlx::query_scalar("SELECT event_json FROM pending_peer_events WHERE operation_id=$1")
-            .bind(id)
-            .fetch_optional(&mut *tx)
-            .await?;
+    let mut tx = crate::db::begin_write(&state.db, &format!("op:{id}")).await?;
+    let saved: Option<String> = sqlx::query_scalar(
+        "SELECT event_json FROM pending_peer_events WHERE operation_id=$1 FOR UPDATE",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?;
     if saved.as_deref() != Some(raw.as_str()) {
         return Err(AppError::conflict(
             "recovery_changed",
@@ -2329,7 +2340,7 @@ async fn settle_existing_publish_destination(
     use ism_core::dto::{CreateUpload, Location, OnConflict, OperationAction};
     let candidate: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM operations o JOIN operation_items i ON i.operation_id=o.id
-         WHERE o.id=$1 AND o.source='peer' AND o.status='failed' AND o.recovery_resolved=0
+         WHERE o.id=$1 AND o.source='peer' AND o.status='failed' AND NOT o.recovery_resolved
            AND i.idx=0 AND i.kind='publish_upload' AND i.status='failed'
            AND i.error_code='destination_exists' AND i.journal_json IS NULL
            AND (SELECT count(*) FROM operation_items WHERE operation_id=o.id)=1
@@ -2365,8 +2376,8 @@ async fn settle_existing_publish_destination(
          JOIN transfer_history h ON h.operation_id=o.id AND o.principal='peer:'||h.peer_id
             AND u.idempotency_key='peer-transfer:'||h.id
          JOIN peers p ON p.id=h.peer_id AND p.instance_id IS NOT NULL
-         WHERE o.id=$1 AND o.status='failed' AND o.source='peer' AND o.recovery_resolved=0
-           AND o.cancel_requested=0 AND i.kind='publish_upload' AND i.status='failed'
+         WHERE o.id=$1 AND o.status='failed' AND o.source='peer' AND NOT o.recovery_resolved
+           AND NOT o.cancel_requested AND i.kind='publish_upload' AND i.status='failed'
            AND i.idx=0 AND i.error_code='destination_exists' AND i.journal_json IS NULL AND u.status='failed'
            AND (SELECT count(*) FROM operation_items WHERE operation_id=o.id)=1
            AND NOT EXISTS(SELECT 1 FROM pending_peer_ops WHERE operation_id=o.id)
@@ -2520,7 +2531,7 @@ async fn settle_existing_publish_destination(
             "SELECT t.id,t.quarantine_rel,t.file_inventory_json,t.trashed_at,
                     t.restored_at,t.purged_at,o.status,o.finished_at,o.request_json
              FROM trash t LEFT JOIN operations o ON o.id=t.operation_id
-             WHERE t.root_id=$1 AND t.path=$2 AND t.is_folder=0
+             WHERE t.root_id=$1 AND t.path=$2 AND NOT t.is_folder
                AND t.trashed_at>$3",
         )
         .bind(&location.root_id)
@@ -2581,17 +2592,17 @@ async fn settle_existing_publish_destination(
             ));
         }
         let latest: Option<(String, String, String, String)> = sqlx::query_as(
-            "SELECT kind,origin,at,data_json FROM event_log WHERE share_name=$1 AND
-               (json_extract(data_json,'$.path')=$2 OR json_extract(data_json,'$.from')=$3
+            "SELECT kind,origin,at,data_json FROM
+                (SELECT seq,kind,origin,at,data_json,
+                        CASE WHEN data_json IS JSON THEN data_json::jsonb END AS d
+                 FROM event_log WHERE share_name=$1) e
+             WHERE d->>'path'=$2 OR d->>'from'=$2
                  OR (kind LIKE 'folder_%' AND (
-                   $4 LIKE json_extract(data_json,'$.path')||'/%'
-                   OR $5 LIKE json_extract(data_json,'$.from')||'/%')))
+                   $2::text LIKE (d->>'path')||'/%'
+                   OR $2::text LIKE (d->>'from')||'/%'))
              ORDER BY seq DESC LIMIT 1",
         )
         .bind(&share.name)
-        .bind(rel)
-        .bind(rel)
-        .bind(rel)
         .bind(rel)
         .fetch_optional(&state.db)
         .await?;
@@ -2705,13 +2716,13 @@ async fn settle_existing_publish_destination(
                 "the destination changed during verification",
             ));
         }
-        let mut tx = crate::db::begin_write(&state.db, "global").await?;
+        let mut tx = crate::db::begin_write(&state.db, &format!("op:{id}")).await?;
         super::put_row_in(&mut tx, share_id, rel, &replica).await?;
         let item = sqlx::query(
             "UPDATE operation_items SET status='done',error_code=NULL,error_message=NULL,result_json=$1
              WHERE operation_id=$2 AND idx=0 AND status='failed' AND error_code='destination_exists'
                AND journal_json IS NULL
-               AND EXISTS(SELECT 1 FROM operations WHERE id=$3 AND status='failed' AND recovery_resolved=0)",
+               AND EXISTS(SELECT 1 FROM operations WHERE id=$3 AND status='failed' AND NOT recovery_resolved)",
         )
         .bind(
             serde_json::json!({
@@ -2763,14 +2774,14 @@ async fn settle_existing_publish_destination(
          JOIN operation_items i ON i.operation_id=o.id
          JOIN uploads u ON u.operation_id=o.id
          JOIN transfer_history h ON h.operation_id=o.id
-         WHERE o.id=$1 AND o.status='failed' AND o.cancel_requested=0 AND o.recovery_resolved=0
+         WHERE o.id=$1 AND o.status='failed' AND NOT o.cancel_requested AND NOT o.recovery_resolved
          AND o.source='peer' AND o.principal='peer:'||h.peer_id
          AND i.idx=0 AND i.status='failed' AND i.error_code='destination_exists'
          AND i.journal_json IS NULL AND i.action_json=$2
          AND u.id=$3 AND u.status='failed' AND u.principal=o.principal
          AND u.request_json=$4 AND u.idempotency_key='peer-transfer:'||h.id
          AND h.id=$5 AND h.share_id=$6 AND h.peer_id=$7 AND h.rel_path=$8 AND h.sha256=$9 AND h.size=$10
-         AND h.vv_json IS $11
+         AND h.vv_json IS NOT DISTINCT FROM $11::text
          AND NOT EXISTS(SELECT 1 FROM pending_peer_ops WHERE operation_id=o.id)
          AND NOT EXISTS(SELECT 1 FROM pending_peer_events WHERE operation_id=o.id))",
     )
@@ -2894,8 +2905,9 @@ async fn settle_existing_publish_destination(
     .await?;
     discover(state).await?;
     sqlx::query(
-        "INSERT OR IGNORE INTO sync_recovery_links(recovery_id,kind,target_id)
-         SELECT $1,'conflict',id FROM conflicts WHERE share_id=$2 AND rel_path=$3 AND status='open'",
+        "INSERT INTO sync_recovery_links(recovery_id,kind,target_id)
+         SELECT $1,'conflict',id FROM conflicts WHERE share_id=$2 AND rel_path=$3 AND status='open'
+         ON CONFLICT DO NOTHING",
     )
     .bind(format!("operation:{id}"))
     .bind(share_id)
@@ -2925,7 +2937,7 @@ async fn repair_operation(state: &AppState, id: &str) -> AppResult<bool> {
     let verified: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM operations WHERE id=$1 AND status='failed')
          AND EXISTS(SELECT 1 FROM operation_items WHERE operation_id=$2 AND status='done'
-                    AND json_extract(result_json,'$.recovery_verified')=1)
+                    AND CASE WHEN result_json IS JSON THEN (result_json::jsonb)->'recovery_verified' END = 'true'::jsonb)
          AND NOT EXISTS(SELECT 1 FROM operation_items WHERE operation_id=$3 AND status!='done')",
     )
     .bind(id)
@@ -3043,7 +3055,7 @@ async fn repair_operation(state: &AppState, id: &str) -> AppResult<bool> {
             verified.push((*index, remote));
         }
         let _guard = state.replication_operation_lock.lock().await;
-        let mut tx = crate::db::begin_write(&state.db, "global").await?;
+        let mut tx = crate::db::begin_write(&state.db, &format!("op:{id}")).await?;
         for (index, remote) in &verified {
             let (_, share_id, _, _, _, _, from) = pending
                 .iter()
@@ -3080,7 +3092,7 @@ async fn repair_operation(state: &AppState, id: &str) -> AppResult<bool> {
                 ));
             }
             let unchanged: Option<PendingMove> = sqlx::query_as(
-                "SELECT idx,share_id,kind,to_path,vv_json,peer_id,from_path FROM pending_peer_ops WHERE operation_id=$1 AND idx=$2",
+                "SELECT idx,share_id,kind,to_path,vv_json,peer_id,from_path FROM pending_peer_ops WHERE operation_id=$1 AND idx=$2 FOR UPDATE",
             )
             .bind(id)
             .bind(index)
@@ -3104,7 +3116,7 @@ async fn repair_operation(state: &AppState, id: &str) -> AppResult<bool> {
         }
         tx.commit().await?;
         super::operation_finished(state, id, &[]).await?;
-        sqlx::query("UPDATE operations SET status='completed',finished_at=$1,recovery_resolved=1 WHERE id=$2 AND status IN ('failed','partial')")
+        sqlx::query("UPDATE operations SET status='completed',finished_at=$1,recovery_resolved=true WHERE id=$2 AND status IN ('failed','partial')")
                 .bind(db::now()).bind(id).execute(&state.db).await?;
         state.emit(ServerEvent::OperationUpdated {
             operation_id: id.into(),
@@ -3222,7 +3234,7 @@ async fn process(state: &AppState, kind: &str, id: &str) -> AppResult<bool> {
             sqlx::query("UPDATE operation_items SET status='done' WHERE operation_id=$1 AND status IN ('failed','skipped')")
                 .bind(id).execute(&state.db).await?;
             super::operation_finished(state, id, &[]).await?;
-            sqlx::query("UPDATE operations SET status='completed',finished_at=$1,recovery_resolved=1 WHERE id=$2 AND status IN ('failed','partial','cancelled')")
+            sqlx::query("UPDATE operations SET status='completed',finished_at=$1,recovery_resolved=true WHERE id=$2 AND status IN ('failed','partial','cancelled')")
                 .bind(db::now()).bind(id).execute(&state.db).await?;
             state.emit(ServerEvent::OperationUpdated {
                 operation_id: id.into(),
@@ -3407,7 +3419,7 @@ pub(super) async fn report_retained_waits(state: &AppState) -> AppResult<()> {
     let mut after = i64::MIN;
     loop {
         let rows: Vec<LocalRow> = sqlx::query_as(
-            "SELECT rowid,id,state,code,detail,updated_at FROM sync_recovery NOT INDEXED
+            "SELECT rowid,id,state,code,detail,updated_at FROM sync_recovery
              WHERE rowid>$1 AND state IN ('waiting','needs_decision','not_retryable')
              ORDER BY rowid LIMIT 256",
         )
@@ -3433,7 +3445,7 @@ pub(super) async fn report_retained_waits(state: &AppState) -> AppResult<()> {
     loop {
         let rows: Vec<OutgoingRow> = sqlx::query_as(
             "SELECT rowid,peer_id,kind,target_id,state,view_json,updated_at
-             FROM outgoing_recovery_requests NOT INDEXED
+             FROM outgoing_recovery_requests
              WHERE rowid>$1 AND state IN ('waiting','accepted')
              ORDER BY rowid LIMIT 256",
         )
@@ -3512,20 +3524,18 @@ async fn eligible_jobs(
     let completion_cutoff = (chrono::Utc::now() - AWAITING_COMPLETION_RECHECK).to_rfc3339();
     let mut cursor: Option<(String, String)> = None;
     let mut jobs = Vec::new();
-    let active_jobs = serde_json::to_string(active_jobs)?;
+    let active_jobs: Vec<String> = active_jobs.iter().map(|job| (*job).to_owned()).collect();
     let unattributed_capacity = group_capacity.min(RECOVERY_CONCURRENCY_UNATTRIBUTED);
     loop {
         type Row = (String, String, String, Option<String>, String);
-        let saturated = serde_json::to_string(
-            &peers
-                .iter()
-                .filter_map(|(peer, count)| {
-                    (*count >= group_capacity)
-                        .then_some(peer.as_ref())
-                        .flatten()
-                })
-                .collect::<Vec<_>>(),
-        )?;
+        let saturated: Vec<String> = peers
+            .iter()
+            .filter_map(|(peer, count)| {
+                (*count >= group_capacity)
+                    .then_some(peer.clone())
+                    .flatten()
+            })
+            .collect();
         let unattributed_saturated =
             peers.get(&None).copied().unwrap_or_default() >= unattributed_capacity;
         let rows: Vec<Row> = sqlx::query_as(
@@ -3560,22 +3570,18 @@ async fn eligible_jobs(
                              WHERE c.id=r.target_id AND c.status='resolving')))
                  OR (r.state='needs_decision' AND EXISTS(SELECT 1 FROM sync_recovery_links l JOIN conflicts c ON l.kind='conflict' AND c.id=l.target_id
                      WHERE l.recovery_id=r.id AND c.status='resolved')))
-                AND ($3 IS NULL OR r.kind=$4)
-                AND r.id NOT IN (SELECT value FROM json_each($5))
-                AND ($6 IS NULL OR (r.updated_at,r.id) > ($7,$8)))
+                AND ($3::text IS NULL OR r.kind=$3)
+                AND NOT (r.id = ANY($4))
+                AND ($5::text IS NULL OR (r.updated_at,r.id) > ($5::text,$6::text)))
              SELECT id,kind,target_id,peer_id,updated_at FROM candidates
-             WHERE (peer_id IS NOT NULL OR $9=0)
-             AND (peer_id IS NULL OR NOT EXISTS (
-                 SELECT 1 FROM json_each($10) saturated WHERE saturated.value=peer_id
-             ))
+             WHERE (peer_id IS NOT NULL OR NOT $7::boolean)
+             AND (peer_id IS NULL OR NOT (peer_id = ANY($8)))
              ORDER BY updated_at,id LIMIT 100",
         )
         .bind(&completion_cutoff)
         .bind(&cutoff)
         .bind(kind)
-        .bind(kind)
         .bind(&active_jobs)
-        .bind(cursor.as_ref().map(|(updated, _)| updated))
         .bind(cursor.as_ref().map(|(updated, _)| updated))
         .bind(cursor.as_ref().map(|(_, id)| id))
         .bind(unattributed_saturated)
@@ -3847,12 +3853,12 @@ async fn local_loop(state: AppState) {
 
 pub(super) async fn forward_peer(state: &AppState, peer_id: &str) -> AppResult<()> {
     let cutoff = (chrono::Utc::now() - RECOVERY_RECHECK).to_rfc3339();
-    let mut tx = crate::db::begin_write(&state.db, "global").await?;
+    let mut tx = crate::db::begin_write(&state.db, &format!("forward-recovery:{peer_id}")).await?;
     type ForwardRow = (String, String, Option<String>, String, Option<String>);
     let rows: Vec<ForwardRow> = sqlx::query_as(
         "SELECT kind,target_id,resolution,view_json,decision_revision FROM outgoing_recovery_requests
          WHERE peer_id=$1 AND (state='queued' OR (state='waiting' AND updated_at<$2))
-         ORDER BY updated_at,kind,target_id LIMIT 100",
+         ORDER BY updated_at,kind,target_id LIMIT 100 FOR UPDATE",
     )
     .bind(peer_id)
     .bind(&cutoff)
@@ -3965,7 +3971,7 @@ pub(super) async fn forward_peer(state: &AppState, peer_id: &str) -> AppResult<(
         Ok(result)
     }
     .await;
-    let mut tx = crate::db::begin_write(&state.db, "global").await?;
+    let mut tx = crate::db::begin_write(&state.db, &format!("forward-recovery:{peer_id}")).await?;
     let mut deferred = None;
     let mut reported_waits = Vec::new();
     let mut cleared_waits = Vec::new();
@@ -4127,23 +4133,15 @@ async fn forward_loop(state: AppState) {
             }
         }
         if running.len() < FORWARD_CONCURRENCY {
-            let excluded: Vec<&str> = running
+            let excluded: Vec<String> = running
                 .values()
-                .map(String::as_str)
-                .chain(resetting.iter().map(String::as_str))
+                .map(String::clone)
+                .chain(resetting.iter().cloned())
                 .collect();
-            let excluded = match serde_json::to_string(&excluded) {
-                Ok(excluded) => excluded,
-                Err(error) => {
-                    tracing::error!("cannot encode active recovery peers: {error}");
-                    tokio::time::sleep(tick).await;
-                    continue;
-                }
-            };
             let peers = sqlx::query_scalar::<_, String>(
                 "SELECT peer_id FROM outgoing_recovery_requests
                  WHERE (state='queued' OR (state='waiting' AND updated_at<$1))
-                 AND peer_id NOT IN (SELECT value FROM json_each($2))
+                 AND NOT (peer_id = ANY($2))
                  GROUP BY peer_id ORDER BY MIN(updated_at),peer_id LIMIT $3",
             )
             .bind((chrono::Utc::now() - RECOVERY_RECHECK).to_rfc3339())
