@@ -517,10 +517,12 @@ async fn interrupted_initial_restoration_conflict_is_reassociated_before_resume(
         .execute(&a.state.db)
         .await
         .unwrap();
-    sqlx::query("CREATE TABLE test_recovery_updates(id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY)")
-        .execute(&a.state.db)
-        .await
-        .unwrap();
+    sqlx::query(
+        "CREATE TABLE test_recovery_updates(id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY)",
+    )
+    .execute(&a.state.db)
+    .await
+    .unwrap();
     sqlx::query(
         "CREATE FUNCTION test_recovery_updates() RETURNS trigger LANGUAGE plpgsql AS $$
          BEGIN INSERT INTO test_recovery_updates DEFAULT VALUES; RETURN NULL; END $$",
@@ -1440,11 +1442,13 @@ async fn disposable_linked_overlapping_keep_both_moves_existing_asset_under_barr
     .unwrap();
     let (a, b, id) = setup(true, false).await;
     let (server, assets) = linked_restore(&a, &b, "no-existing-operation", Some(&url)).await;
-    sqlx::query("UPDATE immich_servers SET version='3.4.1',maintenance_json=$1 WHERE id='server-1'")
-        .bind(serde_json::to_string(&ism_core::maintenance::MaintenanceState::default()).unwrap())
-        .execute(&a.state.db)
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE immich_servers SET version='3.4.1',maintenance_json=$1 WHERE id='server-1'",
+    )
+    .bind(serde_json::to_string(&ism_core::maintenance::MaintenanceState::default()).unwrap())
+    .execute(&a.state.db)
+    .await
+    .unwrap();
     std::fs::create_dir_all(b.shared.join("old")).unwrap();
     relocate_to(&b, "old/inside").await;
     admin::resolve(&a.state, "admin", &id, ConflictResolution::KeepBoth)
@@ -1932,13 +1936,15 @@ async fn linked_restore(
             },
         ],
     };
-    sqlx::query("UPDATE operation_items SET journal_json=$1,progress_json=$2 WHERE operation_id=$3")
-        .bind(journal.to_string())
-        .bind(serde_json::to_string(&progress).unwrap())
-        .bind(operation)
-        .execute(&instance.state.db)
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE operation_items SET journal_json=$1,progress_json=$2 WHERE operation_id=$3",
+    )
+    .bind(journal.to_string())
+    .bind(serde_json::to_string(&progress).unwrap())
+    .bind(operation)
+    .execute(&instance.state.db)
+    .await
+    .unwrap();
     (server, assets)
 }
 

@@ -497,12 +497,13 @@ pub async fn find_by_key(
     key: &str,
 ) -> AppResult<Operation> {
     validate_key(key)?;
-    let id: Option<String> =
-        sqlx::query_scalar("SELECT id FROM operations WHERE principal = $1 AND idempotency_key = $2")
-            .bind(principal.key())
-            .bind(key)
-            .fetch_optional(&state.db)
-            .await?;
+    let id: Option<String> = sqlx::query_scalar(
+        "SELECT id FROM operations WHERE principal = $1 AND idempotency_key = $2",
+    )
+    .bind(principal.key())
+    .bind(key)
+    .fetch_optional(&state.db)
+    .await?;
     if let Some(id) = id {
         return Ok(load(state, &id).await?.0);
     }

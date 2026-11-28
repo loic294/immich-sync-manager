@@ -953,7 +953,12 @@ async fn peer_publication_restarts_after_peer_bookkeeping_failure() {
         .unwrap();
     assert_eq!(status, "committed");
     fixture.restart().await;
-    drop_fail_trigger(&fixture.state.db, "fail_publication_bookkeeping", "pending_peer_ops").await;
+    drop_fail_trigger(
+        &fixture.state.db,
+        "fail_publication_bookkeeping",
+        "pending_peer_ops",
+    )
+    .await;
     assert!(recover_bookkeeping(&fixture.state, "op-1").await.unwrap());
     let pending: i64 =
         sqlx::query_scalar("SELECT count(*) FROM pending_peer_ops WHERE operation_id='op-1'")
@@ -1427,14 +1432,23 @@ async fn recovery_admission_rolls_back_both_records_on_either_write_failure() {
             .maintenance;
         fail_trigger(&fixture.state.db, name, table, event, when, message).await;
         let root = files::root(&fixture.state.db, "root-1").await.unwrap();
-        assert!(recovery_window(&fixture.state, "op-1", &root).await.is_err());
+        assert!(
+            recovery_window(&fixture.state, "op-1", &root)
+                .await
+                .is_err()
+        );
         assert_eq!(admitted_servers(&fixture).await, "[]");
         assert_eq!(
-            registry::server(&fixture.state, "server-1").await.unwrap().maintenance,
+            registry::server(&fixture.state, "server-1")
+                .await
+                .unwrap()
+                .maintenance,
             before
         );
         drop_fail_trigger(&fixture.state.db, name, table).await;
-        recovery_window(&fixture.state, "op-1", &root).await.unwrap();
+        recovery_window(&fixture.state, "op-1", &root)
+            .await
+            .unwrap();
         let after = registry::server(&fixture.state, "server-1")
             .await
             .unwrap()
@@ -2022,7 +2036,9 @@ async fn fail_trigger(
     .execute(pool)
     .await
     .unwrap();
-    let when = when.map(|when| format!("WHEN ({when})")).unwrap_or_default();
+    let when = when
+        .map(|when| format!("WHEN ({when})"))
+        .unwrap_or_default();
     sqlx::query(sqlx::AssertSqlSafe(format!(
         "CREATE TRIGGER {name} BEFORE {event} ON {table} FOR EACH ROW {when} EXECUTE FUNCTION {name}()"
     )))

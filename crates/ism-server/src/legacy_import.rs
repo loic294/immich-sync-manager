@@ -76,12 +76,11 @@ pub(crate) async fn import(pool: &PgPool, path: &Path) -> anyhow::Result<Vec<(&'
     let mut tx = pool.begin().await?;
     let mut counts = Vec::new();
     for table in TABLES {
-        let source_columns: Vec<String> =
-            sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-                "SELECT name FROM pragma_table_info('{table}')"
-            )))
-            .fetch_all(&source)
-            .await?;
+        let source_columns: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT name FROM pragma_table_info('{table}')"
+        )))
+        .fetch_all(&source)
+        .await?;
         if source_columns.is_empty() {
             counts.push((*table, 0));
             continue;
@@ -124,9 +123,8 @@ pub(crate) async fn import(pool: &PgPool, path: &Path) -> anyhow::Result<Vec<(&'
             })
             .collect::<Vec<_>>()
             .join(", ");
-        let insert = format!(
-            "INSERT INTO \"{table}\" ({names}) VALUES ({values}) ON CONFLICT DO NOTHING"
-        );
+        let insert =
+            format!("INSERT INTO \"{table}\" ({names}) VALUES ({values}) ON CONFLICT DO NOTHING");
         let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {select} FROM \"{table}\""
         )))
@@ -240,7 +238,10 @@ mod tests {
             .unwrap();
         assert_eq!(operations, 0);
 
-        sqlx::query("DELETE FROM peers").execute(&target).await.unwrap();
+        sqlx::query("DELETE FROM peers")
+            .execute(&target)
+            .await
+            .unwrap();
         run_if_needed(&target, dir.path()).await.unwrap();
         let again: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM peers")
             .fetch_one(&target)

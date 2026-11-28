@@ -170,11 +170,12 @@ async fn remote_attention_is_signed_scoped_minimal_and_authoritative_per_peer() 
             "UPDATE shares SET enabled=true WHERE name='Family'",
         ),
     ] {
-        let original_secret: String = sqlx::query_scalar("SELECT secret_enc FROM peers WHERE id=$1")
-            .bind(&peer.id)
-            .fetch_one(&b.state.db)
-            .await
-            .unwrap();
+        let original_secret: String =
+            sqlx::query_scalar("SELECT secret_enc FROM peers WHERE id=$1")
+                .bind(&peer.id)
+                .fetch_one(&b.state.db)
+                .await
+                .unwrap();
         let original_root: String =
             sqlx::query_scalar("SELECT root_id FROM shares WHERE name='Family'")
                 .fetch_one(&b.state.db)

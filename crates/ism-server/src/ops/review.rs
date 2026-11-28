@@ -92,12 +92,7 @@ fn entry(row: EntryRow) -> Entry {
     }
 }
 
-async fn rows(
-    pool: &PgPool,
-    id: &str,
-    after: Option<&str>,
-    limit: usize,
-) -> AppResult<Vec<Entry>> {
+async fn rows(pool: &PgPool, id: &str, after: Option<&str>, limit: usize) -> AppResult<Vec<Entry>> {
     let limit = i64::try_from(limit).map_err(AppError::internal)?;
     let query = match after {
         Some(after) => sqlx::query_as(

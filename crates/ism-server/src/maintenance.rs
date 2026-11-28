@@ -632,9 +632,7 @@ pub(crate) async fn resolve_operation_recovery_in(
         return Err(AppError::not_found("operation not found"));
     };
     let servers: Vec<String> = serde_json::from_str(&servers)?;
-    if status != "recovery_required"
-        && !(status == "partial" && !resolved && !servers.is_empty())
-    {
+    if status != "recovery_required" && !(status == "partial" && !resolved && !servers.is_empty()) {
         return Err(AppError::conflict(
             "not_recoverable",
             "this operation does not need recovery",
@@ -645,12 +643,13 @@ pub(crate) async fn resolve_operation_recovery_in(
     }
     let servers: std::collections::BTreeSet<_> = servers.into_iter().collect();
     for server_id in &servers {
-        let json: String =
-            sqlx::query_scalar("SELECT maintenance_json FROM immich_servers WHERE id = $1 FOR UPDATE")
-                .bind(server_id)
-                .fetch_optional(&mut *tx)
-                .await?
-                .ok_or_else(|| AppError::not_found("Immich server not found"))?;
+        let json: String = sqlx::query_scalar(
+            "SELECT maintenance_json FROM immich_servers WHERE id = $1 FOR UPDATE",
+        )
+        .bind(server_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| AppError::not_found("Immich server not found"))?;
         let mut maintenance: MaintenanceState = serde_json::from_str(&json)?;
         maintenance.resolve_one();
         sqlx::query("UPDATE immich_servers SET maintenance_json = $1 WHERE id = $2")
@@ -786,11 +785,13 @@ pub async fn recover_after_restart(state: &AppState) -> AppResult<()> {
         .await?;
         if finished {
             // Every action finished and was verified; only the final status was never saved.
-            sqlx::query("UPDATE operations SET status = 'completed', finished_at = $1 WHERE id = $2")
-                .bind(crate::db::now())
-                .bind(op_id)
-                .execute(&mut *tx)
-                .await?;
+            sqlx::query(
+                "UPDATE operations SET status = 'completed', finished_at = $1 WHERE id = $2",
+            )
+            .bind(crate::db::now())
+            .bind(op_id)
+            .execute(&mut *tx)
+            .await?;
             tracing::warn!(operation = %op_id, "operation finished before restart; marked completed");
             continue;
         }
@@ -885,8 +886,7 @@ pub async fn retry_failed_publish_upload(state: &AppState, operation_id: &str) -
             "the staged upload is missing, changed, or no longer matches an untouched peer publication",
         ));
     };
-    let mut tx =
-        crate::db::begin_write(&state.db, &format!("operation:{operation_id}")).await?;
+    let mut tx = crate::db::begin_write(&state.db, &format!("operation:{operation_id}")).await?;
     let operation = sqlx::query(
         "UPDATE operations
          SET status = 'queued', started_at = NULL, finished_at = NULL

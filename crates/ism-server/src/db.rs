@@ -37,7 +37,9 @@ pub(crate) async fn begin_write(
 }
 
 /// Begins a read-only transaction whose statements all see one consistent snapshot.
-pub(crate) async fn begin_read_snapshot(pool: &PgPool) -> sqlx::Result<Transaction<'static, Postgres>> {
+pub(crate) async fn begin_read_snapshot(
+    pool: &PgPool,
+) -> sqlx::Result<Transaction<'static, Postgres>> {
     let mut tx = pool.begin().await?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
         .execute(&mut *tx)
@@ -283,11 +285,12 @@ mod harness {
                     }
                 }
                 let name = format!("ism_tpl_{hash:016x}");
-                let exists: bool =
-                    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_database WHERE datname = $1)")
-                        .bind(&name)
-                        .fetch_one(&mut conn)
-                        .await?;
+                let exists: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM pg_database WHERE datname = $1)",
+                )
+                .bind(&name)
+                .fetch_one(&mut conn)
+                .await?;
                 if !exists {
                     let staging = format!("ism_tplbuild_{}", std::process::id());
                     sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -295,11 +298,13 @@ mod harness {
                     )))
                     .execute(&mut conn)
                     .await?;
-                    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE \"{staging}\"")))
-                        .execute(&mut conn)
-                        .await?;
-                    let mut built = PgConnection::connect_with(&admin.clone().database(&staging))
-                        .await?;
+                    sqlx::query(sqlx::AssertSqlSafe(format!(
+                        "CREATE DATABASE \"{staging}\""
+                    )))
+                    .execute(&mut conn)
+                    .await?;
+                    let mut built =
+                        PgConnection::connect_with(&admin.clone().database(&staging)).await?;
                     sqlx::migrate!("./migrations").run(&mut built).await?;
                     built.close().await?;
                     sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -389,9 +394,8 @@ mod harness {
                     std::thread::sleep(Duration::from_millis(750));
                     let finished: Vec<(PathBuf, String)> = {
                         let mut pending = PENDING.lock().unwrap();
-                        let (gone, keep): (Vec<_>, Vec<_>) = pending
-                            .drain(..)
-                            .partition(|(dir, _)| !dir.exists());
+                        let (gone, keep): (Vec<_>, Vec<_>) =
+                            pending.drain(..).partition(|(dir, _)| !dir.exists());
                         *pending = keep;
                         gone
                     };
@@ -727,5 +731,155 @@ mod tests {
             .unwrap();
         assert_eq!(count, 0);
         db.close().await;
+    }
+
+    /// Every static SQL statement in the server must prepare against the schema, so a dialect error
+    /// in a query no test happens to run still fails the build instead of failing in production.
+    #[tokio::test]
+    async fn every_static_sql_literal_prepares_against_the_schema() {
+        use sqlx::{Executor, SqlSafeStr};
+        let dir = tempfile::tempdir().unwrap();
+        let db = super::connect(dir.path()).await.unwrap();
+        let mut conn = db.acquire().await.unwrap();
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut checked = 0;
+        let mut failures = Vec::new();
+        for entry in walkdir::WalkDir::new(&src)
+            .into_iter()
+            .filter_map(Result::ok)
+        {
+            let path = entry.path();
+            let rel = path
+                .strip_prefix(&src)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            if path.extension().is_none_or(|e| e != "rs") || rel.starts_with("immich/") {
+                continue;
+            }
+            let text = std::fs::read_to_string(path).unwrap();
+            for sql in string_literals(&text) {
+                let head = sql.trim_start();
+                let is_sql = [
+                    "SELECT ",
+                    "INSERT INTO ",
+                    "UPDATE ",
+                    "DELETE FROM ",
+                    "WITH ",
+                ]
+                .iter()
+                .any(|k| head.starts_with(k));
+                if !is_sql || sql.contains('{') || sql.contains("{}") {
+                    continue;
+                }
+                checked += 1;
+                if let Err(error) = (&mut *conn)
+                    .describe(sqlx::AssertSqlSafe(sql.clone()).into_sql_str())
+                    .await
+                {
+                    // Fragments completed at run time, tables that tests create themselves, and
+                    // parameters whose type sqlx supplies from the Rust bind.
+                    let message = error.to_string();
+                    if message.contains("at end of input")
+                        || message.contains("relation \"")
+                        || message.contains("could not determine data type")
+                        || rel == "db.rs"
+                        || rel == "legacy_import.rs"
+                    {
+                        continue;
+                    }
+                    failures.push(format!("{rel}: {error}\n  {}", sql.replace('\n', " ")));
+                }
+            }
+        }
+        assert!(
+            checked > 300,
+            "only {checked} statements found; the scanner is broken"
+        );
+        assert!(
+            failures.is_empty(),
+            "{} of {checked} statements do not prepare:\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
+        drop(conn);
+        db.close().await;
+    }
+
+    /// Plain and raw string literals of a Rust source file (comments are skipped line-wise).
+    fn string_literals(text: &str) -> Vec<String> {
+        let b: Vec<char> = text.chars().collect();
+        let (mut i, mut out) = (0, Vec::new());
+        while i < b.len() {
+            if b[i] == '/' && b.get(i + 1) == Some(&'/') {
+                while i < b.len() && b[i] != '\n' {
+                    i += 1;
+                }
+            } else if b[i] == '\'' {
+                // char literal or lifetime: skip `'x'` / `'\x'` forms only
+                if b.get(i + 2) == Some(&'\'') {
+                    i += 3;
+                } else if b.get(i + 1) == Some(&'\\') {
+                    i += 2;
+                    while i < b.len() && b[i] != '\'' {
+                        i += 1;
+                    }
+                    i += 1;
+                } else {
+                    i += 1;
+                }
+            } else if b[i] == 'r'
+                && matches!(b.get(i + 1), Some('"') | Some('#'))
+                && (i == 0 || !(b[i - 1].is_alphanumeric() || b[i - 1] == '_'))
+            {
+                let mut j = i + 1;
+                let mut hashes = 0;
+                while b.get(j) == Some(&'#') {
+                    hashes += 1;
+                    j += 1;
+                }
+                if b.get(j) != Some(&'"') {
+                    i += 1;
+                    continue;
+                }
+                j += 1;
+                let start = j;
+                let close: String = std::iter::once('"')
+                    .chain(std::iter::repeat_n('#', hashes))
+                    .collect();
+                let close: Vec<char> = close.chars().collect();
+                while j + close.len() <= b.len() && b[j..j + close.len()] != close[..] {
+                    j += 1;
+                }
+                out.push(b[start..j.min(b.len())].iter().collect());
+                i = j + close.len();
+            } else if b[i] == '"' {
+                let mut j = i + 1;
+                let mut s = String::new();
+                while j < b.len() && b[j] != '"' {
+                    if b[j] == '\\' {
+                        j += 1;
+                        match b.get(j) {
+                            Some('n') => s.push('\n'),
+                            Some('\n') => {
+                                while b.get(j + 1).is_some_and(|c| c.is_whitespace()) {
+                                    j += 1;
+                                }
+                            }
+                            Some(c) => s.push(*c),
+                            None => {}
+                        }
+                    } else {
+                        s.push(b[j]);
+                    }
+                    j += 1;
+                }
+                out.push(s);
+                i = j + 1;
+            } else {
+                i += 1;
+            }
+        }
+        out
     }
 }

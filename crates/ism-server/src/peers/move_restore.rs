@@ -200,8 +200,7 @@ async fn request_choice(
     } else {
         None
     };
-    let mut tx =
-        crate::db::begin_write(&state.db, &format!("op:{}", plan.operation_id)).await?;
+    let mut tx = crate::db::begin_write(&state.db, &format!("op:{}", plan.operation_id)).await?;
     if let Some(id) = &plan.conflict_id {
         let (status, recovery_state): (String, Option<String>) = sqlx::query_as(
             "SELECT c.status,r.state FROM conflicts c
@@ -427,8 +426,7 @@ pub(in crate::peers) async fn approve(
         children: Vec::new(),
         goals: BTreeMap::new(),
     });
-    let mut tx =
-        crate::db::begin_write(&state.db, &format!("op:{}", plan.operation_id)).await?;
+    let mut tx = crate::db::begin_write(&state.db, &format!("op:{}", plan.operation_id)).await?;
     let updated = sqlx::query(
         "UPDATE conflicts SET status='resolving',resolution=$1 WHERE id=$2 AND status='open'",
     )
@@ -538,8 +536,7 @@ async fn reassociate_orphan(state: &AppState, plan: &mut Restoration) -> AppResu
             "the restoration changed during conflict recovery",
         ));
     }
-    let mut tx =
-        crate::db::begin_write(&state.db, &format!("op:{}", plan.operation_id)).await?;
+    let mut tx = crate::db::begin_write(&state.db, &format!("op:{}", plan.operation_id)).await?;
     let conflicts: Vec<(String, String, String, Option<String>, String)> = sqlx::query_as(
         "SELECT id,kind,peer_id,remote_from,status FROM conflicts
          WHERE share_id=$1 AND rel_path=$2 AND status IN ('open','resolving')",
@@ -1464,8 +1461,7 @@ async fn create_file_child(
         .ok_or_else(|| unverified("approved generation disappeared"))?;
     generation.goals.insert(remote.path.clone(), goal);
     generation.children.push(child.clone());
-    let mut tx =
-        crate::db::begin_write(&state.db, &format!("op:{}", plan.operation_id)).await?;
+    let mut tx = crate::db::begin_write(&state.db, &format!("op:{}", plan.operation_id)).await?;
     sqlx::query(
         "INSERT INTO conflicts(id,share_id,rel_path,kind,detail,local_json,remote_json,remote_vv_json,peer_id,status,resolution,created_at)
          VALUES($1,$2,$3,'content','Explicit approved folder restoration generation',$4,$5,$6,$7,'open',$8,$9)",
@@ -1760,8 +1756,7 @@ async fn finish_tree_generation(
         .ok_or_else(|| unverified("approved generation disappeared"))?
         .children
         .push(child.clone());
-    let mut tx =
-        crate::db::begin_write(&state.db, &format!("op:{}", plan.operation_id)).await?;
+    let mut tx = crate::db::begin_write(&state.db, &format!("op:{}", plan.operation_id)).await?;
     sqlx::query(
         "INSERT INTO conflicts(id,share_id,rel_path,kind,detail,local_json,remote_json,remote_vv_json,peer_id,status,resolution,created_at,remote_from)
          VALUES($1,$2,$3,'folder_move','Approved folder restoration tree choice',$4,$5,$6,$7,'open',$8,$9,$10)",
@@ -1871,8 +1866,7 @@ async fn discard_unstarted_tree_child(
         return Err(unverified("tree changed during its managed decision"));
     }
     generation.children.retain(|id| id != child);
-    let mut tx =
-        crate::db::begin_write(&state.db, &format!("op:{}", plan.operation_id)).await?;
+    let mut tx = crate::db::begin_write(&state.db, &format!("op:{}", plan.operation_id)).await?;
     sqlx::query("DELETE FROM sync_recovery_links WHERE kind='conflict' AND target_id=$1")
         .bind(child)
         .execute(&mut *tx)

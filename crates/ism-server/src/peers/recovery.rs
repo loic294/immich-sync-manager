@@ -632,12 +632,13 @@ pub async fn refresh(state: &AppState, peer: &net::Peer) -> AppResult<()> {
     #[cfg(test)]
     let started = std::time::Instant::now();
     // Acceptances recorded after this point may postdate the receiver's snapshot.
-    let generation: i64 =
-        sqlx::query_scalar("SELECT acceptance_generation FROM peer_recovery_state WHERE peer_id=$1")
-            .bind(&peer.id)
-            .fetch_optional(&state.db)
-            .await?
-            .unwrap_or(0);
+    let generation: i64 = sqlx::query_scalar(
+        "SELECT acceptance_generation FROM peer_recovery_state WHERE peer_id=$1",
+    )
+    .bind(&peer.id)
+    .fetch_optional(&state.db)
+    .await?
+    .unwrap_or(0);
     let page: RecoveryPage = net::get_json_within(
         state,
         peer,
@@ -680,7 +681,9 @@ pub async fn refresh(state: &AppState, peer: &net::Peer) -> AppResult<()> {
     }
     let mut clock = db::WriterClock::start("outgoing_recovery_snapshot", snapshot.len() as u64);
     let mut conn = clock.acquire(&state.db).await?;
-    let mut tx = clock.begin(&mut conn, &format!("peer-recovery:{}", peer.id)).await?;
+    let mut tx = clock
+        .begin(&mut conn, &format!("peer-recovery:{}", peer.id))
+        .await?;
     #[cfg(test)]
     let locked = std::time::Instant::now();
     let existing: Vec<(String, String, String)> =
@@ -953,7 +956,11 @@ async fn submit_one(
         let peer = net::peer(state, peer_id).await?;
         let mut tx = crate::db::begin_write(
             &state.db,
-            &format!("recovery-request:{peer_id}:{}:{}", kind_name(target.kind), target.id),
+            &format!(
+                "recovery-request:{peer_id}:{}:{}",
+                kind_name(target.kind),
+                target.id
+            ),
         )
         .await?;
         let existing: Option<(String, Option<String>, String, Option<String>)> = sqlx::query_as(
@@ -1037,7 +1044,8 @@ async fn submit_one(
     let resolution = resolution
         .map(|value| serde_json::to_string(&value))
         .transpose()?;
-    let mut tx = crate::db::begin_write(&state.db, &format!("recovery:{kind}:{}", target.id)).await?;
+    let mut tx =
+        crate::db::begin_write(&state.db, &format!("recovery:{kind}:{}", target.id)).await?;
     if target.kind == RecoveryKind::Conflict {
         sqlx::query("SELECT id FROM conflicts WHERE id=$1 FOR UPDATE")
             .bind(&target.id)
@@ -1211,8 +1219,18 @@ async fn queue_local_decisions(
         .bind(&resolution)
         .bind(db::now())
         .bind(db::now())
-        .bind(accepted.iter().map(|d| d.target.id.clone()).collect::<Vec<_>>())
-        .bind(accepted.iter().map(|d| d.revision.clone()).collect::<Vec<_>>())
+        .bind(
+            accepted
+                .iter()
+                .map(|d| d.target.id.clone())
+                .collect::<Vec<_>>(),
+        )
+        .bind(
+            accepted
+                .iter()
+                .map(|d| d.revision.clone())
+                .collect::<Vec<_>>(),
+        )
         .fetch_all(&mut *tx)
         .await?;
         for (id, status, code, detail, replacement) in queued {
@@ -3531,9 +3549,7 @@ async fn eligible_jobs(
         let saturated: Vec<String> = peers
             .iter()
             .filter_map(|(peer, count)| {
-                (*count >= group_capacity)
-                    .then_some(peer.clone())
-                    .flatten()
+                (*count >= group_capacity).then_some(peer.clone()).flatten()
             })
             .collect();
         let unattributed_saturated =

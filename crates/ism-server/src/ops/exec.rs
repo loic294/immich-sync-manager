@@ -881,12 +881,14 @@ async fn journal(state: &AppState, id: &str, index: i64, plan: &Plan) -> AppResu
             })
             .collect(),
     };
-    sqlx::query("UPDATE operation_items SET progress_json = $1 WHERE operation_id = $2 AND idx = $3")
-        .bind(serde_json::to_string(&progress)?)
-        .bind(id)
-        .bind(index)
-        .execute(&state.db)
-        .await?;
+    sqlx::query(
+        "UPDATE operation_items SET progress_json = $1 WHERE operation_id = $2 AND idx = $3",
+    )
+    .bind(serde_json::to_string(&progress)?)
+    .bind(id)
+    .bind(index)
+    .execute(&state.db)
+    .await?;
     Ok(())
 }
 
@@ -1607,10 +1609,12 @@ async fn recorded_folder_prerequisite(
         ));
     }
     let (request, owner, status, operation): (String, String, String, Option<String>) =
-        sqlx::query_as("SELECT request_json,principal,status,operation_id FROM uploads WHERE id=$1")
-            .bind(upload_id)
-            .fetch_one(&state.db)
-            .await?;
+        sqlx::query_as(
+            "SELECT request_json,principal,status,operation_id FROM uploads WHERE id=$1",
+        )
+        .bind(upload_id)
+        .fetch_one(&state.db)
+        .await?;
     let request: ism_core::dto::CreateUpload = serde_json::from_str(&request)?;
     let (location, expected, role) = folder_upload_spec(&request, &frozen)?;
     let root = files::root(&state.db, &frozen.root_id).await?;
@@ -2151,11 +2155,12 @@ async fn authenticated_publish(
             .bind(id)
             .fetch_one(&state.db)
             .await?;
-    let uploads: Vec<(String, String, String, String)> =
-        sqlx::query_as("SELECT id,principal,request_json,status FROM uploads WHERE operation_id=$1")
-            .bind(id)
-            .fetch_all(&state.db)
-            .await?;
+    let uploads: Vec<(String, String, String, String)> = sqlx::query_as(
+        "SELECT id,principal,request_json,status FROM uploads WHERE operation_id=$1",
+    )
+    .bind(id)
+    .fetch_all(&state.db)
+    .await?;
     let [(stored_id, owner, request, status)] = uploads.as_slice() else {
         return Err(recovery_changed(
             "operation does not own exactly one upload",
@@ -2401,7 +2406,12 @@ async fn finalize_recovered_publish(
         "UPDATE operation_items SET result_json=(COALESCE(result_json,'{}')::jsonb
              || jsonb_build_object('asset_id',$1::text,'recovery_verified',true))::text
          WHERE operation_id=$2 AND idx=$3",
-    ).bind(&asset).bind(id).bind(item).execute(&mut *tx).await?;
+    )
+    .bind(&asset)
+    .bind(id)
+    .bind(item)
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await?;
     Ok(())
 }

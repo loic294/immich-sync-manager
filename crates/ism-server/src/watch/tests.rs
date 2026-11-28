@@ -1538,10 +1538,12 @@ async fn stored_requests_without_a_path_keep_the_whole_batch_unacknowledged() {
 async fn corrupt_stored_requests_without_a_key_stay_unacknowledged() {
     let (_dir, state, server, _fake) = setup().await;
     // A valid request next to corrupt ones that the generated key cannot index.
-    sqlx::query("INSERT INTO scan_schedule (library_id, server_id, due_at) VALUES ('lib1', 's1', 0)")
-        .execute(&state.db)
-        .await
-        .unwrap();
+    sqlx::query(
+        "INSERT INTO scan_schedule (library_id, server_id, due_at) VALUES ('lib1', 's1', 0)",
+    )
+    .execute(&state.db)
+    .await
+    .unwrap();
     for work in [
         r#"{"path":"/library/trip/old.jpg","kind":"Removed"}"#,
         "{",

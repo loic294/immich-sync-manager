@@ -317,11 +317,12 @@ impl<'a> Ctx<'a> {
                 }
             }
             OperationAction::PublishUpload { upload_id } => {
-                if let Some(raw) =
-                    sqlx::query_scalar::<_, String>("SELECT request_json FROM uploads WHERE id = $1")
-                        .bind(upload_id)
-                        .fetch_optional(&self.state.db)
-                        .await?
+                if let Some(raw) = sqlx::query_scalar::<_, String>(
+                    "SELECT request_json FROM uploads WHERE id = $1",
+                )
+                .bind(upload_id)
+                .fetch_optional(&self.state.db)
+                .await?
                 {
                     let req: CreateUpload = serde_json::from_str(&raw)?;
                     roots.push(req.target.root_id);

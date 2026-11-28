@@ -1906,10 +1906,12 @@ async fn repeated_client_requests_do_not_write_token_usage_each_time() {
     let h = harness().await;
     h.map_root().await;
     let bearer = h.token(&["read"]).await;
-    sqlx::query("CREATE TABLE token_usage_writes (id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY)")
-        .execute(&h.state.db)
-        .await
-        .unwrap();
+    sqlx::query(
+        "CREATE TABLE token_usage_writes (id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY)",
+    )
+    .execute(&h.state.db)
+    .await
+    .unwrap();
     sqlx::raw_sql(
         "CREATE FUNCTION count_token_usage() RETURNS trigger AS $$
          BEGIN INSERT INTO token_usage_writes DEFAULT VALUES; RETURN NEW; END $$ LANGUAGE plpgsql;

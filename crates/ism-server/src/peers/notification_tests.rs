@@ -1468,12 +1468,14 @@ async fn measure_recovery_refresh_contention() {
                     }
                     _ => {
                         // Keep the 10 s recency window open so this measures the read-only path.
-                        sqlx::query("UPDATE peer_recovery_state SET updated_at=$1 WHERE peer_id=$2")
-                            .bind(crate::db::now())
-                            .bind(&peer.id)
-                            .execute(&a.state.db)
-                            .await
-                            .unwrap();
+                        sqlx::query(
+                            "UPDATE peer_recovery_state SET updated_at=$1 WHERE peer_id=$2",
+                        )
+                        .bind(crate::db::now())
+                        .bind(&peer.id)
+                        .execute(&a.state.db)
+                        .await
+                        .unwrap();
                     }
                 }
                 let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));

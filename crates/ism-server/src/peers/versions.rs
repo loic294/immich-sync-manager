@@ -857,7 +857,12 @@ pub async fn get_local_batch(
          LEFT JOIN conflict_evidence_jobs j ON j.target_id=c.id
          ORDER BY d.n",
     )
-    .bind(targets.iter().map(|target| target.id.clone()).collect::<Vec<_>>())
+    .bind(
+        targets
+            .iter()
+            .map(|target| target.id.clone())
+            .collect::<Vec<_>>(),
+    )
     .fetch_all(&state.db)
     .await?;
     let items = targets
@@ -912,7 +917,12 @@ pub async fn get_peer_batch(
         "SELECT c.id FROM unnest($1::text[]) d(id) JOIN conflicts c ON c.id=d.id
          WHERE c.peer_id=$2",
     )
-    .bind(targets.iter().map(|target| target.id.clone()).collect::<Vec<_>>())
+    .bind(
+        targets
+            .iter()
+            .map(|target| target.id.clone())
+            .collect::<Vec<_>>(),
+    )
     .bind(&peer.id)
     .fetch_all(&state.db)
     .await?
@@ -954,27 +964,34 @@ pub async fn get_batch(
         .cloned()
         .collect();
     let mut items = get_local_batch(state, &local).await?.items;
-    let known: std::collections::HashSet<(String, String)> = if targets
-        .iter()
-        .any(|target| target.peer_id.is_some())
-    {
-        let peers: Vec<_> = targets.iter().filter_map(|target| target.peer_id.clone()).collect();
-        let ids: Vec<_> = targets
-            .iter()
-            .filter(|target| target.peer_id.is_some())
-            .map(|target| target.id.clone())
-            .collect();
-        sqlx::query_as::<_, (String, String)>(
-            "SELECT d.peer_id,d.id FROM unnest($1::text[],$2::text[]) AS d(peer_id,id)
+    let known: std::collections::HashSet<(String, String)> =
+        if targets.iter().any(|target| target.peer_id.is_some()) {
+            let peers: Vec<_> = targets
+                .iter()
+                .filter_map(|target| target.peer_id.clone())
+                .collect();
+            let ids: Vec<_> = targets
+                .iter()
+                .filter(|target| target.peer_id.is_some())
+                .map(|target| target.id.clone())
+                .collect();
+            sqlx::query_as::<_, (String, String)>(
+                "SELECT d.peer_id,d.id FROM unnest($1::text[],$2::text[]) AS d(peer_id,id)
              WHERE EXISTS(
                 SELECT 1 FROM outgoing_recovery r WHERE r.peer_id=d.peer_id
                     AND r.kind='conflict' AND r.target_id=d.id
                 UNION ALL SELECT 1 FROM outgoing_recovery_requests q WHERE q.peer_id=d.peer_id
                     AND q.kind='conflict' AND q.target_id=d.id)",
-        ).bind(peers).bind(ids).fetch_all(&state.db).await?.into_iter().collect()
-    } else {
-        std::collections::HashSet::new()
-    };
+            )
+            .bind(peers)
+            .bind(ids)
+            .fetch_all(&state.db)
+            .await?
+            .into_iter()
+            .collect()
+        } else {
+            std::collections::HashSet::new()
+        };
     let mut groups = std::collections::BTreeMap::<String, Vec<RecoveryTarget>>::new();
     for target in targets.iter().filter(|target| target.peer_id.is_some()) {
         if let Some(peer) = &target.peer_id {

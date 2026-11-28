@@ -1248,13 +1248,14 @@ async fn revoke_token(
     Admin(p): Admin,
     Path(id): Path<String>,
 ) -> AppResult<Response> {
-    let n =
-        sqlx::query("UPDATE client_tokens SET revoked_at = $1 WHERE id = $2 AND revoked_at IS NULL")
-            .bind(db::now())
-            .bind(&id)
-            .execute(&state.db)
-            .await?
-            .rows_affected();
+    let n = sqlx::query(
+        "UPDATE client_tokens SET revoked_at = $1 WHERE id = $2 AND revoked_at IS NULL",
+    )
+    .bind(db::now())
+    .bind(&id)
+    .execute(&state.db)
+    .await?
+    .rows_affected();
     if n == 0 {
         return Err(AppError::not_found("token not found"));
     }

@@ -863,11 +863,12 @@ pub async fn retry_transfer(state: &AppState, id: &str) -> AppResult<()> {
 }
 
 pub async fn cancel_transfer(state: &AppState, id: &str) -> AppResult<()> {
-    let failed: bool =
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM transfers WHERE id=$1 AND status='failed')")
-            .bind(id)
-            .fetch_one(&state.db)
-            .await?;
+    let failed: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM transfers WHERE id=$1 AND status='failed')",
+    )
+    .bind(id)
+    .fetch_one(&state.db)
+    .await?;
     if failed
         && !super::recovery::get(state, ism_core::dto::RecoveryKind::Transfer, id)
             .await?
@@ -988,8 +989,7 @@ pub async fn readd_sync_operation(state: &AppState, operation_id: &str, idx: i64
                     "the failed publication has no destination",
                 )
             })?;
-            let mut tx =
-                crate::db::begin_write(&state.db, &format!("op:{operation_id}")).await?;
+            let mut tx = crate::db::begin_write(&state.db, &format!("op:{operation_id}")).await?;
             super::queue_transfer_in(&mut tx, peer_id, &share, rel, &file.sha256, file.size, &vv)
                 .await?;
             sqlx::query(
@@ -1006,8 +1006,7 @@ pub async fn readd_sync_operation(state: &AppState, operation_id: &str, idx: i64
             tx.commit().await?;
             state.sync_wake.notify_one();
         } else {
-            let mut tx =
-                crate::db::begin_write(&state.db, &format!("op:{operation_id}")).await?;
+            let mut tx = crate::db::begin_write(&state.db, &format!("op:{operation_id}")).await?;
             let request = retry_request(action);
             let principal = Principal::Peer {
                 peer_id: peer_id.to_owned(),
@@ -1615,11 +1614,9 @@ pub(super) async fn accept_dominating_decision(
         let Some(size) = event.data.size else {
             continue;
         };
-        let mut tx = crate::db::begin_write(
-            &state.db,
-            &format!("file:{}:{}", share.id, event.data.path),
-        )
-        .await?;
+        let mut tx =
+            crate::db::begin_write(&state.db, &format!("file:{}:{}", share.id, event.data.path))
+                .await?;
         let changed = sqlx::query(
             "UPDATE conflicts SET status='resolving',resolution='keep_remote',
              remote_vv_json=$1,remote_json=$2,peer_id=$3 WHERE id=$4 AND status='open' AND remote_vv_json=$5",
@@ -1940,11 +1937,9 @@ async fn resolve_reviewed_inner(
                     },
                 )
             };
-            let mut tx = crate::db::begin_write(
-                &state.db,
-                &format!("file:{}:{}", c.share.id, c.rel),
-            )
-            .await?;
+            let mut tx =
+                crate::db::begin_write(&state.db, &format!("file:{}:{}", c.share.id, c.rel))
+                    .await?;
             let updated = sqlx::query(
                 "UPDATE conflicts SET status = 'resolved', resolution = $1, resolved_at = $2 WHERE id = $3 AND status = 'open'",
             )
@@ -2061,11 +2056,8 @@ pub async fn take_remote(state: &AppState, id: &str) -> AppResult<()> {
         });
         r.deleted = true;
         r.vv = vv.clone();
-        let mut tx = crate::db::begin_write(
-            &state.db,
-            &format!("file:{}:{}", c.share.id, c.rel),
-        )
-        .await?;
+        let mut tx =
+            crate::db::begin_write(&state.db, &format!("file:{}:{}", c.share.id, c.rel)).await?;
         resolved_in(&mut tx, id, "keep_remote").await?;
         super::put_row_in(&mut tx, &c.share.id, &c.rel, &r).await?;
         super::append_local_in(
@@ -2086,11 +2078,8 @@ pub async fn take_remote(state: &AppState, id: &str) -> AppResult<()> {
         // ISM trash) once transfers are allowed.
         let recovery_parents =
             super::inbox::publication_conflict_parents(state, &c.share, id).await?;
-        let mut tx = crate::db::begin_write(
-            &state.db,
-            &format!("file:{}:{}", c.share.id, c.rel),
-        )
-        .await?;
+        let mut tx =
+            crate::db::begin_write(&state.db, &format!("file:{}:{}", c.share.id, c.rel)).await?;
         super::queue_transfer_in(
             &mut tx,
             &c.peer_id,

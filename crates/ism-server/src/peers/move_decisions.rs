@@ -961,7 +961,11 @@ pub(super) async fn submit(
         sqlx::query(
             "INSERT INTO sync_recovery_links(recovery_id,kind,target_id) VALUES ($1,'operation',$2)
              ON CONFLICT DO NOTHING",
-        ).bind(recovery_id).bind(format!("move-decision:{}", c.id)).execute(&mut *tx).await?;
+        )
+        .bind(recovery_id)
+        .bind(format!("move-decision:{}", c.id))
+        .execute(&mut *tx)
+        .await?;
     }
     advance_in(&mut tx, c, &mut decision).await?;
     tx.commit().await?;
@@ -1817,15 +1821,26 @@ async fn finish_choice(state: &AppState, id: &str, raw: &str) -> AppResult<()> {
         sqlx::query(
             "INSERT INTO peer_decision_receipts(origin,origin_seq,share_name,evidence_peer_id)
              VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING",
-        ).bind(&event.origin).bind(event.origin_seq).bind(&c.share.name).bind(&c.peer_id)
-            .execute(&mut *tx).await?;
+        )
+        .bind(&event.origin)
+        .bind(event.origin_seq)
+        .bind(&c.share.name)
+        .bind(&c.peer_id)
+        .execute(&mut *tx)
+        .await?;
         peers::inbox::done_in(&mut tx, &c.peer_id, event, false).await?;
     }
     if let Some((origin, sequence)) = &decision.event_identity {
         sqlx::query(
             "INSERT INTO peer_decision_receipts(origin,origin_seq,share_name,evidence_peer_id)
              VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING",
-        ).bind(origin).bind(sequence).bind(&c.share.name).bind(&c.peer_id).execute(&mut *tx).await?;
+        )
+        .bind(origin)
+        .bind(sequence)
+        .bind(&c.share.name)
+        .bind(&c.peer_id)
+        .execute(&mut *tx)
+        .await?;
     }
     tx.commit().await?;
     state.emit(ServerEvent::ConflictsChanged);

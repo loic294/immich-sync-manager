@@ -239,7 +239,9 @@ pub(crate) async fn request_work_at(
     }
     let mut clock = WriterClock::start("scan_backlog_admit", work.len() as u64);
     let mut conn = clock.acquire(&state.db).await?;
-    let mut tx = clock.begin(&mut conn, &format!("scan-library:{library_id}")).await?;
+    let mut tx = clock
+        .begin(&mut conn, &format!("scan-library:{library_id}"))
+        .await?;
     let reasons: Option<String> = sqlx::query_scalar(
         "SELECT reasons_json FROM scan_schedule WHERE library_id = $1 AND due_at IS NOT NULL",
     )
@@ -522,7 +524,9 @@ pub(crate) async fn collect_acknowledged(state: &AppState) -> AppResult<u64> {
             let mut clock = WriterClock::start("scan_backlog_collect", COLLECT_CHUNK as u64);
             let deleted = {
                 let mut conn = clock.acquire(&state.db).await?;
-                let mut tx = clock.begin(&mut conn, &format!("scan-library:{library_id}")).await?;
+                let mut tx = clock
+                    .begin(&mut conn, &format!("scan-library:{library_id}"))
+                    .await?;
                 let deleted = sqlx::query(
                     "DELETE FROM scan_work WHERE id IN (
                        SELECT id FROM scan_work WHERE library_id = $1
@@ -1030,7 +1034,9 @@ async fn finish(
         1,
     );
     let mut conn = clock.acquire(&state.db).await?;
-    let mut tx = clock.begin(&mut conn, &format!("scan-library:{library_id}")).await?;
+    let mut tx = clock
+        .begin(&mut conn, &format!("scan-library:{library_id}"))
+        .await?;
     // One row update acknowledges the whole batch. Work that arrived during the run but was
     // never claimed is made due again if no request already did so.
     let scheduled: Option<Option<i64>> = sqlx::query_scalar(

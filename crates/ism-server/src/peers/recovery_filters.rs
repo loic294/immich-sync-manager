@@ -219,12 +219,11 @@ async fn local_scopes(state: &AppState, targets: &[RecoveryTarget]) -> AppResult
         add_scope(&mut scopes, &kind, &id, &share, &path);
     }
 
-    let operations: Vec<(String, String)> = sqlx::query_as(
-        "SELECT id,request_json FROM operations WHERE id = ANY($1)",
-    )
-    .bind(&operation_ids)
-    .fetch_all(&state.db)
-    .await?;
+    let operations: Vec<(String, String)> =
+        sqlx::query_as("SELECT id,request_json FROM operations WHERE id = ANY($1)")
+            .bind(&operation_ids)
+            .fetch_all(&state.db)
+            .await?;
     if !operations.is_empty() {
         let shares = super::shares(state).await?;
         let mut locations: HashMap<String, Vec<Location>> = HashMap::new();
@@ -265,9 +264,9 @@ async fn local_scopes(state: &AppState, targets: &[RecoveryTarget]) -> AppResult
         let upload_ids: Vec<String> = uploads.keys().cloned().collect();
         let saved_uploads: Vec<(String, String)> =
             sqlx::query_as("SELECT id,request_json FROM uploads WHERE id = ANY($1)")
-            .bind(upload_ids)
-            .fetch_all(&state.db)
-            .await?;
+                .bind(upload_ids)
+                .fetch_all(&state.db)
+                .await?;
         for (id, raw) in saved_uploads {
             let found = match collect_upload_locations(&raw) {
                 Ok(found) => found,
@@ -289,9 +288,9 @@ async fn local_scopes(state: &AppState, targets: &[RecoveryTarget]) -> AppResult
         let trash_ids: Vec<String> = trash.keys().cloned().collect();
         let saved_trash: Vec<(String, String, String)> =
             sqlx::query_as("SELECT id,root_id,path FROM trash WHERE id = ANY($1)")
-            .bind(trash_ids)
-            .fetch_all(&state.db)
-            .await?;
+                .bind(trash_ids)
+                .fetch_all(&state.db)
+                .await?;
         for (id, root_id, path) in saved_trash {
             if let Some(owners) = trash.get(&id) {
                 for owner in owners {

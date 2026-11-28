@@ -942,12 +942,14 @@ mod tests {
                 readd_available: false,
                 recovery: None,
             };
-            sqlx::query("INSERT INTO outgoing_sync(peer_id,id,activity_json) VALUES ('peer',$1,$2)")
-                .bind(&activity.id)
-                .bind(serde_json::to_string(&activity).unwrap())
-                .execute(&state.db)
-                .await
-                .unwrap();
+            sqlx::query(
+                "INSERT INTO outgoing_sync(peer_id,id,activity_json) VALUES ('peer',$1,$2)",
+            )
+            .bind(&activity.id)
+            .bind(serde_json::to_string(&activity).unwrap())
+            .execute(&state.db)
+            .await
+            .unwrap();
         }
         let page = page(&state, 25, 0).await.unwrap();
         let rows: Vec<_> = page
@@ -2340,12 +2342,14 @@ mod tests {
                 readd_available: false,
                 recovery: None,
             };
-            sqlx::query("INSERT INTO outgoing_sync(peer_id,id,activity_json) VALUES ('peer',$1,$2)")
-                .bind(&activity.id)
-                .bind(serde_json::to_string(&activity).unwrap())
-                .execute(&mut *tx)
-                .await
-                .unwrap();
+            sqlx::query(
+                "INSERT INTO outgoing_sync(peer_id,id,activity_json) VALUES ('peer',$1,$2)",
+            )
+            .bind(&activity.id)
+            .bind(serde_json::to_string(&activity).unwrap())
+            .execute(&mut *tx)
+            .await
+            .unwrap();
             for status in ["queued", "failed"] {
                 sqlx::query("INSERT INTO transfers(id,peer_id,share_id,rel_path,sha256,size,vv_json,status,queued_at,updated_at,error)
                              VALUES ($1,'peer','share',$2,'example',100,'{}',$3,$4,$5,$6)")

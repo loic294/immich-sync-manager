@@ -358,11 +358,12 @@ pub(crate) async fn handle(
         return Ok(outside);
     }
     if let (Some(server_id), Some(library_id)) = (&root.server_id, &root.library_id) {
-        let patterns: Option<String> =
-            sqlx::query_scalar("SELECT exclusion_patterns_json FROM immich_libraries WHERE id = $1")
-                .bind(library_id)
-                .fetch_optional(&state.db)
-                .await?;
+        let patterns: Option<String> = sqlx::query_scalar(
+            "SELECT exclusion_patterns_json FROM immich_libraries WHERE id = $1",
+        )
+        .bind(library_id)
+        .fetch_optional(&state.db)
+        .await?;
         let patterns: Vec<String> = patterns
             .and_then(|p| serde_json::from_str(&p).ok())
             .unwrap_or_default();
