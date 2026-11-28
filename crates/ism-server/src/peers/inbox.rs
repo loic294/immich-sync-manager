@@ -942,8 +942,13 @@ pub(super) async fn finish_operation_in(
     .bind(operation_id)
     .fetch_all(&mut *tx)
     .await?;
-    for (peer_id, raw) in rows {
+    let mut peers: Vec<&String> = rows.iter().map(|(peer_id, _)| peer_id).collect();
+    peers.sort();
+    peers.dedup();
+    for peer_id in peers {
         crate::db::lock_scope(&mut *tx, &format!("peer-inbox:{peer_id}")).await?;
+    }
+    for (peer_id, raw) in rows {
         let event: PeerEvent = serde_json::from_str(&raw)?;
         done_in(tx, &peer_id, &event, true).await?;
     }

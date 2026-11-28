@@ -1194,6 +1194,11 @@ async fn finish_pending_event(state: &AppState, operation_id: &str) -> AppResult
     }
 
     let mut tx = crate::db::begin_write(&state.db, &format!("op:{operation_id}")).await?;
+    sqlx::query("DELETE FROM pending_peer_events WHERE operation_id = $1")
+        .bind(operation_id)
+        .execute(&mut *tx)
+        .await?;
+    inbox::finish_operation_in(&mut tx, operation_id).await?;
     lock_event_log(&mut tx).await?;
     let known: Option<(String, String, String)> = sqlx::query_as(
         "SELECT share_name, kind, data_json FROM event_log WHERE origin = $1 AND origin_seq = $2",
@@ -1223,11 +1228,6 @@ async fn finish_pending_event(state: &AppState, operation_id: &str) -> AppResult
         .execute(&mut *tx)
         .await?;
     }
-    sqlx::query("DELETE FROM pending_peer_events WHERE operation_id = $1")
-        .bind(operation_id)
-        .execute(&mut *tx)
-        .await?;
-    inbox::finish_operation_in(&mut tx, operation_id).await?;
     if status == "recovery_required" {
         sqlx::query(
             "UPDATE operation_items SET status = 'done', error_code = NULL, error_message = NULL
