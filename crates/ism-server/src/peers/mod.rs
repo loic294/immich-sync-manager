@@ -108,7 +108,7 @@ impl Share {
 }
 
 pub async fn shares(state: &AppState) -> AppResult<Vec<Share>> {
-    let rows: Vec<(String, String, String, String, String, i64)> = sqlx::query_as(
+    let rows: Vec<(String, String, String, String, String, bool)> = sqlx::query_as(
         "SELECT id, name, root_id, path, peer_ids_json, enabled FROM shares ORDER BY name",
     )
     .fetch_all(&state.db)
@@ -122,7 +122,7 @@ pub async fn shares(state: &AppState) -> AppResult<Vec<Share>> {
                 root_id,
                 path: files::parse_rel(&path)?,
                 peer_ids: serde_json::from_str(&peers)?,
-                enabled: enabled != 0,
+                enabled,
                 junk: junk.clone(),
             })
         })
@@ -1245,7 +1245,7 @@ async fn record_local(
     let mut tx = crate::db::begin_write(&state.db, "global").await?;
     if let Some(operation_id) = operation_id {
         let inserted = sqlx::query(
-            "INSERT OR IGNORE INTO completed_peer_bookkeeping(operation_id) VALUES ($1)",
+            "INSERT INTO completed_peer_bookkeeping(operation_id) VALUES ($1) ON CONFLICT DO NOTHING",
         )
         .bind(operation_id)
         .execute(&mut *tx)

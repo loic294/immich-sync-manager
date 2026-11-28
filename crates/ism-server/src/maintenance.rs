@@ -219,7 +219,7 @@ async fn attach_recovery(
     maintenance: &mut MaintenanceState,
 ) -> AppResult<()> {
     let raw: Option<String> = sqlx::query_scalar(
-        "SELECT admitted_server_ids_json FROM operations WHERE id=$1 AND status='recovery_required' AND recovery_resolved=0",
+        "SELECT admitted_server_ids_json FROM operations WHERE id=$1 AND status='recovery_required' AND NOT recovery_resolved",
     )
     .bind(operation_id)
     .fetch_optional(&mut **tx)
@@ -238,7 +238,7 @@ async fn attach_recovery(
         ));
     }
     admitted.push(server_id.to_owned());
-    let updated = sqlx::query("UPDATE operations SET admitted_server_ids_json=$1 WHERE id=$2 AND status='recovery_required' AND recovery_resolved=0")
+    let updated = sqlx::query("UPDATE operations SET admitted_server_ids_json=$1 WHERE id=$2 AND status='recovery_required' AND NOT recovery_resolved")
         .bind(serde_json::to_string(&admitted)?)
         .bind(operation_id)
         .execute(&mut **tx)
@@ -591,7 +591,7 @@ pub async fn report_recovery(state: &AppState, server_id: &str, reason: &str) ->
 pub async fn resolve_recovery(state: &AppState, server_id: &str) -> AppResult<()> {
     let sync_recovery:bool=sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM operations o,json_each(o.admitted_server_ids_json) s
-         WHERE s.value=$1 AND o.recovery_resolved=0 AND o.status IN ('recovery_required','partial')
+         WHERE s.value=$1 AND o.recovery_resolved=FALSE AND o.status IN ('recovery_required','partial')
          AND (o.principal LIKE 'peer:%' OR EXISTS(SELECT 1 FROM operation_items i WHERE i.operation_id=o.id AND i.error_code='peer_bookkeeping_failed')))",
     ).bind(server_id).fetch_one(&state.db).await?;
     if sync_recovery {
@@ -622,7 +622,7 @@ pub(crate) async fn resolve_operation_recovery_in(
     tx: &mut sqlx::PgConnection,
     id: &str,
 ) -> AppResult<std::collections::BTreeSet<String>> {
-    let row: Option<(String, String, i64)> = sqlx::query_as(
+    let row: Option<(String, String, bool)> = sqlx::query_as(
         "SELECT status, admitted_server_ids_json, recovery_resolved FROM operations WHERE id = $1",
     )
     .bind(id)
@@ -633,14 +633,14 @@ pub(crate) async fn resolve_operation_recovery_in(
     };
     let servers: Vec<String> = serde_json::from_str(&servers)?;
     if status != "recovery_required"
-        && !(status == "partial" && resolved == 0 && !servers.is_empty())
+        && !(status == "partial" && !resolved && !servers.is_empty())
     {
         return Err(AppError::conflict(
             "not_recoverable",
             "this operation does not need recovery",
         ));
     }
-    if resolved != 0 {
+    if resolved {
         return Ok(Default::default());
     }
     let servers: std::collections::BTreeSet<_> = servers.into_iter().collect();
@@ -659,7 +659,7 @@ pub(crate) async fn resolve_operation_recovery_in(
             .execute(&mut *tx)
             .await?;
     }
-    sqlx::query("UPDATE operations SET recovery_resolved = 1 WHERE id = $1")
+    sqlx::query("UPDATE operations SET recovery_resolved = TRUE WHERE id = $1")
         .bind(id)
         .execute(&mut *tx)
         .await?;
@@ -824,7 +824,7 @@ pub async fn recover_after_restart(state: &AppState) -> AppResult<()> {
         sqlx::query(
             "UPDATE operations
              SET status = 'queued', started_at = NULL, finished_at = NULL
-             WHERE id = $1 AND status IN ('running', 'recovery_required') AND recovery_resolved = 0",
+             WHERE id = $1 AND status IN ('running', 'recovery_required') AND NOT recovery_resolved",
         )
         .bind(&op_id)
         .execute(&mut *tx)
@@ -889,7 +889,7 @@ pub async fn retry_failed_publish_upload(state: &AppState, operation_id: &str) -
     let operation = sqlx::query(
         "UPDATE operations
          SET status = 'queued', started_at = NULL, finished_at = NULL
-         WHERE id = $1 AND status = 'failed' AND recovery_resolved = 0",
+         WHERE id = $1 AND status = 'failed' AND NOT recovery_resolved",
     )
     .bind(operation_id)
     .execute(&mut *tx)
@@ -943,7 +943,7 @@ async fn resumable_publish_uploads(state: &AppState) -> AppResult<HashMap<String
     let candidates: Vec<String> = sqlx::query_scalar(
         "SELECT id FROM operations
          WHERE status = 'running'
-            OR (status = 'recovery_required' AND recovery_resolved = 0)",
+            OR (status = 'recovery_required' AND NOT recovery_resolved)",
     )
     .fetch_all(&state.db)
     .await?;
@@ -960,7 +960,7 @@ async fn resumable_publish_upload(
     state: &AppState,
     operation_id: &str,
 ) -> AppResult<Option<String>> {
-    type OperationRow = (String, String, String, i64);
+    type OperationRow = (String, String, String, bool);
     let Some((principal, request, admitted, cancelled)): Option<OperationRow> = sqlx::query_as(
         "SELECT principal,request_json,admitted_server_ids_json,cancel_requested
          FROM operations WHERE id = $1",
@@ -972,7 +972,7 @@ async fn resumable_publish_upload(
         return Ok(None);
     };
     let admitted: Vec<String> = serde_json::from_str(&admitted)?;
-    if cancelled != 0 || !admitted.is_empty() {
+    if cancelled || !admitted.is_empty() {
         return Ok(None);
     }
     let request: serde_json::Value = serde_json::from_str(&request)?;

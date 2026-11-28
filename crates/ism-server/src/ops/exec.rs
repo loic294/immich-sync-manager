@@ -4388,10 +4388,11 @@ async fn bookkeeping(state: &AppState, op_id: &str, plan: &Plan) -> AppResult<()
             "INSERT INTO trash (id, root_id, path, quarantine_rel, is_folder, size, trashed_at, operation_id, asset_ids_json, server_id, file_inventory_json)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
              ON CONFLICT(id) DO UPDATE SET id=excluded.id
-             WHERE root_id=excluded.root_id AND path=excluded.path
-               AND quarantine_rel=excluded.quarantine_rel AND is_folder=excluded.is_folder
-               AND size=excluded.size AND asset_ids_json=excluded.asset_ids_json
-               AND server_id IS NOT DISTINCT FROM excluded.server_id AND file_inventory_json IS NOT DISTINCT FROM excluded.file_inventory_json",
+             WHERE trash.root_id=excluded.root_id AND trash.path=excluded.path
+               AND trash.quarantine_rel=excluded.quarantine_rel AND trash.is_folder=excluded.is_folder
+               AND trash.size=excluded.size AND trash.asset_ids_json=excluded.asset_ids_json
+               AND trash.server_id IS NOT DISTINCT FROM excluded.server_id
+               AND trash.file_inventory_json IS NOT DISTINCT FROM excluded.file_inventory_json",
         )
         .bind(&t.id)
         .bind(&t.root_id)
