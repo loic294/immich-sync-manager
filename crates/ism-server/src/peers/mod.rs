@@ -108,7 +108,7 @@ impl Share {
 }
 
 pub async fn shares(state: &AppState) -> AppResult<Vec<Share>> {
-    let rows: Vec<(String, String, String, String, String, i64)> = sqlx::query_as(
+    let rows: Vec<(String, String, String, String, String, bool)> = sqlx::query_as(
         "SELECT id, name, root_id, path, peer_ids_json, enabled FROM shares ORDER BY name",
     )
     .fetch_all(&state.db)
@@ -122,7 +122,7 @@ pub async fn shares(state: &AppState) -> AppResult<Vec<Share>> {
                 root_id,
                 path: files::parse_rel(&path)?,
                 peer_ids: serde_json::from_str(&peers)?,
-                enabled: enabled != 0,
+                enabled,
                 junk: junk.clone(),
             })
         })
@@ -206,6 +206,13 @@ pub async fn append_local(
     Ok(())
 }
 
+/// Event-log appends are totally ordered: readers resume from a sequence number, so a lower
+/// number must never commit after a higher one. The lock is held to the end of the appending
+/// transaction, which must stay short; it also makes the per-origin counter race-free.
+pub(crate) async fn lock_event_log(conn: &mut sqlx::PgConnection) -> sqlx::Result<()> {
+    crate::db::lock_scope(conn, "event-log").await
+}
+
 async fn append_local_in(
     conn: &mut sqlx::PgConnection,
     instance_id: &str,
@@ -213,6 +220,7 @@ async fn append_local_in(
     kind: &str,
     data: &EventData,
 ) -> AppResult<()> {
+    lock_event_log(conn).await?;
     let next: i64 = sqlx::query_scalar(
         "SELECT COALESCE(MAX(origin_seq), 0) + 1 FROM event_log WHERE origin = $1",
     )
@@ -241,7 +249,7 @@ pub async fn events_for(
     type Row = (i64, String, i64, String, String, String, bool);
     let rows: Vec<Row> = sqlx::query_as(
         "SELECT e.seq, e.origin, e.origin_seq, e.share_name, e.kind, e.data_json,
-                COALESCE(e.seq > s.event_start_seq, 0)
+                COALESCE(e.seq > s.event_start_seq, false)
          FROM event_log e LEFT JOIN shares s ON s.name = e.share_name
          WHERE e.seq > $1 ORDER BY e.seq LIMIT $2",
     )
@@ -290,27 +298,40 @@ pub struct Row {
 
 pub async fn row(state: &AppState, share_id: &str, rel: &str) -> AppResult<Option<Row>> {
     let mut conn = state.db.acquire().await?;
-    row_in(&mut conn, share_id, rel).await
+    let r = sqlx::query_as(
+        "SELECT size, mtime_ns, sha256, deleted, vv_json FROM replica_files WHERE share_id = $1 AND rel_path = $2",
+    )
+    .bind(share_id)
+    .bind(rel)
+    .fetch_optional(&mut *conn)
+    .await?;
+    decode_row(r)
 }
 
+/// Reads a replica row inside a write transaction and locks it until the transaction ends, so a
+/// concurrent change to the same file cannot be overwritten by a stale read-modify-write.
 async fn row_in(
     conn: &mut sqlx::PgConnection,
     share_id: &str,
     rel: &str,
 ) -> AppResult<Option<Row>> {
-    let r: Option<(i64, i64, Option<String>, i64, String)> = sqlx::query_as(
-        "SELECT size, mtime_ns, sha256, deleted, vv_json FROM replica_files WHERE share_id = $1 AND rel_path = $2",
+    let r = sqlx::query_as(
+        "SELECT size, mtime_ns, sha256, deleted, vv_json FROM replica_files WHERE share_id = $1 AND rel_path = $2 FOR UPDATE",
     )
     .bind(share_id)
     .bind(rel)
     .fetch_optional(conn)
     .await?;
+    decode_row(r)
+}
+
+fn decode_row(r: Option<(i64, i64, Option<String>, bool, String)>) -> AppResult<Option<Row>> {
     r.map(|(size, mtime_ns, sha256, deleted, vv)| {
         Ok(Row {
             size,
             mtime_ns,
             sha256,
-            deleted: deleted != 0,
+            deleted,
             vv: serde_json::from_str(&vv)?,
         })
     })
@@ -338,7 +359,7 @@ async fn put_row_in(
     .bind(r.size)
     .bind(r.mtime_ns)
     .bind(&r.sha256)
-    .bind(r.deleted as i64)
+    .bind(r.deleted)
     .bind(serde_json::to_string(&r.vv)?)
     .execute(conn)
     .await?;
@@ -382,13 +403,12 @@ async fn rename_rows_in(
     to: &str,
     vv: Option<&VersionVector>,
 ) -> AppResult<()> {
-    let rows: Vec<(String, i64, i64, Option<String>, i64, String)> = sqlx::query_as(
+    let rows: Vec<(String, i64, i64, Option<String>, bool, String)> = sqlx::query_as(
         "SELECT rel_path, size, mtime_ns, sha256, deleted, vv_json FROM replica_files
-         WHERE share_id = $1 AND (rel_path = $2 OR substr(rel_path, 1, $3) = $4)",
+         WHERE share_id = $1 AND (rel_path = $2 OR starts_with(rel_path, $3)) FOR UPDATE",
     )
     .bind(share_id)
     .bind(from)
-    .bind(from.chars().count() as i64 + 1)
     .bind(format!("{from}/"))
     .fetch_all(&mut *conn)
     .await?;
@@ -411,7 +431,7 @@ async fn rename_rows_in(
                 size,
                 mtime_ns,
                 sha256,
-                deleted: deleted != 0,
+                deleted,
                 vv: v,
             },
         )
@@ -569,7 +589,7 @@ pub async fn scan_share(state: &AppState, share: &Share) -> AppResult<()> {
                         "share scan failed; incomplete paths remain protected");
                     if let Err(persistence) = sqlx::query(
                         "INSERT INTO share_scan_failures(share_id,reason,observed_at,paths_json)
-                         SELECT id,$1,$2,$3 FROM shares WHERE id=$4 AND enabled=1
+                         SELECT id,$1,$2,$3 FROM shares WHERE id=$4 AND enabled
                          ON CONFLICT(share_id) DO UPDATE SET reason=excluded.reason,
                          observed_at=excluded.observed_at,paths_json=excluded.paths_json",
                     )
@@ -604,7 +624,7 @@ async fn clear_scan_failure(db: &sqlx::PgPool, share_id: &str) -> AppResult<u64>
     // The caller holds the scan gate across the read and conditional clear.
     Ok(sqlx::query(
         "DELETE FROM share_scan_failures WHERE share_id=$1
-         AND EXISTS(SELECT 1 FROM shares WHERE id=share_id AND enabled=1)",
+         AND EXISTS(SELECT 1 FROM shares WHERE id=share_id AND enabled)",
     )
     .bind(share_id)
     .execute(db)
@@ -765,7 +785,7 @@ async fn scan_share_reporting(
         return Ok(false);
     };
     blocked.extend(batch.blocked.iter().cloned());
-    let known: Vec<(String, i64, i64, i64, i64)> = sqlx::query_as(
+    let known: Vec<(String, i64, i64, bool, bool)> = sqlx::query_as(
         "SELECT rel_path, size, mtime_ns, deleted, sha256 IS NOT NULL
          FROM replica_files WHERE share_id = $1",
     )
@@ -774,7 +794,7 @@ async fn scan_share_reporting(
     .await?;
     let known: HashMap<String, (i64, i64, bool, bool)> = known
         .into_iter()
-        .map(|(p, s, m, d, h)| (p, (s, m, d != 0, h != 0)))
+        .map(|(p, s, m, d, h)| (p, (s, m, d, h)))
         .collect();
     drop(batch);
     let settle_cutoff = now_ns() - SETTLE_SECS * 1_000_000_000;
@@ -975,7 +995,7 @@ pub async fn verify_share_content(state: &AppState, share: &Share) -> AppResult<
         |task| async move {
             let rows: Vec<String> = sqlx::query_scalar(
                 "SELECT rel_path FROM replica_files
-                 WHERE share_id = $1 AND deleted = 0 AND sha256 IS NOT NULL ORDER BY rel_path",
+                 WHERE share_id = $1 AND NOT deleted AND sha256 IS NOT NULL ORDER BY rel_path",
             )
             .bind(&share.id)
             .fetch_all(&state.db)
@@ -1122,12 +1142,13 @@ pub async fn operation_finished(
     {
         record_local(state, Some(operation_id), changes).await?;
     }
-    let mut tx = crate::db::begin_write(&state.db, "global").await?;
+    let mut tx = crate::db::begin_write(&state.db, &format!("op:{operation_id}")).await?;
     inbox::finish_operation_in(&mut tx, operation_id).await?;
     sqlx::query(
-        "UPDATE operations SET status='completed',recovery_resolved=1,finished_at=COALESCE(finished_at,$1)
+        "UPDATE operations SET status='completed',recovery_resolved=true,finished_at=COALESCE(finished_at,$1)
          WHERE id=$2 AND status='failed'
-         AND EXISTS(SELECT 1 FROM operation_items WHERE operation_id=$3 AND status='done' AND json_extract(result_json,'$.recovery_verified')=1)
+         AND EXISTS(SELECT 1 FROM operation_items WHERE operation_id=$3 AND status='done'
+             AND CASE WHEN result_json IS JSON THEN (result_json::jsonb)->>'recovery_verified' = 'true' ELSE false END)
          AND NOT EXISTS(SELECT 1 FROM operation_items WHERE operation_id=$4 AND status!='done')",
     ).bind(db::now()).bind(operation_id).bind(operation_id).bind(operation_id).execute(&mut *tx).await?;
     tx.commit().await?;
@@ -1145,7 +1166,7 @@ async fn finish_pending_event(state: &AppState, operation_id: &str) -> AppResult
     let Some((peer_id, share_id, raw)) = pending else {
         return Ok(false);
     };
-    let (status, recovery_resolved): (String, i64) = sqlx::query_as(
+    let (status, recovery_resolved): (String, bool) = sqlx::query_as(
         "SELECT i.status, o.recovery_resolved
              FROM operation_items i JOIN operations o ON o.id = i.operation_id
              WHERE i.operation_id = $1 AND i.idx = 0",
@@ -1153,7 +1174,7 @@ async fn finish_pending_event(state: &AppState, operation_id: &str) -> AppResult
     .bind(operation_id)
     .fetch_one(&state.db)
     .await?;
-    if status != "done" && !(status == "recovery_required" && recovery_resolved != 0) {
+    if status != "done" && !(status == "recovery_required" && recovery_resolved) {
         return Ok(true);
     }
     let event: PeerEvent = serde_json::from_str(&raw)?;
@@ -1172,7 +1193,13 @@ async fn finish_pending_event(state: &AppState, operation_id: &str) -> AppResult
         ));
     }
 
-    let mut tx = crate::db::begin_write(&state.db, "global").await?;
+    let mut tx = crate::db::begin_write(&state.db, &format!("op:{operation_id}")).await?;
+    sqlx::query("DELETE FROM pending_peer_events WHERE operation_id = $1")
+        .bind(operation_id)
+        .execute(&mut *tx)
+        .await?;
+    inbox::finish_operation_in(&mut tx, operation_id).await?;
+    lock_event_log(&mut tx).await?;
     let known: Option<(String, String, String)> = sqlx::query_as(
         "SELECT share_name, kind, data_json FROM event_log WHERE origin = $1 AND origin_seq = $2",
     )
@@ -1201,11 +1228,6 @@ async fn finish_pending_event(state: &AppState, operation_id: &str) -> AppResult
         .execute(&mut *tx)
         .await?;
     }
-    sqlx::query("DELETE FROM pending_peer_events WHERE operation_id = $1")
-        .bind(operation_id)
-        .execute(&mut *tx)
-        .await?;
-    inbox::finish_operation_in(&mut tx, operation_id).await?;
     if status == "recovery_required" {
         sqlx::query(
             "UPDATE operation_items SET status = 'done', error_code = NULL, error_message = NULL
@@ -1242,10 +1264,10 @@ async fn record_local(
         })
         .collect();
     rescan_shares_soon(state, &shares, &written);
-    let mut tx = crate::db::begin_write(&state.db, "global").await?;
+    let mut tx = state.db.begin().await?;
     if let Some(operation_id) = operation_id {
         let inserted = sqlx::query(
-            "INSERT OR IGNORE INTO completed_peer_bookkeeping(operation_id) VALUES ($1)",
+            "INSERT INTO completed_peer_bookkeeping(operation_id) VALUES ($1) ON CONFLICT DO NOTHING",
         )
         .bind(operation_id)
         .execute(&mut *tx)
@@ -1253,6 +1275,12 @@ async fn record_local(
         if inserted.rows_affected() == 0 {
             return Ok(());
         }
+    }
+    if changes
+        .iter()
+        .any(|change| !matches!(change, LocalChange::FileWritten { .. }))
+    {
+        lock_event_log(&mut tx).await?;
     }
     for change in changes {
         match change {
@@ -1346,10 +1374,9 @@ async fn record_local(
                 for share in &shares {
                     let Some(p) = share.rel_of(at) else { continue };
                     let rows: Vec<String> = sqlx::query_scalar(
-                        "SELECT rel_path FROM replica_files WHERE share_id = $1 AND deleted = 0 AND substr(rel_path, 1, $2) = $3",
+                        "SELECT rel_path FROM replica_files WHERE share_id = $1 AND NOT deleted AND starts_with(rel_path, $2)",
                     )
                     .bind(&share.id)
-                    .bind(p.chars().count() as i64 + 1)
                     .bind(format!("{p}/"))
                     .fetch_all(&mut *tx)
                     .await?;
@@ -1514,11 +1541,13 @@ async fn write_conflict_in(
     .execute(&mut *conn)
     .await?;
     // A conflicting path is not transferred until it is resolved.
-    sqlx::query("DELETE FROM transfers WHERE share_id = $1 AND rel_path = $2 AND status = 'queued'")
-        .bind(&c.share.id)
-        .bind(c.rel)
-        .execute(&mut *conn)
-        .await?;
+    sqlx::query(
+        "DELETE FROM transfers WHERE share_id = $1 AND rel_path = $2 AND status = 'queued'",
+    )
+    .bind(&c.share.id)
+    .bind(c.rel)
+    .execute(&mut *conn)
+    .await?;
     Ok(())
 }
 
@@ -1595,7 +1624,7 @@ pub async fn queue_transfer(
     size: u64,
     vv: &VersionVector,
 ) -> AppResult<()> {
-    let mut tx = crate::db::begin_write(&state.db, "global").await?;
+    let mut tx = state.db.begin().await?;
     queue_transfer_in(&mut tx, peer_id, share, rel, sha256, size, vv).await?;
     tx.commit().await?;
     state.sync_wake.notify_one();
@@ -1616,6 +1645,7 @@ pub(super) async fn queue_transfer_in(
     let size = checked_transfer_size(sha256, size)?;
     let sha256 = sha256.to_ascii_lowercase();
     let tx = conn;
+    crate::db::lock_scope(&mut *tx, &format!("file:{}:{rel}", share.id)).await?;
     let queued: Vec<(String, i64, String)> = sqlx::query_as(
         "SELECT sha256, size, vv_json FROM transfers
          WHERE share_id = $1 AND rel_path = $2 AND status IN ('queued', 'running', 'failed')",
@@ -1653,9 +1683,10 @@ pub(super) async fn queue_transfer_in(
     let run_id = activity::ensure_run(tx, peer_id).await?;
     let transfer_id = crate::crypto::new_id("tr");
     sqlx::query(
-        "INSERT OR IGNORE INTO sync_recovery_links (recovery_id,kind,target_id)
+        "INSERT INTO sync_recovery_links (recovery_id,kind,target_id)
          SELECT r.id,'transfer',$1 FROM sync_recovery r JOIN transfers t ON r.kind='transfer' AND r.target_id=t.id
-         WHERE t.share_id=$2 AND t.rel_path=$3 AND t.status IN ('queued','failed')",
+         WHERE t.share_id=$2 AND t.rel_path=$3 AND t.status IN ('queued','failed')
+         ON CONFLICT DO NOTHING",
     ).bind(&transfer_id).bind(&share.id).bind(rel).execute(&mut *tx).await?;
     sqlx::query("DELETE FROM transfers WHERE share_id = $1 AND rel_path = $2 AND status IN ('queued', 'failed')")
         .bind(&share.id)
@@ -1719,7 +1750,7 @@ async fn queue_folder_event(
         allow_owner_transfer: false,
         allow_partial: false,
     };
-    let mut tx = crate::db::begin_write(&state.db, "global").await?;
+    let mut tx = state.db.begin().await?;
     let duplicate: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM pending_peer_events WHERE origin = $1 AND origin_seq = $2)",
     )
@@ -1734,9 +1765,9 @@ async fn queue_folder_event(
         ));
     }
     let accepted = crate::ops::insert_in(&mut tx, &principal, &request, None).await?;
-    sqlx::query(
+    let inserted = sqlx::query(
         "INSERT INTO pending_peer_events (operation_id, peer_id, share_id, origin, origin_seq, expected_cursor, event_json)
-         VALUES ($1, $2, $3, $4, $5, $6, $7)",
+         VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT DO NOTHING",
     )
     .bind(&accepted.operation_id)
     .bind(&peer.id)
@@ -1747,6 +1778,12 @@ async fn queue_folder_event(
     .bind(serde_json::to_string(event)?)
     .execute(&mut *tx)
     .await?;
+    if inserted.rows_affected() == 0 {
+        return Err(AppError::conflict(
+            "peer_event_pending",
+            "this peer event is already being applied",
+        ));
+    }
     sqlx::query(
         "UPDATE peer_inbox SET status = 'applying', operation_id = $1, error = NULL WHERE peer_id = $2 AND seq = $3",
     )
@@ -2232,11 +2269,11 @@ pub async fn inventory_for(
             next: None,
         });
     };
-    type R = (String, i64, i64, Option<String>, i64, String);
+    type R = (String, i64, i64, Option<String>, bool, String);
     let rows: Vec<R> = sqlx::query_as(
         "SELECT rel_path, size, mtime_ns, sha256, deleted, vv_json FROM replica_files
-         WHERE share_id = $1 AND rel_path > $2 AND (deleted = 1 OR sha256 IS NOT NULL)
-         AND instr('/' || rel_path || '/', $3) = 0
+         WHERE share_id = $1 AND rel_path > $2 AND (deleted OR sha256 IS NOT NULL)
+         AND position($3 in '/' || rel_path || '/') = 0
          ORDER BY rel_path LIMIT $4",
     )
     .bind(&share.id)
@@ -2253,10 +2290,10 @@ pub async fn inventory_for(
         .map(|(path, size, mtime_ns, sha256, deleted, vv)| {
             Ok(InventoryEntry {
                 path,
-                sha256: if deleted != 0 { None } else { sha256 },
+                sha256: if deleted { None } else { sha256 },
                 size: size.max(0) as u64,
                 mtime_ns,
-                deleted: deleted != 0,
+                deleted,
                 vv: serde_json::from_str(&vv)?,
             })
         })
@@ -2468,16 +2505,16 @@ async fn finish_pending(state: &AppState, operation_id: &str) -> AppResult<bool>
                 )
                 .await?;
                 if let Some(cid) = &conflict_id {
-                    let mut tx = crate::db::begin_write(&state.db, "global").await?;
+                    let mut tx =
+                        crate::db::begin_write(&state.db, &format!("conflict:{cid}")).await?;
                     admin::resolved_in(&mut tx, cid, "keep_remote").await?;
                     tx.commit().await?;
                     state.emit(ServerEvent::ConflictsChanged);
                 }
             }
             ("folder_trash", true) => {
-                sqlx::query("UPDATE replica_files SET deleted = 1 WHERE share_id = $1 AND substr(rel_path, 1, $2) = $3")
+                sqlx::query("UPDATE replica_files SET deleted = true WHERE share_id = $1 AND starts_with(rel_path, $2)")
                     .bind(&share.id)
-                    .bind(to.chars().count() as i64 + 1)
                     .bind(format!("{to}/"))
                     .execute(&state.db)
                     .await?;
@@ -2533,7 +2570,8 @@ async fn finish_pending(state: &AppState, operation_id: &str) -> AppResult<bool>
                     .map(|r| r.vv)
                     .unwrap_or_default();
                 merged.merge(&vv);
-                let mut tx = crate::db::begin_write(&state.db, "global").await?;
+                let mut tx =
+                    crate::db::begin_write(&state.db, &format!("file:{}:{to}", share.id)).await?;
                 put_row_in(
                     &mut tx,
                     &share.id,
@@ -2548,13 +2586,16 @@ async fn finish_pending(state: &AppState, operation_id: &str) -> AppResult<bool>
                 )
                 .await?;
                 let move_choice: bool = sqlx::query_scalar(
-                    "SELECT EXISTS(SELECT 1 FROM pending_peer_ops WHERE kind='move_decision_wait'
-                     AND share_id=$1 AND peer_id=$2 AND
-                     EXISTS(SELECT 1 FROM json_each(vv_json,'$.files') WHERE json_extract(value,'$.path')=$3))",
+                    "SELECT EXISTS(SELECT 1 FROM pending_peer_ops p WHERE p.kind='move_decision_wait'
+                     AND p.share_id=$1 AND p.peer_id=$2 AND
+                     EXISTS(SELECT 1
+                            FROM (SELECT CASE WHEN p.vv_json IS JSON THEN p.vv_json::jsonb END AS j) v,
+                                 jsonb_array_elements(CASE WHEN jsonb_typeof(v.j->'files')='array' THEN v.j->'files' END) f
+                            WHERE f->>'path'=$3))",
                 ).bind(&share.id).bind(&_peer_id).bind(&to).fetch_one(&mut *tx).await?;
                 if move_choice {
                     sqlx::query(
-                        "INSERT OR IGNORE INTO completed_peer_bookkeeping(operation_id) VALUES ($1)",
+                        "INSERT INTO completed_peer_bookkeeping(operation_id) VALUES ($1) ON CONFLICT DO NOTHING",
                     )
                     .bind(operation_id)
                     .execute(&mut *tx)
@@ -2633,7 +2674,7 @@ async fn settle_conflict(
     rel: &str,
     vv: VersionVector,
 ) -> AppResult<()> {
-    let mut tx = crate::db::begin_write(&state.db, "global").await?;
+    let mut tx = crate::db::begin_write(&state.db, &format!("conflict:{conflict_id}")).await?;
     admin::resolved_in(&mut tx, conflict_id, "keep_remote").await?;
     append_local_in(
         &mut tx,

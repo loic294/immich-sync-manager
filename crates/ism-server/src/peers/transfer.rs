@@ -158,7 +158,7 @@ pub async fn recover_after_restart(state: &AppState) -> AppResult<()> {
          SET status = 'queued', attempts = 0, error = NULL, updated_at = $1
          WHERE status = 'running'
             OR (status = 'failed' AND (
-                 error GLOB 'HTTP 504 from *'
+                 error LIKE 'HTTP 504 from %'
                  OR error LIKE 'companion % belongs to multiple originals'
             ))",
     )
@@ -178,7 +178,7 @@ fn recovery_check_failed(message: impl Into<String>) -> AppError {
 /// finishes the persisted peer bookkeeping when every expected file still matches exactly.
 pub async fn recheck_publish_recovery(state: &AppState, operation_id: &str) -> AppResult<()> {
     let _operation_guard = state.replication_operation_lock.lock().await;
-    let operation: Option<(String, String, i64)> = sqlx::query_as(
+    let operation: Option<(String, String, bool)> = sqlx::query_as(
         "SELECT status, admitted_server_ids_json, recovery_resolved
          FROM operations WHERE id = $1",
     )
@@ -373,7 +373,7 @@ pub async fn recheck_publish_recovery(state: &AppState, operation_id: &str) -> A
     }
 
     let _maintenance_guard = state.maintenance_lock.lock().await;
-    let mut tx = crate::db::begin_write(&state.db, "global").await?;
+    let mut tx = crate::db::begin_write(&state.db, &format!("op:{operation_id}")).await?;
     let unchanged: Option<String> =
         sqlx::query_scalar("SELECT status FROM operations WHERE id = $1")
             .bind(operation_id)
@@ -453,7 +453,7 @@ pub async fn recheck_publish_recovery(state: &AppState, operation_id: &str) -> A
     let resumed = crate::maintenance::resolve_operation_recovery_in(&mut tx, operation_id).await?;
     let updated_operation = sqlx::query(
         "UPDATE operations
-         SET status = 'completed', recovery_resolved = 1, finished_at = COALESCE(finished_at, $1)
+         SET status = 'completed', recovery_resolved = true, finished_at = COALESCE(finished_at, $1)
          WHERE id = $2 AND status = 'recovery_required'",
     )
     .bind(db::now())
@@ -576,11 +576,11 @@ async fn pending_paths(
     Ok(sqlx::query_scalar(
         "SELECT rel_path FROM transfers
          WHERE share_id = $1 AND status IN ('queued','running')
-           AND ($2 IS NULL OR rel_path = $2 OR substr(rel_path, 1, length($2) + 1) = $2 || '.')
+           AND ($2::text IS NULL OR rel_path = $2 OR starts_with(rel_path, $2 || '.'))
          UNION ALL
          SELECT h.rel_path FROM transfer_history h JOIN operations o ON o.id = h.operation_id
          WHERE h.share_id = $1 AND o.status IN ('queued','waiting_maintenance','running')
-           AND ($2 IS NULL OR h.rel_path = $2 OR substr(h.rel_path, 1, length($2) + 1) = $2 || '.')",
+           AND ($2::text IS NULL OR h.rel_path = $2 OR starts_with(h.rel_path, $2 || '.'))",
     )
     .bind(share_id)
     .bind(stem)
@@ -916,7 +916,7 @@ async fn report_offline_waits(state: &AppState, waits: &WaitLogs) -> AppResult<(
     let mut after = i64::MIN;
     loop {
         let rows: Vec<(i64, String, String)> = sqlx::query_as(
-            "SELECT t.rowid,t.id,t.peer_id FROM transfers t NOT INDEXED
+            "SELECT t.rowid,t.id,t.peer_id FROM transfers t
              JOIN peers p ON p.id=t.peer_id
              WHERE t.rowid>$1 AND t.status='queued' AND p.status!='online'
              ORDER BY t.rowid LIMIT 256",
@@ -1389,11 +1389,7 @@ async fn run_one_reporting(
         {
             return Err("target changed while verifying the local copy".into());
         }
-        let mut tx = state
-            .db
-            .begin()
-            .await
-            .map_err(|e| e.to_string())?;
+        let mut tx = state.db.begin().await.map_err(|e| e.to_string())?;
         let status: Option<String> =
             sqlx::query_scalar("SELECT status FROM transfers WHERE id = $1")
                 .bind(&t.id)
@@ -1810,11 +1806,12 @@ async fn publish(
         allow_owner_transfer: false,
         allow_partial: false,
     };
-    let mut tx = crate::db::begin_write(&state.db, "global").await?;
-    let running: Option<String> = sqlx::query_scalar("SELECT status FROM transfers WHERE id = $1")
-        .bind(&t.id)
-        .fetch_optional(&mut *tx)
-        .await?;
+    let mut tx = state.db.begin().await?;
+    let running: Option<String> =
+        sqlx::query_scalar("SELECT status FROM transfers WHERE id = $1 FOR UPDATE")
+            .bind(&t.id)
+            .fetch_optional(&mut *tx)
+            .await?;
     if running.as_deref() != Some("running") {
         drop(tx);
         let _ = std::fs::remove_dir_all(&dir);
@@ -1932,7 +1929,7 @@ mod tests {
         .unwrap();
         sqlx::query("INSERT INTO peers(id,name,url,secret_enc,status,created_at) VALUES('peer','Peer','https://peer.example','unused','offline',$1)")
             .bind(crate::db::now()).execute(&state.db).await.unwrap();
-        sqlx::query("INSERT INTO shares(id,name,root_id,path,peer_ids_json,enabled) VALUES('share','Archive','photos','','[\"peer\"]',1)")
+        sqlx::query("INSERT INTO shares(id,name,root_id,path,peer_ids_json,enabled) VALUES('share','Archive','photos','','[\"peer\"]',true)")
             .execute(&state.db).await.unwrap();
         for id in ["one", "two"] {
             sqlx::query("INSERT INTO transfers(id,peer_id,share_id,rel_path,sha256,size,vv_json,status,queued_at,updated_at) VALUES($1,'peer','share',$2,'example',10,'{}','queued',$3,$4)")
@@ -1986,7 +1983,7 @@ mod tests {
         .unwrap();
         sqlx::query("INSERT INTO peers(id,name,url,secret_enc,status,created_at) VALUES('peer','Peer','https://peer.example','unused','offline',$1)")
             .bind(crate::db::now()).execute(&state.db).await.unwrap();
-        sqlx::query("INSERT INTO shares(id,name,root_id,path,peer_ids_json,enabled) VALUES('share','Archive','photos','','[\"peer\"]',1)")
+        sqlx::query("INSERT INTO shares(id,name,root_id,path,peer_ids_json,enabled) VALUES('share','Archive','photos','','[\"peer\"]',true)")
             .execute(&state.db).await.unwrap();
         sqlx::query("INSERT INTO sync_recovery(id,kind,target_id,state,code,detail,created_at,updated_at) VALUES('transfer:local','transfer','local','not_retryable','recovery_exhausted','Saved recovery failed',$1,$2)")
             .bind(crate::db::now()).bind(crate::db::now()).execute(&state.db).await.unwrap();
@@ -2084,7 +2081,7 @@ mod tests {
         sqlx::query("INSERT INTO peers(id,name,url,secret_enc,status,created_at) VALUES('peer','Peer',$1,$2,'online',$3)")
             .bind(server.uri()).bind(secret).bind(crate::db::now())
             .execute(&state.db).await.unwrap();
-        sqlx::query("INSERT INTO shares(id,name,root_id,path,peer_ids_json,enabled) VALUES('share','Archive','photos','','[\"peer\"]',1)")
+        sqlx::query("INSERT INTO shares(id,name,root_id,path,peer_ids_json,enabled) VALUES('share','Archive','photos','','[\"peer\"]',true)")
             .execute(&state.db).await.unwrap();
         sqlx::query("INSERT INTO transfers(id,peer_id,share_id,rel_path,sha256,size,vv_json,status,queued_at,updated_at) VALUES('transfer','peer','share','photo.jpg','example',10,'{}','running',$1,$2)")
             .bind(crate::db::now()).bind(crate::db::now())
@@ -2143,7 +2140,7 @@ mod tests {
         .unwrap();
         sqlx::query("INSERT INTO peers(id,name,url,secret_enc,status,created_at) VALUES('peer','Peer','https://peer.example','invalid','online',$1)")
             .bind(crate::db::now()).execute(&state.db).await.unwrap();
-        sqlx::query("INSERT INTO shares(id,name,root_id,path,peer_ids_json,enabled) VALUES('share','Archive','photos','','[\"peer\"]',1)")
+        sqlx::query("INSERT INTO shares(id,name,root_id,path,peer_ids_json,enabled) VALUES('share','Archive','photos','','[\"peer\"]',true)")
             .execute(&state.db).await.unwrap();
 
         for (id, attempts) in [("retry", 0), ("exhausted", super::MAX_ATTEMPTS - 1)] {
@@ -2201,7 +2198,7 @@ mod tests {
         .unwrap();
         sqlx::query("INSERT INTO peers(id,name,url,secret_enc,status,created_at) VALUES('peer','Peer','https://peer.example','unused','online',$1)")
             .bind(crate::db::now()).execute(&state.db).await.unwrap();
-        sqlx::query("INSERT INTO shares(id,name,root_id,path,peer_ids_json,enabled) VALUES('share','Archive','photos','','[\"peer\"]',1)")
+        sqlx::query("INSERT INTO shares(id,name,root_id,path,peer_ids_json,enabled) VALUES('share','Archive','photos','','[\"peer\"]',true)")
             .execute(&state.db).await.unwrap();
         let share = super::super::shares(&state).await.unwrap().remove(0);
         let first = serde_json::from_str(r#"{"one":2}"#).unwrap();
@@ -2255,7 +2252,7 @@ mod tests {
         .unwrap();
         sqlx::query(
             "INSERT INTO shares(id,name,root_id,path,peer_ids_json,enabled)
-             VALUES ('share','Archive','photos','','[\"peer\"]',1)",
+             VALUES ('share','Archive','photos','','[\"peer\"]',true)",
         )
         .execute(&state.db)
         .await
