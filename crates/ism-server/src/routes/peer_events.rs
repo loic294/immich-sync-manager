@@ -164,7 +164,7 @@ mod tests {
         async fn add_peer(&self, sender: &str, url: &str) {
             sqlx::query(
                 "INSERT INTO peers(id,name,url,instance_id,secret_enc,status,created_at)
-                 VALUES('peer','Peer example',?,?,?,'online',?)",
+                 VALUES('peer','Peer example',$1,$2,$3,'online',$4)",
             )
             .bind(url)
             .bind(sender)
@@ -311,7 +311,7 @@ mod tests {
         quiet(&mut response).await;
         sqlx::query(
             "INSERT INTO operations(id,idempotency_key,principal,source,request_json,status,created_at)
-             VALUES('operation-example','example','peer:peer','peer','{}','failed',?)",
+             VALUES('operation-example','example','peer:peer','peer','{}','failed',$1)",
         )
         .bind(crate::db::now())
         .execute(&instance.state.db)
@@ -377,7 +377,7 @@ mod tests {
         instance
             .add_peer("remote-example", "http://peer.example")
             .await;
-        sqlx::query("INSERT INTO mappings(root_id,name,container_path,created_at) VALUES('photos','Photos example',?,?)")
+        sqlx::query("INSERT INTO mappings(root_id,name,container_path,created_at) VALUES('photos','Photos example',$1,$2)")
             .bind(instance._dir.path().to_string_lossy().as_ref())
             .bind(crate::db::now()).execute(&instance.state.db).await.unwrap();
         sqlx::query("INSERT INTO shares(id,name,root_id,path,peer_ids_json,enabled) VALUES('share','Example','photos','','[\"peer\"]',1)")
@@ -387,7 +387,7 @@ mod tests {
         assert_eq!(next(&mut response).await, None);
 
         let mut response = instance.subscribe().await;
-        sqlx::query("UPDATE peers SET secret_enc=? WHERE id='peer'")
+        sqlx::query("UPDATE peers SET secret_enc=$1 WHERE id='peer'")
             .bind(
                 instance
                     .state

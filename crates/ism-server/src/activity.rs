@@ -296,22 +296,22 @@ fn report_unreadable(state: &AppState, id: &str) {
 }
 
 const RESOLVE_OLDER_OUTCOMES: &str =
-    "UPDATE background_activity SET resolved=1 WHERE resolved=0 AND task_key=? AND id!=?
-     AND status IN ('failed','interrupted') AND (finished_at,revision) < (?,?)";
+    "UPDATE background_activity SET resolved=1 WHERE resolved=0 AND task_key=$1 AND id!=$2
+     AND status IN ('failed','interrupted') AND (finished_at,revision) < ($3,$4)";
 
 const RESOLVE_LATE_OUTCOME: &str =
-    "UPDATE background_activity SET resolved=1 WHERE resolved=0 AND id=?
+    "UPDATE background_activity SET resolved=1 WHERE resolved=0 AND id=$1
      AND status IN ('failed','interrupted') AND EXISTS (
-         SELECT 1 FROM background_activity newer WHERE newer.task_key=?
-         AND (newer.finished_at,newer.revision) > (?,?))";
+         SELECT 1 FROM background_activity newer WHERE newer.task_key=$2
+         AND (newer.finished_at,newer.revision) > ($3,$4))";
 
 const PERSIST_BATCH_SIZE: usize = 16;
 
-async fn persist_row(conn: &mut sqlx::SqliteConnection, pending: &Pending) -> AppResult<()> {
+async fn persist_row(conn: &mut sqlx::PgConnection, pending: &Pending) -> AppResult<()> {
     let a = &pending.activity;
     let written = sqlx::query(
         "INSERT INTO background_activity(id,task_key,status,revision,updated_at,finished_at,activity_json)
-         VALUES (?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET status=excluded.status,
+         VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(id) DO UPDATE SET status=excluded.status,
          revision=excluded.revision,updated_at=excluded.updated_at,finished_at=excluded.finished_at,
          activity_json=excluded.activity_json WHERE background_activity.revision < excluded.revision",
     )
@@ -435,7 +435,7 @@ pub async fn prune(state: &AppState) -> AppResult<()> {
     let cutoff = db::ts(chrono::Utc::now() - chrono::Duration::days(7));
     sqlx::query(
         "DELETE FROM background_activity WHERE (status='completed' OR resolved=1) AND
-         (finished_at < ? OR id IN (
+         (finished_at < $1 OR id IN (
             SELECT id FROM background_activity WHERE status='completed' OR resolved=1
             ORDER BY finished_at DESC,revision DESC,id DESC LIMIT -1 OFFSET 1000))",
     )
@@ -511,7 +511,7 @@ pub async fn page(state: &AppState, limit: i64, offset: i64) -> AppResult<Backgr
     let history: Vec<SavedActivity> = sqlx::query_as(
         "SELECT id,task_key,status,revision,updated_at,finished_at,activity_json
          FROM background_activity WHERE status='completed' OR resolved=1
-         ORDER BY finished_at DESC,revision DESC,id DESC LIMIT ? OFFSET ?",
+         ORDER BY finished_at DESC,revision DESC,id DESC LIMIT $1 OFFSET $2",
     )
     .bind(limit)
     .bind(offset)
@@ -591,7 +591,7 @@ async fn group_transfer_batches(
          SELECT i.peer_id,i.share_id,i.run_id,p.name AS peer_name,s.name AS share_name,
                 COUNT(*) AS total,SUM(i.completed) AS done,MIN(i.queued_at) AS first_at,
                 json_group_array(i.id) FILTER (
-                    WHERE i.id IN (SELECT value FROM json_each(?))
+                    WHERE i.id IN (SELECT value FROM json_each($1))
                 ) AS ids,SUM(i.publishing) AS publishing,
                 SUM(i.publishing_running) AS publishing_running
          FROM items i JOIN active_runs a
@@ -690,7 +690,7 @@ pub(crate) fn worker_started(state: &AppState, name: &str, kind: crate::worker_e
 async fn resolve_worker_history(state: &AppState, key: &str, revision: i64) -> AppResult<()> {
     let result = sqlx::query(
         "UPDATE background_activity SET resolved=1
-         WHERE resolved=0 AND task_key=? AND status IN ('failed','interrupted') AND revision < ?",
+         WHERE resolved=0 AND task_key=$1 AND status IN ('failed','interrupted') AND revision < $2",
     )
     .bind(key)
     .bind(revision)
@@ -781,7 +781,7 @@ mod tests {
         let (_dir, state) = harness().await;
         sqlx::query(
             "INSERT INTO peers(id,name,url,secret_enc,status,created_at)
-                    VALUES ('peer','Example peer','https://peer.example','unused','online',?)",
+                    VALUES ('peer','Example peer','https://peer.example','unused','online',$1)",
         )
         .bind(db::now())
         .execute(&state.db)
@@ -795,7 +795,7 @@ mod tests {
         .await
         .unwrap();
         sqlx::query("INSERT INTO operations(id,idempotency_key,principal,source,request_json,status,created_at)
-                    VALUES ('publish','publish','admin','admin','{}','running',?)")
+                    VALUES ('publish','publish','admin','admin','{}','running',$1)")
             .bind(db::now()).execute(&state.db).await.unwrap();
         for (id, status) in [
             ("first", "running"),
@@ -803,13 +803,13 @@ mod tests {
             ("failed", "failed"),
         ] {
             sqlx::query("INSERT INTO transfers(id,peer_id,share_id,rel_path,sha256,size,vv_json,status,queued_at,updated_at,run_id)
-                        VALUES (?,'peer','share',?,'example',100,'{}',?,?,?,'batch')")
+                        VALUES ($1,'peer','share',$2,'example',100,'{}',$3,$4,$5,'batch')")
                 .bind(id).bind(format!("{id}.example.jpg")).bind(status).bind(db::now()).bind(db::now())
                 .execute(&state.db).await.unwrap();
         }
         for (id, operation) in [("done", None), ("publishing", Some("publish"))] {
             sqlx::query("INSERT INTO transfer_history(id,peer_id,share_id,rel_path,sha256,size,queued_at,finished_at,operation_id,run_id)
-                        VALUES (?,'peer','share',?,'example',100,?,?,?,'batch')")
+                        VALUES ($1,'peer','share',$2,'example',100,$3,$4,$5,'batch')")
                 .bind(id).bind(format!("{id}.example.jpg")).bind(db::now()).bind(db::now()).bind(operation)
                 .execute(&state.db).await.unwrap();
         }
@@ -888,7 +888,7 @@ mod tests {
         let (_dir, state) = harness().await;
         sqlx::query(
             "INSERT INTO peers(id,name,url,secret_enc,status,created_at)
-                    VALUES ('peer','Example peer','https://peer.example','unused','online',?)",
+                    VALUES ('peer','Example peer','https://peer.example','unused','online',$1)",
         )
         .bind(db::now())
         .execute(&state.db)
@@ -896,7 +896,7 @@ mod tests {
         .unwrap();
         sqlx::query(
             "INSERT INTO peer_sync_state(peer_id,cursor,progress_json,updated_at)
-                    VALUES ('peer',0,?,?)",
+                    VALUES ('peer',0,$1,$2)",
         )
         .bind(serde_json::to_string(&ism_core::dto::SyncProgress::default()).unwrap())
         .bind(db::now())
@@ -930,7 +930,7 @@ mod tests {
                 readd_available: false,
                 recovery: None,
             };
-            sqlx::query("INSERT INTO outgoing_sync(peer_id,id,activity_json) VALUES ('peer',?,?)")
+            sqlx::query("INSERT INTO outgoing_sync(peer_id,id,activity_json) VALUES ('peer',$1,$2)")
                 .bind(&activity.id)
                 .bind(serde_json::to_string(&activity).unwrap())
                 .execute(&state.db)
@@ -998,7 +998,7 @@ mod tests {
         for id in ["queued", "observed", "idle"] {
             sqlx::query(
                 "INSERT INTO shares(id,name,root_id,path,peer_ids_json,enabled)
-                 VALUES (?,?,'photos','','[]',1)",
+                 VALUES ($1,$2,'photos','','[]',1)",
             )
             .bind(id)
             .bind(id)
@@ -1008,7 +1008,7 @@ mod tests {
         }
         sqlx::query(
             "INSERT INTO operations(id,idempotency_key,principal,source,request_json,status,created_at)
-             VALUES ('operation','operation','admin','admin','{}','running',?)",
+             VALUES ('operation','operation','admin','admin','{}','running',$1)",
         )
         .bind(db::now())
         .execute(&state.db)
@@ -1084,7 +1084,7 @@ mod tests {
         ));
         assert!(events.try_recv().is_err());
         let unresolved: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM background_activity WHERE task_key=? AND resolved=0",
+            "SELECT count(*) FROM background_activity WHERE task_key=$1 AND resolved=0",
         )
         .bind(key)
         .fetch_one(&state.db)
@@ -1124,7 +1124,7 @@ mod tests {
         let (dir, state) = harness().await;
         sqlx::query(
             "INSERT INTO operations(id,idempotency_key,principal,source,request_json,status,created_at)
-             VALUES ('queued','queued','admin','admin','{}','queued',?)",
+             VALUES ('queued','queued','admin','admin','{}','queued',$1)",
         )
         .bind(db::now())
         .execute(&state.db)
@@ -1267,7 +1267,7 @@ mod tests {
 
         sqlx::query(
             "INSERT INTO peers(id,name,url,secret_enc,status,created_at)
-             VALUES ('peer','Peer example','https://peer.example','unused','online',?)",
+             VALUES ('peer','Peer example','https://peer.example','unused','online',$1)",
         )
         .bind(db::now())
         .execute(&state.db)
@@ -1281,7 +1281,7 @@ mod tests {
         .await
         .unwrap();
         sqlx::query(
-            "INSERT INTO share_backfills(share_id,peer_id,requested_at) VALUES ('share','peer',?)",
+            "INSERT INTO share_backfills(share_id,peer_id,requested_at) VALUES ('share','peer',$1)",
         )
         .bind(db::now())
         .execute(&state.db)
@@ -1298,7 +1298,7 @@ mod tests {
 
         sqlx::query(
             "INSERT INTO operations(id,idempotency_key,principal,source,request_json,status,created_at)
-             VALUES ('operation','operation','admin','admin','{}','queued',?)",
+             VALUES ('operation','operation','admin','admin','{}','queued',$1)",
         )
         .bind(db::now())
         .execute(&state.db)
@@ -1314,7 +1314,7 @@ mod tests {
         });
         sqlx::query(
             "INSERT INTO peer_inbox(peer_id,seq,origin,origin_seq,share_name,event_json,status,operation_id)
-             VALUES ('peer',1,'remote',1,'Archive',?,'applying','operation')",
+             VALUES ('peer',1,'remote',1,'Archive',$1,'applying','operation')",
         )
         .bind(event.to_string())
         .execute(&state.db)
@@ -1341,7 +1341,7 @@ mod tests {
         let (_dir, state) = harness().await;
         sqlx::query(
             "INSERT INTO peers(id,name,url,secret_enc,status,created_at)
-             VALUES ('peer','Peer example','https://peer.example','unused','online',?)",
+             VALUES ('peer','Peer example','https://peer.example','unused','online',$1)",
         )
         .bind(db::now())
         .execute(&state.db)
@@ -1379,7 +1379,7 @@ mod tests {
         ] {
             sqlx::query(
                 "INSERT INTO conflicts(id,share_id,rel_path,kind,detail,local_json,remote_json,remote_vv_json,peer_id,status,created_at)
-                 VALUES (?,'share',?,'changed_on_both','','{}','{}','{}','peer','open',?)",
+                 VALUES ($1,'share',$2,'changed_on_both','','{}','{}','{}','peer','open',$3)",
             )
             .bind(id)
             .bind(format!("{id}.example.jpg"))
@@ -1388,8 +1388,8 @@ mod tests {
             .await
             .unwrap();
             sqlx::query(
-                "UPDATE conflict_evidence_jobs SET state=?,error=?,error_detail=?,next_attempt=?,generation=?
-                 WHERE target_id=?",
+                "UPDATE conflict_evidence_jobs SET state=$1,error=$2,error_detail=$3,next_attempt=$4,generation=$5
+                 WHERE target_id=$6",
             )
             .bind(status)
             .bind(error)
@@ -1511,7 +1511,7 @@ mod tests {
 
         for next in ["", "invalid"] {
             sqlx::query(
-                "UPDATE conflict_evidence_jobs SET error='peer_busy',error_detail='The peer did not respond',next_attempt=?
+                "UPDATE conflict_evidence_jobs SET error='peer_busy',error_detail='The peer did not respond',next_attempt=$1
                  WHERE target_id='queued-a'",
             )
             .bind(next)
@@ -1588,7 +1588,7 @@ mod tests {
             sqlx::query(
                 "INSERT INTO background_activity
                  (id,task_key,status,revision,updated_at,finished_at,activity_json)
-                 VALUES (?,?,?,0,?,?,?)",
+                 VALUES ($1,$2,$3,0,$4,$5,$6)",
             )
             .bind(id)
             .bind(id)
@@ -1664,7 +1664,7 @@ mod tests {
             .unwrap();
         flush(&state).await.unwrap();
         let healthy_json: String =
-            sqlx::query_scalar("SELECT activity_json FROM background_activity WHERE id=?")
+            sqlx::query_scalar("SELECT activity_json FROM background_activity WHERE id=$1")
                 .bind(&task.reporter.id)
                 .fetch_one(&state.db)
                 .await
@@ -1690,7 +1690,7 @@ mod tests {
             sqlx::query(
                 "INSERT INTO background_activity
                  (id,task_key,status,revision,updated_at,activity_json)
-                 VALUES (?,?,?,10000,?,?)",
+                 VALUES ($1,$2,$3,10000,$4,$5)",
             )
             .bind(id)
             .bind(task_key)
@@ -1724,7 +1724,7 @@ mod tests {
                     && entry.phase.contains("read")
             }));
             let saved: String =
-                sqlx::query_scalar("SELECT activity_json FROM background_activity WHERE id=?")
+                sqlx::query_scalar("SELECT activity_json FROM background_activity WHERE id=$1")
                     .bind(id)
                     .fetch_one(&state.db)
                     .await
@@ -1732,7 +1732,7 @@ mod tests {
             assert_eq!(saved, original);
         }
         let revision: i64 = sqlx::query_scalar(
-            "SELECT revision FROM background_activity WHERE task_key='healthy' AND id!=?",
+            "SELECT revision FROM background_activity WHERE task_key='healthy' AND id!=$1",
         )
         .bind("wrong-id")
         .fetch_one(&state.db)
@@ -1851,7 +1851,7 @@ mod tests {
             .execute(&state.db)
             .await
             .unwrap();
-        sqlx::query("INSERT INTO rejected_activity_keys(task_key) VALUES (?)")
+        sqlx::query("INSERT INTO rejected_activity_keys(task_key) VALUES ($1)")
             .bind(failing_key)
             .execute(&state.db)
             .await
@@ -2006,7 +2006,7 @@ mod tests {
              INSERT INTO background_activity
              SELECT 'history-'||n,task_key,status,1,revision,updated_at,finished_at,
                     json_set(activity_json,'$.id','history-'||n)
-             FROM history CROSS JOIN background_activity WHERE task_key=?",
+             FROM history CROSS JOIN background_activity WHERE task_key=$1",
         )
         .bind(key)
         .execute(&state.db)
@@ -2125,14 +2125,14 @@ mod tests {
         let root = dir.path().join("archive");
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join(".ism-root"), "photos\n").unwrap();
-        sqlx::query("INSERT INTO mappings(root_id,name,container_path,created_at) VALUES ('photos','Archive',?,?)")
+        sqlx::query("INSERT INTO mappings(root_id,name,container_path,created_at) VALUES ('photos','Archive',$1,$2)")
                             .bind(root.to_string_lossy().as_ref()).bind(db::now()).execute(&state.db).await.unwrap();
-        sqlx::query("INSERT INTO peers(id,name,url,secret_enc,status,created_at) VALUES ('peer','Peer example','http://peer.example','unused','online',?)")
+        sqlx::query("INSERT INTO peers(id,name,url,secret_enc,status,created_at) VALUES ('peer','Peer example','http://peer.example','unused','online',$1)")
                             .bind(db::now()).execute(&state.db).await.unwrap();
         sqlx::query("INSERT INTO shares(id,name,root_id,path,peer_ids_json,enabled) VALUES ('share','Archive','photos','','[\"peer\"]',1)")
                             .execute(&state.db).await.unwrap();
         sqlx::query("INSERT INTO transfers(id,peer_id,share_id,rel_path,sha256,size,vv_json,status,queued_at,updated_at)
-                            VALUES ('download','peer','share','photo.jpg','example',1024,'{}','queued',?,?)")
+                            VALUES ('download','peer','share','photo.jpg','example',1024,'{}','queued',$1,$2)")
                             .bind(db::now()).bind(db::now()).execute(&state.db).await.unwrap();
         let share = crate::peers::shares(&state).await.unwrap().remove(0);
         crate::peers::admin::set_schedule(
@@ -2215,9 +2215,9 @@ mod tests {
         let root = dir.path().join("archive");
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join(".ism-root"), "photos\n").unwrap();
-        sqlx::query("INSERT INTO mappings(root_id,name,container_path,created_at) VALUES ('photos','Archive',?,?)")
+        sqlx::query("INSERT INTO mappings(root_id,name,container_path,created_at) VALUES ('photos','Archive',$1,$2)")
             .bind(root.to_string_lossy().as_ref()).bind(db::now()).execute(&state.db).await.unwrap();
-        sqlx::query("INSERT INTO peers(id,name,url,secret_enc,status,created_at) VALUES ('peer','Peer example','http://peer.example','unused','online',?)")
+        sqlx::query("INSERT INTO peers(id,name,url,secret_enc,status,created_at) VALUES ('peer','Peer example','http://peer.example','unused','online',$1)")
             .bind(db::now()).execute(&state.db).await.unwrap();
         sqlx::query("INSERT INTO shares(id,name,root_id,path,peer_ids_json,enabled) VALUES ('share','Archive','photos','','[\"peer\"]',1)")
             .execute(&state.db).await.unwrap();
@@ -2225,12 +2225,12 @@ mod tests {
             let id = format!("queued-{i:02}");
             let path = format!("photo-{i:02}.jpg");
             sqlx::query("INSERT INTO transfers(id,peer_id,share_id,rel_path,sha256,size,vv_json,status,queued_at,updated_at)
-                         VALUES (?,'peer','share',?,'example',10,'{}','queued',?,?)")
+                         VALUES ($1,'peer','share',$2,'example',10,'{}','queued',$3,$4)")
                 .bind(&id).bind(&path).bind(db::now()).bind(db::now())
                 .execute(&state.db).await.unwrap();
             if i < 10 {
                 sqlx::query("INSERT INTO transfers(id,peer_id,share_id,rel_path,sha256,size,vv_json,status,queued_at,updated_at)
-                             VALUES (?,'peer','share',?,'example',10,'{}','failed',?,?)")
+                             VALUES ($1,'peer','share',$2,'example',10,'{}','failed',$3,$4)")
                     .bind(format!("failed-{i:02}")).bind(format!("photo-{i:02}.xmp"))
                     .bind(db::now()).bind(db::now()).execute(&state.db).await.unwrap();
             }
@@ -2280,15 +2280,15 @@ mod tests {
         let root = dir.path().join("archive");
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join(".ism-root"), "photos\n").unwrap();
-        sqlx::query("INSERT INTO mappings(root_id,name,container_path,created_at) VALUES ('photos','Archive',?,?)")
+        sqlx::query("INSERT INTO mappings(root_id,name,container_path,created_at) VALUES ('photos','Archive',$1,$2)")
             .bind(root.to_string_lossy().as_ref()).bind(db::now()).execute(&state.db).await.unwrap();
-        sqlx::query("INSERT INTO peers(id,name,url,secret_enc,status,created_at) VALUES ('peer','Peer example','http://peer.example','unused','online',?)")
+        sqlx::query("INSERT INTO peers(id,name,url,secret_enc,status,created_at) VALUES ('peer','Peer example','http://peer.example','unused','online',$1)")
             .bind(db::now()).execute(&state.db).await.unwrap();
         sqlx::query("INSERT INTO shares(id,name,root_id,path,peer_ids_json,enabled) VALUES ('share','Archive','photos','','[\"peer\"]',1)")
             .execute(&state.db).await.unwrap();
         sqlx::query(
             "INSERT INTO peer_sync_state(peer_id,cursor,progress_json,updated_at)
-             VALUES ('peer',0,?,?)",
+             VALUES ('peer',0,$1,$2)",
         )
         .bind(serde_json::to_string(&ism_core::dto::SyncProgress::default()).unwrap())
         .bind(db::now())
@@ -2326,7 +2326,7 @@ mod tests {
                 readd_available: false,
                 recovery: None,
             };
-            sqlx::query("INSERT INTO outgoing_sync(peer_id,id,activity_json) VALUES ('peer',?,?)")
+            sqlx::query("INSERT INTO outgoing_sync(peer_id,id,activity_json) VALUES ('peer',$1,$2)")
                 .bind(&activity.id)
                 .bind(serde_json::to_string(&activity).unwrap())
                 .execute(&mut *tx)
@@ -2334,7 +2334,7 @@ mod tests {
                 .unwrap();
             for status in ["queued", "failed"] {
                 sqlx::query("INSERT INTO transfers(id,peer_id,share_id,rel_path,sha256,size,vv_json,status,queued_at,updated_at,error)
-                             VALUES (?,'peer','share',?,'example',100,'{}',?,?,?,?)")
+                             VALUES ($1,'peer','share',$2,'example',100,'{}',$3,$4,$5,$6)")
                     .bind(format!("{status}-{i}"))
                     .bind(&path)
                     .bind(status)
@@ -2402,7 +2402,7 @@ mod tests {
         second.progress(12, None, "files discovered");
         flush(&state).await.unwrap();
         let revision: i64 =
-            sqlx::query_scalar("SELECT revision FROM background_activity WHERE id=?")
+            sqlx::query_scalar("SELECT revision FROM background_activity WHERE id=$1")
                 .bind(&second.id)
                 .fetch_one(&state.db)
                 .await
@@ -2410,7 +2410,7 @@ mod tests {
         second.progress(12, None, "files discovered");
         flush(&state).await.unwrap();
         assert_eq!(
-            sqlx::query_scalar::<_, i64>("SELECT revision FROM background_activity WHERE id=?")
+            sqlx::query_scalar::<_, i64>("SELECT revision FROM background_activity WHERE id=$1")
                 .bind(&second.id)
                 .fetch_one(&state.db)
                 .await
@@ -2554,7 +2554,7 @@ mod tests {
             a.status = BackgroundStatus::Completed;
             a.finished_at = Some(db::ts(chrono::Utc::now() - chrono::Duration::seconds(n)));
             sqlx::query("INSERT INTO background_activity(id,task_key,status,revision,updated_at,finished_at,activity_json)
-                                VALUES (?,?,'completed',1,?,?,?)")
+                                VALUES ($1,$2,'completed',1,$3,$4,$5)")
                                 .bind(&a.id).bind(&a.task_key).bind(&a.updated_at).bind(&a.finished_at)
                                 .bind(serde_json::to_string(&a).unwrap()).execute(&mut *tx).await.unwrap();
         }

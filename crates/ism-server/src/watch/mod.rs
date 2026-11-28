@@ -72,7 +72,7 @@ fn parse_mode(s: &str) -> WatchMode {
 /// A mapping's watch settings (defaults when none were saved).
 pub async fn settings(state: &AppState, root_id: &str) -> AppResult<(WatchMode, u32)> {
     let row: Option<(String, i64)> =
-        sqlx::query_as("SELECT mode, poll_interval_secs FROM watch_settings WHERE root_id = ?")
+        sqlx::query_as("SELECT mode, poll_interval_secs FROM watch_settings WHERE root_id = $1")
             .bind(root_id)
             .fetch_optional(&state.db)
             .await?;
@@ -96,7 +96,7 @@ pub async fn set_settings(
     }
     files::root(&state.db, root_id).await?;
     sqlx::query(
-        "INSERT INTO watch_settings (root_id, mode, poll_interval_secs) VALUES (?, ?, ?)
+        "INSERT INTO watch_settings (root_id, mode, poll_interval_secs) VALUES ($1, $2, $3)
          ON CONFLICT(root_id) DO UPDATE SET mode = excluded.mode, poll_interval_secs = excluded.poll_interval_secs",
     )
     .bind(root_id)
@@ -113,12 +113,12 @@ pub async fn set_settings(
 /// emptied on purpose): forget the snapshot; the next pass records a new baseline.
 pub async fn reset_baseline(state: &AppState, root_id: &str) -> AppResult<()> {
     files::root(&state.db, root_id).await?;
-    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
-    sqlx::query("DELETE FROM watch_snapshot WHERE root_id = ?")
+    let mut tx = crate::db::begin_write(&state.db, "global").await?;
+    sqlx::query("DELETE FROM watch_snapshot WHERE root_id = $1")
         .bind(root_id)
         .execute(&mut *tx)
         .await?;
-    sqlx::query("UPDATE watch_status SET last_pass_at = NULL, files = 0 WHERE root_id = ?")
+    sqlx::query("UPDATE watch_status SET last_pass_at = NULL, files = 0 WHERE root_id = $1")
         .bind(root_id)
         .execute(&mut *tx)
         .await?;
@@ -151,7 +151,7 @@ async fn load_status(state: &AppState, root_id: &str) -> AppResult<Status> {
     );
     let row: Option<Row> = sqlx::query_as(
         "SELECT effective_mode, fs_type, last_pass_at, last_change_at, paused, warnings_json, files
-         FROM watch_status WHERE root_id = ?",
+         FROM watch_status WHERE root_id = $1",
     )
     .bind(root_id)
     .fetch_optional(&state.db)
@@ -170,7 +170,7 @@ async fn load_status(state: &AppState, root_id: &str) -> AppResult<Status> {
 async fn save_status(state: &AppState, root_id: &str, s: &Status) -> AppResult<()> {
     sqlx::query(
         "INSERT INTO watch_status (root_id, effective_mode, fs_type, last_pass_at, last_change_at, paused, warnings_json, files)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
          ON CONFLICT(root_id) DO UPDATE SET effective_mode = excluded.effective_mode, fs_type = excluded.fs_type,
            last_pass_at = excluded.last_pass_at, last_change_at = excluded.last_change_at, paused = excluded.paused,
            warnings_json = excluded.warnings_json, files = excluded.files",
@@ -359,7 +359,7 @@ pub(crate) async fn handle(
     }
     if let (Some(server_id), Some(library_id)) = (&root.server_id, &root.library_id) {
         let patterns: Option<String> =
-            sqlx::query_scalar("SELECT exclusion_patterns_json FROM immich_libraries WHERE id = ?")
+            sqlx::query_scalar("SELECT exclusion_patterns_json FROM immich_libraries WHERE id = $1")
                 .bind(library_id)
                 .fetch_optional(&state.db)
                 .await?;
@@ -538,7 +538,7 @@ impl Task {
                 }
             }
         }
-        status.files = sqlx::query_scalar("SELECT COUNT(*) FROM watch_snapshot WHERE root_id = ?")
+        status.files = sqlx::query_scalar("SELECT COUNT(*) FROM watch_snapshot WHERE root_id = $1")
             .bind(&self.root_id)
             .fetch_one(&self.state.db)
             .await?;

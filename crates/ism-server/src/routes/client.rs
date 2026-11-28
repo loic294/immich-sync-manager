@@ -473,7 +473,7 @@ async fn asset_original(state: &AppState, asset_id: &str) -> AppResult<Option<St
             return Ok(Some(asset.original_path));
         }
         let users: Vec<String> = sqlx::query_scalar(
-            "SELECT immich_user_id FROM immich_accounts WHERE server_id = ? AND status = 'ok'",
+            "SELECT immich_user_id FROM immich_accounts WHERE server_id = $1 AND status = 'ok'",
         )
         .bind(&server.id)
         .fetch_all(&state.db)
@@ -729,12 +729,12 @@ async fn awaiting_asset_id(state: &AppState, id: &str) -> bool {
     sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM operation_items i JOIN operations o ON o.id = i.operation_id
          JOIN uploads u ON u.operation_id = o.id
-         WHERE i.operation_id = ? AND i.kind = 'publish_upload' AND i.status = 'done'
+         WHERE i.operation_id = $1 AND i.kind = 'publish_upload' AND i.status = 'done'
            AND i.result_json IS NOT NULL AND json_extract(i.result_json, '$.asset_id') IS NULL
            AND (json_extract(u.request_json, '$.existing_original.name') IS NOT NULL
                 OR EXISTS (SELECT 1 FROM json_each(u.request_json, '$.files') f
                            WHERE json_extract(f.value, '$.role') = 'original'))
-           AND (o.finished_at IS NULL OR o.finished_at >= ?))",
+           AND (o.finished_at IS NULL OR o.finished_at >= $2))",
     )
     .bind(id)
     .bind(cutoff)
@@ -753,7 +753,7 @@ async fn next_op_events(mut s: OpStream) -> Option<(Vec<Event>, OpStream)> {
             return Some((vec![Event::default().event("resync").data("{}")], s));
         }
         let rows: Vec<(i64, String, String)> = sqlx::query_as(
-            "SELECT seq, event, data FROM operation_events WHERE operation_id = ? AND seq > ? ORDER BY seq LIMIT 200",
+            "SELECT seq, event, data FROM operation_events WHERE operation_id = $1 AND seq > $2 ORDER BY seq LIMIT 200",
         )
         .bind(&s.id)
         .bind(s.cursor)
@@ -804,7 +804,7 @@ async fn operation_events(
     let rx = state.events.subscribe();
     let cursor = last_event_id(&headers).unwrap_or(0);
     let oldest: Option<i64> =
-        sqlx::query_scalar("SELECT MIN(seq) FROM operation_events WHERE operation_id = ?")
+        sqlx::query_scalar("SELECT MIN(seq) FROM operation_events WHERE operation_id = $1")
             .bind(&id)
             .fetch_one(&state.db)
             .await?;

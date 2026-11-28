@@ -128,7 +128,7 @@ async fn request_choice(
     // Materialize authenticated retained bytes only at the missing original source.
     // This preserves a version for comparison; the final move still requires approval.
     let completed: bool =
-        sqlx::query_scalar("SELECT status='completed' FROM operations WHERE id=?")
+        sqlx::query_scalar("SELECT status='completed' FROM operations WHERE id=$1")
             .bind(&plan.operation_id)
             .fetch_one(&state.db)
             .await?;
@@ -180,7 +180,7 @@ async fn request_choice(
         && previous == &evidence
     {
         let open: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM conflicts WHERE id=? AND status='open')",
+            "SELECT EXISTS(SELECT 1 FROM conflicts WHERE id=$1 AND status='open')",
         )
         .bind(id)
         .fetch_one(&state.db)
@@ -200,11 +200,11 @@ async fn request_choice(
     } else {
         None
     };
-    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
+    let mut tx = crate::db::begin_write(&state.db, "global").await?;
     if let Some(id) = &plan.conflict_id {
         let (status, recovery_state): (String, Option<String>) = sqlx::query_as(
             "SELECT c.status,r.state FROM conflicts c
-             LEFT JOIN sync_recovery r ON r.kind='conflict' AND r.target_id=c.id WHERE c.id=?",
+             LEFT JOIN sync_recovery r ON r.kind='conflict' AND r.target_id=c.id WHERE c.id=$1",
         )
         .bind(id)
         .fetch_one(&mut *tx)
@@ -216,7 +216,7 @@ async fn request_choice(
             ));
         }
         sqlx::query(
-            "UPDATE conflicts SET status='open',resolution=NULL,resolved_at=NULL,remote_vv_json=? WHERE id=?",
+            "UPDATE conflicts SET status='open',resolution=NULL,resolved_at=NULL,remote_vv_json=$1 WHERE id=$2",
         )
         .bind(serde_json::to_string(&current.version)?)
         .bind(id)
@@ -225,8 +225,8 @@ async fn request_choice(
         if status != "open" {
             sqlx::query(
                 "UPDATE sync_recovery SET state='needs_decision',resolution=NULL,decision_revision=NULL,
-                 code='choose_version',detail='Review the new version evidence in ISM',updated_at=?
-                 WHERE kind='conflict' AND target_id=?",
+                 code='choose_version',detail='Review the new version evidence in ISM',updated_at=$1
+                 WHERE kind='conflict' AND target_id=$2",
             )
             .bind(crate::db::now())
             .bind(id)
@@ -234,7 +234,7 @@ async fn request_choice(
             .await?;
         }
         let updated = sqlx::query(
-            "UPDATE pending_peer_ops SET vv_json=? WHERE operation_id=? AND kind='folder_restore'",
+            "UPDATE pending_peer_ops SET vv_json=$1 WHERE operation_id=$2 AND kind='folder_restore'",
         )
         .bind(serde_json::to_string(&plan)?)
         .bind(format!("folder-restore:{}", plan.operation_id))
@@ -246,7 +246,7 @@ async fn request_choice(
     } else {
         let id = crate::crypto::new_id("cf");
         let active: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM conflicts WHERE share_id=? AND rel_path=? AND status IN ('open','resolving'))",
+            "SELECT EXISTS(SELECT 1 FROM conflicts WHERE share_id=$1 AND rel_path=$2 AND status IN ('open','resolving'))",
         )
         .bind(&plan.share_id)
         .bind(&plan.target)
@@ -279,7 +279,7 @@ async fn request_choice(
         .await?;
         plan.conflict_id = Some(id);
         let updated = sqlx::query(
-            "UPDATE pending_peer_ops SET vv_json=?,conflict_id=? WHERE operation_id=? AND kind='folder_restore'",
+            "UPDATE pending_peer_ops SET vv_json=$1,conflict_id=$2 WHERE operation_id=$3 AND kind='folder_restore'",
         )
         .bind(serde_json::to_string(&plan)?).bind(&plan.conflict_id)
         .bind(format!("folder-restore:{}", plan.operation_id)).execute(&mut *tx).await?;
@@ -291,7 +291,7 @@ async fn request_choice(
     }
     sqlx::query(
         "INSERT OR IGNORE INTO sync_recovery_links(recovery_id,kind,target_id)
-         SELECT id,'conflict',? FROM sync_recovery WHERE kind='operation' AND target_id=?",
+         SELECT id,'conflict',$1 FROM sync_recovery WHERE kind='operation' AND target_id=$2",
     )
     .bind(&plan.conflict_id)
     .bind(&plan.operation_id)
@@ -299,8 +299,8 @@ async fn request_choice(
     .await?;
     sqlx::query(
         "UPDATE sync_recovery SET state='needs_decision',code='choose_version',
-         detail='Peer tree changed; choose the retained version, current peer version, or both in ISM',updated_at=?
-         WHERE kind='operation' AND target_id=? AND state!='fixed'",
+         detail='Peer tree changed; choose the retained version, current peer version, or both in ISM',updated_at=$1
+         WHERE kind='operation' AND target_id=$2 AND state!='fixed'",
     )
     .bind(crate::db::now())
     .bind(&plan.operation_id)
@@ -324,7 +324,7 @@ pub(in crate::peers) async fn approve(
         ));
     }
     let raw: String = sqlx::query_scalar(
-        "SELECT vv_json FROM pending_peer_ops WHERE kind='folder_restore' AND conflict_id=?",
+        "SELECT vv_json FROM pending_peer_ops WHERE kind='folder_restore' AND conflict_id=$1",
     )
     .bind(&conflict.id)
     .fetch_one(&state.db)
@@ -363,7 +363,7 @@ pub(in crate::peers) async fn approve(
     }
     let mut plan = latest;
     let completed: bool =
-        sqlx::query_scalar("SELECT status='completed' FROM operations WHERE id=?")
+        sqlx::query_scalar("SELECT status='completed' FROM operations WHERE id=$1")
             .bind(&plan.operation_id)
             .fetch_one(&state.db)
             .await?;
@@ -397,7 +397,7 @@ pub(in crate::peers) async fn approve(
     if let Some(previous) = plan.generations.last() {
         for child in &previous.children {
             let done: bool =
-                sqlx::query_scalar("SELECT status='resolved' FROM conflicts WHERE id=?")
+                sqlx::query_scalar("SELECT status='resolved' FROM conflicts WHERE id=$1")
                     .bind(child)
                     .fetch_one(&state.db)
                     .await?;
@@ -425,9 +425,9 @@ pub(in crate::peers) async fn approve(
         children: Vec::new(),
         goals: BTreeMap::new(),
     });
-    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
+    let mut tx = crate::db::begin_write(&state.db, "global").await?;
     let updated = sqlx::query(
-        "UPDATE conflicts SET status='resolving',resolution=? WHERE id=? AND status='open'",
+        "UPDATE conflicts SET status='resolving',resolution=$1 WHERE id=$2 AND status='open'",
     )
     .bind(match resolution {
         ConflictResolution::KeepLocal => "keep_local",
@@ -442,7 +442,7 @@ pub(in crate::peers) async fn approve(
         return Err(unverified("restoration choice changed during admission"));
     }
     sqlx::query(
-        "UPDATE pending_peer_ops SET vv_json=? WHERE kind='folder_restore' AND conflict_id=?",
+        "UPDATE pending_peer_ops SET vv_json=$1 WHERE kind='folder_restore' AND conflict_id=$2",
     )
     .bind(serde_json::to_string(&plan)?)
     .bind(&conflict.id)
@@ -468,7 +468,7 @@ fn unverified(message: &str) -> AppError {
 
 async fn load(state: &AppState, id: &str) -> AppResult<Option<Restoration>> {
     let raw: Option<String> = sqlx::query_scalar(
-        "SELECT vv_json FROM pending_peer_ops WHERE operation_id=? AND kind='folder_restore'",
+        "SELECT vv_json FROM pending_peer_ops WHERE operation_id=$1 AND kind='folder_restore'",
     )
     .bind(format!("folder-restore:{id}"))
     .fetch_optional(&state.db)
@@ -503,7 +503,7 @@ pub(crate) async fn restoration_resume_allowed_locked(
     match &plan.conflict_id {
         None => {
             let active: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM conflicts WHERE share_id=? AND rel_path=? AND status IN ('open','resolving'))",
+                "SELECT EXISTS(SELECT 1 FROM conflicts WHERE share_id=$1 AND rel_path=$2 AND status IN ('open','resolving'))",
             )
             .bind(&plan.share_id)
             .bind(&plan.target)
@@ -512,7 +512,7 @@ pub(crate) async fn restoration_resume_allowed_locked(
             Ok(plan.generations.is_empty() && !active)
         }
         Some(id) if !plan.generations.is_empty() => Ok(sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM conflicts WHERE id=? AND status='resolving')",
+            "SELECT EXISTS(SELECT 1 FROM conflicts WHERE id=$1 AND status='resolving')",
         )
         .bind(id)
         .fetch_one(&state.db)
@@ -535,10 +535,10 @@ async fn reassociate_orphan(state: &AppState, plan: &mut Restoration) -> AppResu
             "the restoration changed during conflict recovery",
         ));
     }
-    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
+    let mut tx = crate::db::begin_write(&state.db, "global").await?;
     let conflicts: Vec<(String, String, String, Option<String>, String)> = sqlx::query_as(
         "SELECT id,kind,peer_id,remote_from,status FROM conflicts
-         WHERE share_id=? AND rel_path=? AND status IN ('open','resolving')",
+         WHERE share_id=$1 AND rel_path=$2 AND status IN ('open','resolving')",
     )
     .bind(&plan.share_id)
     .bind(&plan.target)
@@ -549,7 +549,7 @@ async fn reassociate_orphan(state: &AppState, plan: &mut Restoration) -> AppResu
     }
     let candidates: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM pending_peer_ops WHERE kind='folder_restore'
-         AND share_id=? AND peer_id=? AND from_path=? AND to_path=?",
+         AND share_id=$1 AND peer_id=$2 AND from_path=$3 AND to_path=$4",
     )
     .bind(&plan.share_id)
     .bind(&plan.peer_id)
@@ -565,7 +565,7 @@ async fn reassociate_orphan(state: &AppState, plan: &mut Restoration) -> AppResu
         && candidates == 1
     {
         let linked: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM pending_peer_ops WHERE kind='folder_restore' AND conflict_id=?)",
+            "SELECT EXISTS(SELECT 1 FROM pending_peer_ops WHERE kind='folder_restore' AND conflict_id=$1)",
         )
         .bind(id).fetch_one(&mut *tx).await?;
         if !linked {
@@ -575,7 +575,7 @@ async fn reassociate_orphan(state: &AppState, plan: &mut Restoration) -> AppResu
                 .checked_add(1)
                 .ok_or_else(|| unverified("restoration evidence generation exhausted"))?;
             let updated = sqlx::query(
-                "UPDATE pending_peer_ops SET conflict_id=?,vv_json=? WHERE operation_id=? AND kind='folder_restore' AND conflict_id IS NULL",
+                "UPDATE pending_peer_ops SET conflict_id=$1,vv_json=$2 WHERE operation_id=$3 AND kind='folder_restore' AND conflict_id IS NULL",
             )
             .bind(id).bind(serde_json::to_string(&plan)?)
             .bind(format!("folder-restore:{}", plan.operation_id)).execute(&mut *tx).await?;
@@ -584,7 +584,7 @@ async fn reassociate_orphan(state: &AppState, plan: &mut Restoration) -> AppResu
             }
             sqlx::query(
                 "INSERT OR IGNORE INTO sync_recovery_links(recovery_id,kind,target_id)
-                 SELECT id,'conflict',? FROM sync_recovery WHERE kind='operation' AND target_id=?",
+                 SELECT id,'conflict',$1 FROM sync_recovery WHERE kind='operation' AND target_id=$2",
             )
             .bind(id)
             .bind(&plan.operation_id)
@@ -592,8 +592,8 @@ async fn reassociate_orphan(state: &AppState, plan: &mut Restoration) -> AppResu
             .await?;
             sqlx::query(
                 "UPDATE sync_recovery SET state='needs_decision',code='choose_version',
-                 detail='Review the existing restoration conflict in ISM',updated_at=?
-                 WHERE kind='operation' AND target_id=? AND state!='fixed'",
+                 detail='Review the existing restoration conflict in ISM',updated_at=$1
+                 WHERE kind='operation' AND target_id=$2 AND state!='fixed'",
             )
             .bind(crate::db::now())
             .bind(&plan.operation_id)
@@ -614,7 +614,7 @@ async fn reassociate_orphan(state: &AppState, plan: &mut Restoration) -> AppResu
 
 async fn bound_share(state: &AppState, plan: &Restoration) -> AppResult<Share> {
     let (principal, request): (String, String) =
-        sqlx::query_as("SELECT principal,request_json FROM operations WHERE id=?")
+        sqlx::query_as("SELECT principal,request_json FROM operations WHERE id=$1")
             .bind(&plan.operation_id)
             .fetch_one(&state.db)
             .await?;
@@ -685,7 +685,7 @@ pub(crate) async fn verified_restore_upload(
         .ok_or_else(|| unverified("folder restoration manifest is missing"))?;
     let share = bound_share(state, &plan).await?;
     let (principal, raw, status): (String, String, String) =
-        sqlx::query_as("SELECT principal,request_json,status FROM uploads WHERE id=?")
+        sqlx::query_as("SELECT principal,request_json,status FROM uploads WHERE id=$1")
             .bind(upload_id)
             .fetch_one(&state.db)
             .await?;
@@ -777,7 +777,7 @@ pub(in crate::peers) async fn transfer_parent(
     type R = (String, String, String, String, String, i64);
     let r: Option<R> = sqlx::query_as(
         "SELECT restore_parent_operation_id,peer_id,share_id,rel_path,sha256,size
-         FROM transfers WHERE id=? AND restore_parent_operation_id IS NOT NULL",
+         FROM transfers WHERE id=$1 AND restore_parent_operation_id IS NOT NULL",
     )
     .bind(transfer_id)
     .fetch_optional(&state.db)
@@ -815,7 +815,7 @@ pub(in crate::peers) async fn restore_missing_folder(
     type R = (String, String, String, String, String);
     let pending: Option<R> = sqlx::query_as(
         "SELECT share_id,peer_id,from_path,to_path,vv_json FROM pending_peer_ops
-         WHERE operation_id=? AND kind='folder_move' LIMIT 1",
+         WHERE operation_id=$1 AND kind='folder_move' LIMIT 1",
     )
     .bind(operation_id)
     .fetch_optional(&state.db)
@@ -841,7 +841,7 @@ pub(in crate::peers) async fn restore_missing_folder(
         return Ok(false);
     }
     let original_request: String =
-        sqlx::query_scalar("SELECT request_json FROM operations WHERE id=?")
+        sqlx::query_scalar("SELECT request_json FROM operations WHERE id=$1")
             .bind(operation_id)
             .fetch_one(&state.db)
             .await?;
@@ -866,7 +866,7 @@ pub(in crate::peers) async fn restore_missing_folder(
     let remote = move_decisions::evidence(state, &c).await?;
     let journaled: bool = sqlx::query_scalar(
         "SELECT COALESCE(json_type(journal_json,'$.execution_steps')='array',0)
-         FROM operation_items WHERE operation_id=? AND idx=0",
+         FROM operation_items WHERE operation_id=$1 AND idx=0",
     )
     .bind(operation_id)
     .fetch_one(&state.db)
@@ -903,12 +903,12 @@ pub(in crate::peers) async fn restore_missing_folder(
             "local folder changed during evidence collection",
         ));
     }
-    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
+    let mut tx = crate::db::begin_write(&state.db, "global").await?;
     let sentinel = format!("folder-restore:{operation_id}");
     sqlx::query(
         "INSERT OR IGNORE INTO pending_peer_ops
          (operation_id,idx,share_id,kind,from_path,to_path,vv_json,peer_id)
-         VALUES (?,0,?,'folder_restore',?,?,?,?)",
+         VALUES ($1,0,$2,'folder_restore',$3,$4,$5,$6)",
     )
     .bind(&sentinel)
     .bind(&plan.share_id)
@@ -922,7 +922,7 @@ pub(in crate::peers) async fn restore_missing_folder(
     // move completion. The authoritative original operation remains the final target.
     sqlx::query(
         "INSERT OR IGNORE INTO sync_recovery_links(recovery_id,kind,target_id)
-         SELECT id,'operation',? FROM sync_recovery WHERE kind='operation' AND target_id=?",
+         SELECT id,'operation',$1 FROM sync_recovery WHERE kind='operation' AND target_id=$2",
     )
     .bind(&sentinel)
     .bind(operation_id)
@@ -945,8 +945,8 @@ pub(in crate::peers) async fn restore_missing_folder(
         )
         .await?;
         sqlx::query(
-            "UPDATE transfers SET source_rel_path=?,source_vv_json=?,restore_parent_operation_id=?
-             WHERE share_id=? AND peer_id=? AND rel_path=? AND status='queued'",
+            "UPDATE transfers SET source_rel_path=$1,source_vv_json=$2,restore_parent_operation_id=$3
+             WHERE share_id=$4 AND peer_id=$5 AND rel_path=$6 AND status='queued'",
         )
         .bind(&file.path)
         .bind(serde_json::to_string(&file.vv)?)
@@ -959,7 +959,7 @@ pub(in crate::peers) async fn restore_missing_folder(
         sqlx::query(
             "INSERT OR IGNORE INTO sync_recovery_links(recovery_id,kind,target_id)
              SELECT r.id,'transfer',t.id FROM sync_recovery r JOIN transfers t ON t.restore_parent_operation_id=r.target_id
-             WHERE r.kind='operation' AND r.target_id=?",
+             WHERE r.kind='operation' AND r.target_id=$1",
         ).bind(operation_id).execute(&mut *tx).await?;
     }
     tx.commit().await?;
@@ -968,14 +968,14 @@ pub(in crate::peers) async fn restore_missing_folder(
 }
 
 pub(in crate::peers) async fn record_upload_in(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut sqlx::PgConnection,
     operation_id: &str,
     target: &str,
     upload_id: &str,
 ) -> AppResult<()> {
     let sentinel = format!("folder-restore:{operation_id}");
     let raw: String = sqlx::query_scalar(
-        "SELECT vv_json FROM pending_peer_ops WHERE operation_id=? AND kind='folder_restore'",
+        "SELECT vv_json FROM pending_peer_ops WHERE operation_id=$1 AND kind='folder_restore'",
     )
     .bind(&sentinel)
     .fetch_one(&mut *conn)
@@ -983,7 +983,7 @@ pub(in crate::peers) async fn record_upload_in(
     let mut plan: Restoration = serde_json::from_str(&raw)?;
     plan.uploads.insert(target.into(), upload_id.into());
     sqlx::query(
-        "UPDATE pending_peer_ops SET vv_json=? WHERE operation_id=? AND kind='folder_restore'",
+        "UPDATE pending_peer_ops SET vv_json=$1 WHERE operation_id=$2 AND kind='folder_restore'",
     )
     .bind(serde_json::to_string(&plan)?)
     .bind(sentinel)
@@ -1092,13 +1092,13 @@ async fn validate_manifest_for_resume(
             ));
         }
         plan.remote = current;
-        let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = crate::db::begin_write(&state.db, "global").await?;
         for file in &plan.remote.files {
             let target = move_decisions::rebase(&file.path, &plan.remote.location, &plan.source)?;
             sqlx::query(
-                "UPDATE transfers SET source_rel_path=?,source_vv_json=?,
+                "UPDATE transfers SET source_rel_path=$1,source_vv_json=$2,
                  status=CASE WHEN status='failed' THEN 'queued' ELSE status END
-                 WHERE restore_parent_operation_id=? AND rel_path=? AND sha256=? AND size=?",
+                 WHERE restore_parent_operation_id=$3 AND rel_path=$4 AND sha256=$5 AND size=$6",
             )
             .bind(&file.path)
             .bind(serde_json::to_string(&file.vv)?)
@@ -1110,7 +1110,7 @@ async fn validate_manifest_for_resume(
             .await?;
         }
         sqlx::query(
-            "UPDATE pending_peer_ops SET vv_json=? WHERE operation_id=? AND kind='folder_restore'",
+            "UPDATE pending_peer_ops SET vv_json=$1 WHERE operation_id=$2 AND kind='folder_restore'",
         )
         .bind(serde_json::to_string(&plan)?)
         .bind(format!("folder-restore:{operation_id}"))
@@ -1126,7 +1126,7 @@ async fn process_one(state: &AppState, plan: &Restoration) -> AppResult<()> {
     reassociate_orphan(state, &mut latest).await?;
     let plan = &latest;
     let completed: bool =
-        sqlx::query_scalar("SELECT status='completed' FROM operations WHERE id=?")
+        sqlx::query_scalar("SELECT status='completed' FROM operations WHERE id=$1")
             .bind(&plan.operation_id)
             .fetch_one(&state.db)
             .await?;
@@ -1136,7 +1136,7 @@ async fn process_one(state: &AppState, plan: &Restoration) -> AppResult<()> {
         let plan = &verified_plan;
         let share = bound_share(state, plan).await?;
         let pending: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM transfers WHERE restore_parent_operation_id=?)",
+            "SELECT EXISTS(SELECT 1 FROM transfers WHERE restore_parent_operation_id=$1)",
         )
         .bind(&plan.operation_id)
         .fetch_one(&state.db)
@@ -1233,11 +1233,11 @@ async fn cleanup_finished_plan(
 ) -> AppResult<()> {
     let sentinel = format!("folder-restore:{operation_id}");
     let _guard = state.replication_operation_lock.lock().await;
-    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
+    let mut tx = crate::db::begin_write(&state.db, "global").await?;
     let raw: Option<String> = sqlx::query_scalar(
         "SELECT p.vv_json FROM pending_peer_ops p
          LEFT JOIN conflicts c ON c.id=p.conflict_id
-         WHERE p.operation_id=? AND p.kind='folder_restore'
+         WHERE p.operation_id=$1 AND p.kind='folder_restore'
          AND ((p.conflict_id IS NULL AND NOT EXISTS(
              SELECT 1 FROM conflicts other
              WHERE other.share_id=p.share_id AND other.rel_path=p.to_path
@@ -1253,11 +1253,11 @@ async fn cleanup_finished_plan(
     if serde_json::to_string(&current)? != finished_plan {
         return Ok(());
     }
-    sqlx::query("DELETE FROM sync_recovery_links WHERE kind='operation' AND target_id=?")
+    sqlx::query("DELETE FROM sync_recovery_links WHERE kind='operation' AND target_id=$1")
         .bind(&sentinel)
         .execute(&mut *tx)
         .await?;
-    sqlx::query("DELETE FROM pending_peer_ops WHERE operation_id=? AND kind='folder_restore'")
+    sqlx::query("DELETE FROM pending_peer_ops WHERE operation_id=$1 AND kind='folder_restore'")
         .bind(&sentinel)
         .execute(&mut *tx)
         .await?;
@@ -1286,7 +1286,7 @@ async fn finish_generation(
         .conflict_id
         .clone()
         .ok_or_else(|| unverified("approved generation has no conflict"))?;
-    let status: String = sqlx::query_scalar("SELECT status FROM conflicts WHERE id=?")
+    let status: String = sqlx::query_scalar("SELECT status FROM conflicts WHERE id=$1")
         .bind(&conflict_id)
         .fetch_one(&state.db)
         .await?;
@@ -1354,13 +1354,13 @@ async fn finish_generation(
     let root = files::root(&state.db, &share.root_id).await?;
     root.ensure_available()?;
     if let Some(child) = generation.children.last() {
-        let child_status: String = sqlx::query_scalar("SELECT status FROM conflicts WHERE id=?")
+        let child_status: String = sqlx::query_scalar("SELECT status FROM conflicts WHERE id=$1")
             .bind(child)
             .fetch_one(&state.db)
             .await?;
         if child_status != "resolved" {
             let resolution: Option<String> =
-                sqlx::query_scalar("SELECT resolution FROM conflicts WHERE id=?")
+                sqlx::query_scalar("SELECT resolution FROM conflicts WHERE id=$1")
                     .bind(child)
                     .fetch_one(&state.db)
                     .await?;
@@ -1444,7 +1444,7 @@ async fn create_file_child(
         modified_at: None,
     };
     let active: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM conflicts WHERE share_id=? AND rel_path=? AND status IN ('open','resolving'))",
+        "SELECT EXISTS(SELECT 1 FROM conflicts WHERE share_id=$1 AND rel_path=$2 AND status IN ('open','resolving'))",
     ).bind(&share.id).bind(&remote.path).fetch_one(&state.db).await?;
     if active {
         return Err(unverified("another file conflict must be resolved first"));
@@ -1455,10 +1455,10 @@ async fn create_file_child(
         .ok_or_else(|| unverified("approved generation disappeared"))?;
     generation.goals.insert(remote.path.clone(), goal);
     generation.children.push(child.clone());
-    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
+    let mut tx = crate::db::begin_write(&state.db, "global").await?;
     sqlx::query(
         "INSERT INTO conflicts(id,share_id,rel_path,kind,detail,local_json,remote_json,remote_vv_json,peer_id,status,resolution,created_at)
-         VALUES(?,?,?,'content','Explicit approved folder restoration generation',?,?,?,?,'open',?,?)",
+         VALUES($1,$2,$3,'content','Explicit approved folder restoration generation',$4,$5,$6,$7,'open',$8,$9)",
     )
     .bind(&child).bind(&share.id).bind(&remote.path)
     .bind(serde_json::to_string(&local_side)?).bind(serde_json::to_string(&remote_side)?)
@@ -1471,7 +1471,7 @@ async fn create_file_child(
     })
     .bind(crate::db::now()).execute(&mut *tx).await?;
     sqlx::query(
-        "UPDATE pending_peer_ops SET vv_json=? WHERE operation_id=? AND kind='folder_restore'",
+        "UPDATE pending_peer_ops SET vv_json=$1 WHERE operation_id=$2 AND kind='folder_restore'",
     )
     .bind(serde_json::to_string(&plan)?)
     .bind(format!("folder-restore:{}", plan.operation_id))
@@ -1479,7 +1479,7 @@ async fn create_file_child(
     .await?;
     sqlx::query(
         "INSERT OR IGNORE INTO sync_recovery_links(recovery_id,kind,target_id)
-         SELECT id,'conflict',? FROM sync_recovery WHERE kind='operation' AND target_id=?",
+         SELECT id,'conflict',$1 FROM sync_recovery WHERE kind='operation' AND target_id=$2",
     )
     .bind(&child)
     .bind(&plan.operation_id)
@@ -1499,7 +1499,7 @@ async fn finish_parent(state: &AppState, plan: &Restoration, id: &str) -> AppRes
     if serde_json::to_value(current)? != serde_json::to_value(plan)? {
         return Ok(false);
     }
-    let status: String = sqlx::query_scalar("SELECT status FROM conflicts WHERE id=?")
+    let status: String = sqlx::query_scalar("SELECT status FROM conflicts WHERE id=$1")
         .bind(id)
         .fetch_one(&state.db)
         .await?;
@@ -1507,7 +1507,7 @@ async fn finish_parent(state: &AppState, plan: &Restoration, id: &str) -> AppRes
         return Ok(true);
     }
     let updated = sqlx::query(
-        "UPDATE conflicts SET status='resolved',resolved_at=? WHERE id=? AND status='resolving'",
+        "UPDATE conflicts SET status='resolved',resolved_at=$1 WHERE id=$2 AND status='resolving'",
     )
     .bind(crate::db::now())
     .bind(id)
@@ -1531,7 +1531,7 @@ async fn plan_is_current_resolving(state: &AppState, plan: &Restoration) -> AppR
         return Ok(false);
     };
     Ok(sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM conflicts WHERE id=? AND status='resolving')",
+        "SELECT EXISTS(SELECT 1 FROM conflicts WHERE id=$1 AND status='resolving')",
     )
     .bind(id)
     .fetch_one(&state.db)
@@ -1635,7 +1635,7 @@ async fn finish_tree_generation(
         .ok_or_else(|| unverified("approved generation has no conflict"))?;
     let child = generation.children.first().cloned();
     if let Some(child) = child {
-        let status: String = sqlx::query_scalar("SELECT status FROM conflicts WHERE id=?")
+        let status: String = sqlx::query_scalar("SELECT status FROM conflicts WHERE id=$1")
             .bind(&child)
             .fetch_one(&state.db)
             .await?;
@@ -1646,7 +1646,7 @@ async fn finish_tree_generation(
             return Ok(false);
         }
         let refreshed: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM pending_peer_ops WHERE kind='move_decision_open' AND conflict_id=?)",
+            "SELECT EXISTS(SELECT 1 FROM pending_peer_ops WHERE kind='move_decision_open' AND conflict_id=$1)",
         )
         .bind(&child)
         .fetch_one(&state.db)
@@ -1749,10 +1749,10 @@ async fn finish_tree_generation(
         .ok_or_else(|| unverified("approved generation disappeared"))?
         .children
         .push(child.clone());
-    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
+    let mut tx = crate::db::begin_write(&state.db, "global").await?;
     sqlx::query(
         "INSERT INTO conflicts(id,share_id,rel_path,kind,detail,local_json,remote_json,remote_vv_json,peer_id,status,resolution,created_at,remote_from)
-         VALUES(?,?,?,'folder_move','Approved folder restoration tree choice',?,?,?,?,'open',?,?,?)",
+         VALUES($1,$2,$3,'folder_move','Approved folder restoration tree choice',$4,$5,$6,$7,'open',$8,$9,$10)",
     )
     .bind(&child)
     .bind(&share.id)
@@ -1767,7 +1767,7 @@ async fn finish_tree_generation(
     .execute(&mut *tx)
     .await?;
     sqlx::query(
-        "UPDATE pending_peer_ops SET vv_json=? WHERE operation_id=? AND kind='folder_restore'",
+        "UPDATE pending_peer_ops SET vv_json=$1 WHERE operation_id=$2 AND kind='folder_restore'",
     )
     .bind(serde_json::to_string(&plan)?)
     .bind(format!("folder-restore:{}", plan.operation_id))
@@ -1775,7 +1775,7 @@ async fn finish_tree_generation(
     .await?;
     sqlx::query(
         "INSERT OR IGNORE INTO sync_recovery_links(recovery_id,kind,target_id)
-         SELECT id,'conflict',? FROM sync_recovery WHERE kind='operation' AND target_id=?",
+         SELECT id,'conflict',$1 FROM sync_recovery WHERE kind='operation' AND target_id=$2",
     )
     .bind(&child)
     .bind(&plan.operation_id)
@@ -1805,7 +1805,7 @@ async fn reviewed_local_tree_is_current(
         .as_deref()
         .ok_or_else(|| unverified("approved generation has no conflict"))?;
     let active: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM conflicts WHERE id=? AND status IN ('resolving','resolved'))",
+        "SELECT EXISTS(SELECT 1 FROM conflicts WHERE id=$1 AND status IN ('resolving','resolved'))",
     )
     .bind(parent)
     .fetch_one(&state.db)
@@ -1841,12 +1841,12 @@ async fn discard_unstarted_tree_child(
     plan: &mut Restoration,
     child: &str,
 ) -> AppResult<()> {
-    let status: String = sqlx::query_scalar("SELECT status FROM conflicts WHERE id=?")
+    let status: String = sqlx::query_scalar("SELECT status FROM conflicts WHERE id=$1")
         .bind(child)
         .fetch_one(&state.db)
         .await?;
     let pending: bool =
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pending_peer_ops WHERE conflict_id=?)")
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pending_peer_ops WHERE conflict_id=$1)")
             .bind(child)
             .fetch_one(&state.db)
             .await?;
@@ -1858,17 +1858,17 @@ async fn discard_unstarted_tree_child(
         return Err(unverified("tree changed during its managed decision"));
     }
     generation.children.retain(|id| id != child);
-    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
-    sqlx::query("DELETE FROM sync_recovery_links WHERE kind='conflict' AND target_id=?")
+    let mut tx = crate::db::begin_write(&state.db, "global").await?;
+    sqlx::query("DELETE FROM sync_recovery_links WHERE kind='conflict' AND target_id=$1")
         .bind(child)
         .execute(&mut *tx)
         .await?;
-    sqlx::query("DELETE FROM conflicts WHERE id=? AND status='open'")
+    sqlx::query("DELETE FROM conflicts WHERE id=$1 AND status='open'")
         .bind(child)
         .execute(&mut *tx)
         .await?;
     sqlx::query(
-        "UPDATE pending_peer_ops SET vv_json=? WHERE operation_id=? AND kind='folder_restore'",
+        "UPDATE pending_peer_ops SET vv_json=$1 WHERE operation_id=$2 AND kind='folder_restore'",
     )
     .bind(serde_json::to_string(plan)?)
     .bind(format!("folder-restore:{}", plan.operation_id))
@@ -1880,7 +1880,7 @@ async fn discard_unstarted_tree_child(
 
 pub(super) async fn footprints(state: &AppState, share: &Share) -> AppResult<Vec<String>> {
     let paths: Vec<(String, String)> = sqlx::query_as(
-        "SELECT from_path,to_path FROM pending_peer_ops WHERE kind='folder_restore' AND share_id=?",
+        "SELECT from_path,to_path FROM pending_peer_ops WHERE kind='folder_restore' AND share_id=$1",
     )
     .bind(&share.id)
     .fetch_all(&state.db)
@@ -1896,7 +1896,7 @@ pub(super) async fn version_context(
     id: &str,
 ) -> AppResult<peers::versions::Context> {
     let raw: String = sqlx::query_scalar(
-        "SELECT vv_json FROM pending_peer_ops WHERE kind='folder_restore' AND conflict_id=?",
+        "SELECT vv_json FROM pending_peer_ops WHERE kind='folder_restore' AND conflict_id=$1",
     )
     .bind(id)
     .fetch_one(&state.db)

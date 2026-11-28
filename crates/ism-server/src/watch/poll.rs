@@ -158,10 +158,10 @@ pub async fn load(state: &AppState, root_id: &str, scope: Option<&str>) -> AppRe
     let (exact, lo, hi) = scope_bounds(scope);
     let rows: Vec<(String, i64, i64, Option<i64>)> = sqlx::query_as(
         "SELECT rel_path, size, mtime_ns, inode FROM watch_snapshot
-         WHERE root_id = ? AND rel_path = ?
+         WHERE root_id = $1 AND rel_path = $2
          UNION ALL
          SELECT rel_path, size, mtime_ns, inode FROM watch_snapshot
-         WHERE root_id = ? AND rel_path >= ? AND rel_path < ? AND rel_path != ?",
+         WHERE root_id = $3 AND rel_path >= $4 AND rel_path < $5 AND rel_path != $6",
     )
     .bind(root_id)
     .bind(exact)
@@ -193,12 +193,12 @@ pub async fn store(
     new: &Tree,
     changes: &[Change],
 ) -> AppResult<()> {
-    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
+    let mut tx = crate::db::begin_write(&state.db, "global").await?;
     for c in changes {
         match new.get(&c.rel) {
             Some(e) => {
                 sqlx::query(
-                    "INSERT INTO watch_snapshot (root_id, rel_path, size, mtime_ns, inode) VALUES (?, ?, ?, ?, ?)
+                    "INSERT INTO watch_snapshot (root_id, rel_path, size, mtime_ns, inode) VALUES ($1, $2, $3, $4, $5)
                      ON CONFLICT(root_id, rel_path) DO UPDATE SET size = excluded.size,
                        mtime_ns = excluded.mtime_ns, inode = excluded.inode",
                 )
@@ -211,7 +211,7 @@ pub async fn store(
                 .await?;
             }
             None => {
-                sqlx::query("DELETE FROM watch_snapshot WHERE root_id = ? AND rel_path = ?")
+                sqlx::query("DELETE FROM watch_snapshot WHERE root_id = $1 AND rel_path = $2")
                     .bind(root_id)
                     .bind(&c.rel)
                     .execute(&mut *tx)

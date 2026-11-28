@@ -52,7 +52,7 @@ impl Footprint {
 
 async fn footprint(state: &AppState, id: &str) -> Footprint {
     let raw: Result<String, _> =
-        sqlx::query_scalar("SELECT request_json FROM operations WHERE id = ?")
+        sqlx::query_scalar("SELECT request_json FROM operations WHERE id = $1")
             .bind(id)
             .fetch_one(&state.db)
             .await;
@@ -117,7 +117,7 @@ pub async fn run(state: AppState) {
 async fn dispatch(state: &AppState, running: &std::sync::Arc<Running>) {
     let queued: Vec<(String, String)> = match sqlx::query_as(
         "SELECT id, source FROM operations WHERE status = 'queued'
-           AND (retry_after IS NULL OR retry_after <= ?)
+           AND (retry_after IS NULL OR retry_after <= $1)
          ORDER BY CASE WHEN source = 'opm' THEN 0 ELSE 1 END, created_at, rowid LIMIT 500",
     )
     .bind(db::now())
@@ -177,13 +177,13 @@ async fn run_and_record(state: &AppState, id: &str) {
         );
         let result = async {
             let mut tx = state.db.begin().await?;
-            let updated = sqlx::query("UPDATE operations SET status = 'failed', finished_at = ? WHERE id = ? AND status IN ('queued', 'waiting_maintenance')")
+            let updated = sqlx::query("UPDATE operations SET status = 'failed', finished_at = $1 WHERE id = $2 AND status IN ('queued', 'waiting_maintenance')")
                 .bind(db::now())
                 .bind(id)
                 .execute(&mut *tx)
                 .await?;
             if updated.rows_affected() != 0 {
-                sqlx::query("UPDATE uploads SET status = 'failed' WHERE operation_id = ? AND status = 'publishing'")
+                sqlx::query("UPDATE uploads SET status = 'failed' WHERE operation_id = $1 AND status = 'publishing'")
                     .bind(id)
                     .execute(&mut *tx)
                     .await?;
@@ -222,7 +222,7 @@ async fn settle_abandoned_operations_except(
         if status == "waiting_maintenance" {
             // It never started changing files.
             sqlx::query(
-                "UPDATE operations SET status = 'queued' WHERE id = ? AND status = 'waiting_maintenance'",
+                "UPDATE operations SET status = 'queued' WHERE id = $1 AND status = 'waiting_maintenance'",
             )
             .bind(&id)
             .execute(&state.db)
@@ -232,7 +232,7 @@ async fn settle_abandoned_operations_except(
         }
         let servers: Vec<String> = serde_json::from_str(&admitted).unwrap_or_default();
         let finished: bool = sqlx::query_scalar(
-            "SELECT COALESCE(count(*) > 0 AND SUM(status != 'done') = 0, 0) FROM operation_items WHERE operation_id = ?",
+            "SELECT COALESCE(count(*) > 0 AND SUM(status != 'done') = 0, 0) FROM operation_items WHERE operation_id = $1",
         )
         .bind(&id)
         .fetch_one(&state.db)
@@ -241,7 +241,7 @@ async fn settle_abandoned_operations_except(
             tracing::warn!(operation = %id, "completed an operation whose final status was never saved");
             set_status(state, &id, OperationStatus::Completed).await?;
         } else {
-            sqlx::query("UPDATE operation_items SET status = 'recovery_required' WHERE operation_id = ? AND status = 'running'")
+            sqlx::query("UPDATE operation_items SET status = 'recovery_required' WHERE operation_id = $1 AND status = 'running'")
                 .bind(&id)
                 .execute(&state.db)
                 .await?;
@@ -280,7 +280,7 @@ pub async fn principal_from_key(state: &AppState, key: &str) -> AppResult<Princi
     }
     if let Some(token_id) = key.strip_prefix("token:") {
         let row: Option<(String, String, String)> = sqlx::query_as(
-            "SELECT kind, roots_json, actions_json FROM client_tokens WHERE id = ? AND revoked_at IS NULL",
+            "SELECT kind, roots_json, actions_json FROM client_tokens WHERE id = $1 AND revoked_at IS NULL",
         )
         .bind(token_id)
         .fetch_optional(&state.db)
@@ -306,7 +306,7 @@ async fn set_status(state: &AppState, id: &str, status: OperationStatus) -> AppR
     let finished = status.is_terminal().then(db::now);
     let mut tx = state.db.begin().await?;
     sqlx::query(
-        "UPDATE operations SET status = ?, finished_at = COALESCE(?, finished_at) WHERE id = ?",
+        "UPDATE operations SET status = $1, finished_at = COALESCE($2, finished_at) WHERE id = $3",
     )
     .bind(status.as_str())
     .bind(finished)
@@ -321,7 +321,7 @@ async fn set_status(state: &AppState, id: &str, status: OperationStatus) -> AppR
             | OperationStatus::RecoveryRequired
     ) {
         sqlx::query(
-            "UPDATE uploads SET status = 'failed' WHERE operation_id = ? AND status = 'publishing'",
+            "UPDATE uploads SET status = 'failed' WHERE operation_id = $1 AND status = 'publishing'",
         )
         .bind(id)
         .execute(&mut *tx)
@@ -355,8 +355,8 @@ async fn set_item(
     result: Option<&serde_json::Value>,
 ) -> AppResult<()> {
     sqlx::query(
-        "UPDATE operation_items SET status = ?, error_code = ?, error_message = ?, result_json = COALESCE(?, result_json)
-         WHERE operation_id = ? AND idx = ?",
+        "UPDATE operation_items SET status = $1, error_code = $2, error_message = $3, result_json = COALESCE($4, result_json)
+         WHERE operation_id = $5 AND idx = $6",
     )
     .bind(status.as_str())
     .bind(error.map(|e| e.0))
@@ -379,13 +379,13 @@ async fn set_item(
 /// Puts an operation that has changed nothing back in the queue to try again later. Other
 /// operations keep running meanwhile.
 async fn defer_operation(state: &AppState, id: &str, reason: &str) -> AppResult<()> {
-    let deferrals: i64 = sqlx::query_scalar("SELECT deferrals FROM operations WHERE id = ?")
+    let deferrals: i64 = sqlx::query_scalar("SELECT deferrals FROM operations WHERE id = $1")
         .bind(id)
         .fetch_one(&state.db)
         .await?;
     let wait = std::time::Duration::from_secs((15u64 << deferrals.clamp(0, 5)).min(480));
     let retry_after = db::ts(chrono::Utc::now() + wait);
-    sqlx::query("UPDATE operations SET status = 'queued', retry_after = ?, deferrals = deferrals + 1 WHERE id = ? AND status = 'waiting_maintenance'")
+    sqlx::query("UPDATE operations SET status = 'queued', retry_after = $1, deferrals = deferrals + 1 WHERE id = $2 AND status = 'waiting_maintenance'")
         .bind(&retry_after)
         .bind(id)
         .execute(&state.db)
@@ -404,7 +404,7 @@ async fn defer_operation(state: &AppState, id: &str, reason: &str) -> AppResult<
 pub async fn run_operation(state: &AppState, id: &str) -> AppResult<()> {
     let admitted_exclusively = state.replication_operation_lock.lock_operation(id).await;
     let claimed = sqlx::query(
-        "UPDATE operations SET status = 'waiting_maintenance' WHERE id = ? AND status = 'queued'",
+        "UPDATE operations SET status = 'waiting_maintenance' WHERE id = $1 AND status = 'queued'",
     )
     .bind(id)
     .execute(&state.db)
@@ -422,7 +422,7 @@ pub async fn run_operation(state: &AppState, id: &str) -> AppResult<()> {
         operation_id: id.to_owned(),
     });
     let (request_json, principal_key): (String, String) =
-        sqlx::query_as("SELECT request_json, principal FROM operations WHERE id = ?")
+        sqlx::query_as("SELECT request_json, principal FROM operations WHERE id = $1")
             .bind(id)
             .fetch_one(&state.db)
             .await?;
@@ -431,7 +431,7 @@ pub async fn run_operation(state: &AppState, id: &str) -> AppResult<()> {
     let allow_owner_transfer = request["allow_owner_transfer"].as_bool().unwrap_or(false);
     let actions: Vec<OperationAction> = {
         let raw: Vec<String> = sqlx::query_scalar(
-            "SELECT action_json FROM operation_items WHERE operation_id = ? ORDER BY idx",
+            "SELECT action_json FROM operation_items WHERE operation_id = $1 ORDER BY idx",
         )
         .bind(id)
         .fetch_all(&state.db)
@@ -442,7 +442,7 @@ pub async fn run_operation(state: &AppState, id: &str) -> AppResult<()> {
     };
     // Items refused at submission (`allow_partial`) stay failed and are not run.
     let rejected: Vec<i64> = sqlx::query_scalar(
-        "SELECT idx FROM operation_items WHERE operation_id = ? AND status = 'failed'",
+        "SELECT idx FROM operation_items WHERE operation_id = $1 AND status = 'failed'",
     )
     .bind(id)
     .fetch_all(&state.db)
@@ -460,7 +460,7 @@ pub async fn run_operation(state: &AppState, id: &str) -> AppResult<()> {
     // plans. Other operations retain their existing queue-scan admission policy.
     let sync_managed = matches!(principal, Principal::Peer { .. })
         || sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS(SELECT 1 FROM pending_peer_ops WHERE operation_id=?)",
+            "SELECT EXISTS(SELECT 1 FROM pending_peer_ops WHERE operation_id=$1)",
         )
         .bind(id)
         .fetch_one(&state.db)
@@ -514,7 +514,7 @@ pub async fn run_operation(state: &AppState, id: &str) -> AppResult<()> {
         admitted.push(server.clone());
     }
     registration.begin_mutating().await;
-    sqlx::query("UPDATE operations SET status = 'running', started_at = ?, admitted_server_ids_json = ? WHERE id = ?")
+    sqlx::query("UPDATE operations SET status = 'running', started_at = $1, admitted_server_ids_json = $2 WHERE id = $3")
         .bind(db::now())
         .bind(serde_json::to_string(&admitted)?)
         .bind(id)
@@ -534,13 +534,13 @@ pub async fn run_operation(state: &AppState, id: &str) -> AppResult<()> {
             continue;
         }
         let cancel: i64 =
-            sqlx::query_scalar("SELECT cancel_requested FROM operations WHERE id = ?")
+            sqlx::query_scalar("SELECT cancel_requested FROM operations WHERE id = $1")
                 .bind(id)
                 .fetch_one(&state.db)
                 .await?;
         if cancel != 0 {
             cancelled = true;
-            sqlx::query("UPDATE operation_items SET status = 'skipped' WHERE operation_id = ? AND status = 'pending'")
+            sqlx::query("UPDATE operation_items SET status = 'skipped' WHERE operation_id = $1 AND status = 'pending'")
                 .bind(id)
                 .execute(&state.db)
                 .await?;
@@ -585,7 +585,7 @@ pub async fn run_operation(state: &AppState, id: &str) -> AppResult<()> {
                 break;
             }
             admitted.push(server_id);
-            sqlx::query("UPDATE operations SET admitted_server_ids_json = ? WHERE id = ?")
+            sqlx::query("UPDATE operations SET admitted_server_ids_json = $1 WHERE id = $2")
                 .bind(serde_json::to_string(&admitted)?)
                 .bind(id)
                 .execute(&state.db)
@@ -662,7 +662,7 @@ pub async fn run_operation(state: &AppState, id: &str) -> AppResult<()> {
         tracing::error!(operation = %id, "peer bookkeeping failed: {}", error.message());
         let message = "filesystem changes may have completed, but peer bookkeeping failed; reconcile replica state and events before resolving recovery";
         let index: Option<i64> = sqlx::query_scalar(
-            "SELECT idx FROM operation_items WHERE operation_id = ? AND status != 'pending' ORDER BY CASE status WHEN 'done' THEN 0 ELSE 1 END, idx DESC LIMIT 1",
+            "SELECT idx FROM operation_items WHERE operation_id = $1 AND status != 'pending' ORDER BY CASE status WHEN 'done' THEN 0 ELSE 1 END, idx DESC LIMIT 1",
         )
         .bind(id)
         .fetch_optional(&state.db)
@@ -765,7 +765,7 @@ pub(crate) fn parse_action(raw: &str) -> AppResult<OperationAction> {
 }
 
 async fn fail_all(state: &AppState, id: &str, code: &str, message: &str) -> AppResult<()> {
-    let items: Vec<i64> = sqlx::query_scalar("UPDATE operation_items SET status = 'failed', error_code = ?, error_message = ? WHERE operation_id = ? AND status IN ('pending', 'running') RETURNING idx")
+    let items: Vec<i64> = sqlx::query_scalar("UPDATE operation_items SET status = 'failed', error_code = $1, error_message = $2 WHERE operation_id = $3 AND status IN ('pending', 'running') RETURNING idx")
         .bind(code)
         .bind(message)
         .bind(id)
@@ -839,11 +839,11 @@ async fn journal(state: &AppState, id: &str, index: i64, plan: &Plan) -> AppResu
         .map(|d| format!("{d:?}"))
         .collect();
     sqlx::query(
-        "UPDATE operation_items SET journal_json = json_patch(?,json_object(
+        "UPDATE operation_items SET journal_json = json_patch($1,json_object(
             'folder_restore_manifest',json(json_extract(journal_json,'$.folder_restore_manifest')),
             'folder_prerequisites',json(json_extract(journal_json,'$.folder_prerequisites')),
             'recovery_execution',json(json_extract(journal_json,'$.recovery_execution'))))
-         WHERE operation_id = ? AND idx = ?",
+         WHERE operation_id = $2 AND idx = $3",
     )
     .bind(
         json!({
@@ -879,7 +879,7 @@ async fn journal(state: &AppState, id: &str, index: i64, plan: &Plan) -> AppResu
             })
             .collect(),
     };
-    sqlx::query("UPDATE operation_items SET progress_json = ? WHERE operation_id = ? AND idx = ?")
+    sqlx::query("UPDATE operation_items SET progress_json = $1 WHERE operation_id = $2 AND idx = $3")
         .bind(serde_json::to_string(&progress)?)
         .bind(id)
         .bind(index)
@@ -908,7 +908,7 @@ async fn recover_bookkeeping_locked(state: &AppState, id: &str) -> AppResult<boo
     type RecoveryItem = (i64, String, String, Option<String>, Option<String>);
     let rows: Vec<RecoveryItem> = sqlx::query_as(
         "SELECT idx,action_json,status,journal_json,progress_json FROM operation_items
-         WHERE operation_id=? ORDER BY idx",
+         WHERE operation_id=$1 ORDER BY idx",
     )
     .bind(id)
     .fetch_all(&state.db)
@@ -1110,17 +1110,17 @@ async fn recover_bookkeeping_locked(state: &AppState, id: &str) -> AppResult<boo
     }
     verify_recovery_completion(state, id).await?;
     // Replays are idempotent at the peer-bookkeeping transaction boundary.
-    sqlx::query("UPDATE operation_items SET status='done' WHERE operation_id=? AND status='recovery_required'")
+    sqlx::query("UPDATE operation_items SET status='done' WHERE operation_id=$1 AND status='recovery_required'")
         .bind(id).execute(&state.db).await?;
     if let Err(e) = crate::peers::operation_finished(state, id, &changes).await {
-        sqlx::query("UPDATE operation_items SET status='recovery_required' WHERE operation_id=? AND error_code='peer_bookkeeping_failed'")
+        sqlx::query("UPDATE operation_items SET status='recovery_required' WHERE operation_id=$1 AND error_code='peer_bookkeeping_failed'")
             .bind(id).execute(&state.db).await?;
         return Err(e);
     }
     verify_recovery_completion(state, id).await?;
     crate::maintenance::resolve_operation_recovery(state, id).await?;
     sqlx::query(
-        "UPDATE operation_items SET error_code=NULL,error_message=NULL WHERE operation_id=?",
+        "UPDATE operation_items SET error_code=NULL,error_message=NULL WHERE operation_id=$1",
     )
     .bind(id)
     .execute(&state.db)
@@ -1206,7 +1206,7 @@ fn recovery_changed(message: &str) -> AppError {
 
 async fn verify_recovery_completion(state: &AppState, id: &str) -> AppResult<()> {
     let items: Vec<(i64, String, String, String)> = sqlx::query_as(
-        "SELECT idx,action_json,journal_json,progress_json FROM operation_items WHERE operation_id=?",
+        "SELECT idx,action_json,journal_json,progress_json FROM operation_items WHERE operation_id=$1",
     )
     .bind(id)
     .fetch_all(&state.db)
@@ -1376,7 +1376,7 @@ async fn folder_parent(
             "folder continuation has no peer principal",
         ));
     };
-    let known_peer: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM peers WHERE id=?)")
+    let known_peer: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM peers WHERE id=$1)")
         .bind(peer_id)
         .fetch_one(&state.db)
         .await?;
@@ -1384,7 +1384,7 @@ async fn folder_parent(
         return Err(recovery_changed("folder continuation peer is unavailable"));
     }
     let action: String = sqlx::query_scalar(
-        "SELECT action_json FROM operation_items WHERE operation_id=? AND idx=0",
+        "SELECT action_json FROM operation_items WHERE operation_id=$1 AND idx=0",
     )
     .bind(id)
     .fetch_one(&state.db)
@@ -1403,7 +1403,7 @@ async fn folder_parent(
         ));
     }
     let raw: Option<String> = sqlx::query_scalar(
-        "SELECT journal_json FROM operation_items WHERE operation_id=? AND idx=0",
+        "SELECT journal_json FROM operation_items WHERE operation_id=$1 AND idx=0",
     )
     .bind(id)
     .fetch_one(&state.db)
@@ -1533,8 +1533,8 @@ async fn freeze_folder_restore(state: &AppState, id: &str) -> AppResult<FrozenFo
         }
     } else {
         sqlx::query(
-            "UPDATE operation_items SET journal_json=json_set(COALESCE(journal_json,'{}'),'$.folder_restore_manifest',json(?))
-             WHERE operation_id=? AND idx=0",
+            "UPDATE operation_items SET journal_json=json_set(COALESCE(journal_json,'{}'),'$.folder_restore_manifest',json($1))
+             WHERE operation_id=$2 AND idx=0",
         ).bind(serde_json::to_string(&frozen)?).bind(id).execute(&state.db).await?;
     }
     Ok(frozen)
@@ -1544,7 +1544,7 @@ async fn prepare_folder_recovery(state: &AppState, id: &str, root: &files::Root)
     let (_, _, status, _) = folder_parent(state, id).await?;
     if status == OperationStatus::Failed {
         let admitted: String =
-            sqlx::query_scalar("SELECT admitted_server_ids_json FROM operations WHERE id=?")
+            sqlx::query_scalar("SELECT admitted_server_ids_json FROM operations WHERE id=$1")
                 .bind(id)
                 .fetch_one(&state.db)
                 .await?;
@@ -1557,10 +1557,10 @@ async fn prepare_folder_recovery(state: &AppState, id: &str, root: &files::Root)
         let mut tx = state.db.begin().await?;
         sqlx::query(
             "UPDATE operations SET status='recovery_required',recovery_resolved=0,admitted_server_ids_json='[]'
-             WHERE id=? AND status='failed'",
+             WHERE id=$1 AND status='failed'",
         ).bind(id).execute(&mut *tx).await?;
         sqlx::query(
-            "UPDATE operation_items SET status='recovery_required' WHERE operation_id=? AND idx=0",
+            "UPDATE operation_items SET status='recovery_required' WHERE operation_id=$1 AND idx=0",
         )
         .bind(id)
         .execute(&mut *tx)
@@ -1605,7 +1605,7 @@ async fn recorded_folder_prerequisite(
         ));
     }
     let (request, owner, status, operation): (String, String, String, Option<String>) =
-        sqlx::query_as("SELECT request_json,principal,status,operation_id FROM uploads WHERE id=?")
+        sqlx::query_as("SELECT request_json,principal,status,operation_id FROM uploads WHERE id=$1")
             .bind(upload_id)
             .fetch_one(&state.db)
             .await?;
@@ -1672,8 +1672,8 @@ async fn persist_folder_prerequisites(
     prerequisites: &[FolderPrerequisite],
 ) -> AppResult<()> {
     sqlx::query(
-        "UPDATE operation_items SET journal_json=json_set(journal_json,'$.folder_prerequisites',json(?))
-         WHERE operation_id=? AND idx=0",
+        "UPDATE operation_items SET journal_json=json_set(journal_json,'$.folder_prerequisites',json($1))
+         WHERE operation_id=$2 AND idx=0",
     ).bind(serde_json::to_string(prerequisites)?).bind(id).execute(&state.db).await?;
     Ok(())
 }
@@ -1698,7 +1698,7 @@ async fn verify_folder_prerequisites(
     for entry in prerequisites {
         let prerequisite = recorded_folder_prerequisite(state, id, &entry.upload_id).await?;
         let committed: bool = sqlx::query_scalar(
-            "SELECT status='committed' AND operation_id=? FROM uploads WHERE id=?",
+            "SELECT status='committed' AND operation_id=$1 FROM uploads WHERE id=$2",
         )
         .bind(id)
         .bind(&entry.upload_id)
@@ -1884,7 +1884,7 @@ async fn recover_folder_prerequisite_upload_inner(
         let request = crate::peers::admin::verified_restore_upload(state, id, upload_id).await?;
         let (target, expected, role) = folder_upload_spec(&request, &frozen)?;
         let (owner, operation, status): (String, Option<String>, String) =
-            sqlx::query_as("SELECT principal,operation_id,status FROM uploads WHERE id=?")
+            sqlx::query_as("SELECT principal,operation_id,status FROM uploads WHERE id=$1")
                 .bind(upload_id)
                 .fetch_one(&state.db)
                 .await?;
@@ -2004,12 +2004,12 @@ async fn recover_folder_prerequisite_upload_inner(
     let principal = folder_parent(state, id).await?.0.key();
     let mut tx = state.db.begin().await?;
     sqlx::query(
-        "UPDATE operation_items SET journal_json=json_set(journal_json,'$.folder_prerequisites',json(?))
-         WHERE operation_id=? AND idx=0",
+        "UPDATE operation_items SET journal_json=json_set(journal_json,'$.folder_prerequisites',json($1))
+         WHERE operation_id=$2 AND idx=0",
     ).bind(serde_json::to_string(&prerequisites)?).bind(id).execute(&mut *tx).await?;
     sqlx::query(
-        "UPDATE uploads SET status='committed',operation_id=? WHERE id=? AND principal=?
-         AND (status='receiving' AND operation_id IS NULL OR status='committed' AND operation_id=?)",
+        "UPDATE uploads SET status='committed',operation_id=$1 WHERE id=$2 AND principal=$3
+         AND (status='receiving' AND operation_id IS NULL OR status='committed' AND operation_id=$4)",
     ).bind(id).bind(upload_id).bind(principal).bind(id)
         .execute(&mut *tx).await?.rows_affected().eq(&1).then_some(())
         .ok_or_else(|| recovery_changed("prerequisite upload changed before finalization"))?;
@@ -2070,7 +2070,7 @@ async fn resume_recovered_folder_operation_inner(
     if journal.get("steps").is_some() {
         return recover_bookkeeping_locked(state, id).await;
     }
-    let request: String = sqlx::query_scalar("SELECT request_json FROM operations WHERE id=?")
+    let request: String = sqlx::query_scalar("SELECT request_json FROM operations WHERE id=$1")
         .bind(id)
         .fetch_one(&state.db)
         .await?;
@@ -2117,7 +2117,7 @@ async fn authenticated_publish(
         ));
     }
     let (principal, source, key, request, resolved): (String, String, String, String, i64) =
-        sqlx::query_as("SELECT principal,source,idempotency_key,request_json,recovery_resolved FROM operations WHERE id=?")
+        sqlx::query_as("SELECT principal,source,idempotency_key,request_json,recovery_resolved FROM operations WHERE id=$1")
             .bind(id).fetch_one(&state.db).await?;
     let peer_id = principal
         .strip_prefix("peer:")
@@ -2140,17 +2140,17 @@ async fn authenticated_publish(
             "original operation does not authenticate this publication",
         ));
     }
-    let peer_exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM peers WHERE id=?)")
+    let peer_exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM peers WHERE id=$1)")
         .bind(peer_id)
         .fetch_one(&state.db)
         .await?;
     let item_count: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM operation_items WHERE operation_id=?")
+        sqlx::query_scalar("SELECT count(*) FROM operation_items WHERE operation_id=$1")
             .bind(id)
             .fetch_one(&state.db)
             .await?;
     let uploads: Vec<(String, String, String, String)> =
-        sqlx::query_as("SELECT id,principal,request_json,status FROM uploads WHERE operation_id=?")
+        sqlx::query_as("SELECT id,principal,request_json,status FROM uploads WHERE operation_id=$1")
             .bind(id)
             .fetch_all(&state.db)
             .await?;
@@ -2272,7 +2272,7 @@ async fn authenticated_publish(
         ));
     }
     let pending: Vec<(i64, String, String, Option<String>, String)> = sqlx::query_as(
-        "SELECT idx,share_id,kind,to_path,peer_id FROM pending_peer_ops WHERE operation_id=?",
+        "SELECT idx,share_id,kind,to_path,peer_id FROM pending_peer_ops WHERE operation_id=$1",
     )
     .bind(id)
     .fetch_all(&state.db)
@@ -2316,7 +2316,7 @@ async fn authenticated_publish(
 
 async fn verify_publish_hold(state: &AppState, id: &str, root: &files::Root) -> AppResult<()> {
     let (raw, resolved): (String, i64) = sqlx::query_as(
-        "SELECT admitted_server_ids_json,recovery_resolved FROM operations WHERE id=?",
+        "SELECT admitted_server_ids_json,recovery_resolved FROM operations WHERE id=$1",
     )
     .bind(id)
     .fetch_one(&state.db)
@@ -2382,7 +2382,7 @@ async fn finalize_recovered_publish(
     }
     let mut tx = state.db.begin().await?;
     let changed = sqlx::query(
-        "UPDATE uploads SET status='committed' WHERE id=? AND operation_id=? AND principal=?
+        "UPDATE uploads SET status='committed' WHERE id=$1 AND operation_id=$2 AND principal=$3
          AND status IN ('publishing','failed','committed')",
     )
     .bind(&publication.upload_id)
@@ -2396,8 +2396,8 @@ async fn finalize_recovered_publish(
         ));
     }
     sqlx::query(
-        "UPDATE operation_items SET result_json=json_set(COALESCE(result_json,'{}'),'$.asset_id',?,'$.recovery_verified',json('true'))
-         WHERE operation_id=? AND idx=?",
+        "UPDATE operation_items SET result_json=json_set(COALESCE(result_json,'{}'),'$.asset_id',$1,'$.recovery_verified',json('true'))
+         WHERE operation_id=$2 AND idx=$3",
     ).bind(&asset).bind(id).bind(item).execute(&mut *tx).await?;
     tx.commit().await?;
     Ok(())
@@ -2423,7 +2423,7 @@ async fn verify_recovered_publish(
     }
     let asset = verified_asset_at_root(state, &publication.root, &rel, publication.role).await?;
     let previous: Option<String> = sqlx::query_scalar(
-        "SELECT json_extract(result_json,'$.asset_id') FROM operation_items WHERE operation_id=? AND idx=?",
+        "SELECT json_extract(result_json,'$.asset_id') FROM operation_items WHERE operation_id=$1 AND idx=$2",
     ).bind(id).bind(item).fetch_one(&state.db).await?;
     if previous.is_some() && previous != asset {
         return Err(recovery_changed(
@@ -2512,7 +2512,7 @@ async fn recovery_window(state: &AppState, id: &str, root: &files::Root) -> AppR
         return Ok(());
     };
     let raw: String =
-        sqlx::query_scalar("SELECT admitted_server_ids_json FROM operations WHERE id=?")
+        sqlx::query_scalar("SELECT admitted_server_ids_json FROM operations WHERE id=$1")
             .bind(id)
             .fetch_one(&state.db)
             .await?;
@@ -2553,7 +2553,7 @@ async fn recover_archive(state: &AppState, id: &str, archive: &RecoveryArchive) 
             prerequisite.staged
         } else {
             let (journal, progress): (String, String) = sqlx::query_as(
-            "SELECT journal_json,progress_json FROM operation_items WHERE operation_id=? AND idx=0",
+            "SELECT journal_json,progress_json FROM operation_items WHERE operation_id=$1 AND idx=0",
         ).bind(id).fetch_one(&state.db).await?;
             let publication = authenticated_publish(
                 state,
@@ -2698,8 +2698,8 @@ async fn retain_recovery_copy(
     archives.push(archive.clone());
     // Persist intent before moving bytes. Original action, plan and checks remain immutable.
     sqlx::query(
-        "UPDATE operation_items SET journal_json=json_set(journal_json,'$.recovery_execution',json(?))
-         WHERE operation_id=? AND idx=?",
+        "UPDATE operation_items SET journal_json=json_set(journal_json,'$.recovery_execution',json($1))
+         WHERE operation_id=$2 AND idx=$3",
     ).bind(serde_json::to_string(archives)?).bind(id).bind(item)
         .execute(&state.db).await?;
     recover_archive(state, id, &archive).await?;
@@ -2725,8 +2725,8 @@ async fn persist_recovery_archives(
     archives: &[RecoveryArchive],
 ) -> AppResult<()> {
     sqlx::query(
-        "UPDATE operation_items SET journal_json=json_set(journal_json,'$.recovery_execution',json(?))
-         WHERE operation_id=? AND idx=?",
+        "UPDATE operation_items SET journal_json=json_set(journal_json,'$.recovery_execution',json($1))
+         WHERE operation_id=$2 AND idx=$3",
     ).bind(serde_json::to_string(archives)?).bind(id).bind(item)
         .execute(&state.db).await?;
     Ok(())
@@ -3415,7 +3415,7 @@ async fn verify_db_effects(state: &AppState, server_id: &str, steps: &[DbStep]) 
 async fn step_progress(state: &AppState, id: &str, item: i64, step: usize, status: &str) {
     let result: AppResult<()> = async {
         let json: Option<String> = sqlx::query_scalar(
-            "SELECT progress_json FROM operation_items WHERE operation_id = ? AND idx = ?",
+            "SELECT progress_json FROM operation_items WHERE operation_id = $1 AND idx = $2",
         )
         .bind(id)
         .bind(item)
@@ -3430,7 +3430,7 @@ async fn step_progress(state: &AppState, id: &str, item: i64, step: usize, statu
             current.status = status.to_owned();
         }
         sqlx::query(
-            "UPDATE operation_items SET progress_json = ? WHERE operation_id = ? AND idx = ?",
+            "UPDATE operation_items SET progress_json = $1 WHERE operation_id = $2 AND idx = $3",
         )
         .bind(serde_json::to_string(&progress)?)
         .bind(id)
@@ -3498,7 +3498,7 @@ async fn plan_requires_queue_barrier(
         && server.external_library_api_capable != Some(true)
         && let Some(capable) = probe_external_library_capability(state, &server).await?
     {
-        sqlx::query("UPDATE immich_servers SET external_library_api_capable = ? WHERE id = ?")
+        sqlx::query("UPDATE immich_servers SET external_library_api_capable = $1 WHERE id = $2")
             .bind(capable as i64)
             .bind(server_id)
             .execute(&state.db)
@@ -4383,7 +4383,7 @@ async fn bookkeeping(state: &AppState, op_id: &str, plan: &Plan) -> AppResult<()
     if let Some(t) = &plan.trash_new {
         sqlx::query(
             "INSERT INTO trash (id, root_id, path, quarantine_rel, is_folder, size, trashed_at, operation_id, asset_ids_json, server_id, file_inventory_json)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
              ON CONFLICT(id) DO UPDATE SET id=excluded.id
              WHERE root_id=excluded.root_id AND path=excluded.path
                AND quarantine_rel=excluded.quarantine_rel AND is_folder=excluded.is_folder
@@ -4419,7 +4419,7 @@ async fn bookkeeping(state: &AppState, op_id: &str, plan: &Plan) -> AppResult<()
             "purged_at"
         };
         sqlx::query(sqlx::AssertSqlSafe(format!(
-            "UPDATE trash SET {column} = ? WHERE id = ?"
+            "UPDATE trash SET {column} = $1 WHERE id = $2"
         )))
         .bind(&now)
         .bind(trash_id)
@@ -4428,7 +4428,7 @@ async fn bookkeeping(state: &AppState, op_id: &str, plan: &Plan) -> AppResult<()
         if *what == "restored" {
             // Remove the now-empty quarantine folder.
             let row: Option<(String, String)> =
-                sqlx::query_as("SELECT root_id, quarantine_rel FROM trash WHERE id = ?")
+                sqlx::query_as("SELECT root_id, quarantine_rel FROM trash WHERE id = $1")
                     .bind(trash_id)
                     .fetch_optional(&state.db)
                     .await?;
@@ -4450,7 +4450,7 @@ async fn bookkeeping(state: &AppState, op_id: &str, plan: &Plan) -> AppResult<()
         }
     }
     if let Some(upload_id) = &plan.upload_done {
-        sqlx::query("UPDATE uploads SET status = 'committed' WHERE id = ?")
+        sqlx::query("UPDATE uploads SET status = 'committed' WHERE id = $1")
             .bind(upload_id)
             .execute(&state.db)
             .await?;
@@ -4486,7 +4486,7 @@ mod tests {
         )
         .await
         .unwrap();
-        sqlx::query("INSERT INTO operations(id,idempotency_key,principal,source,request_json,status,created_at) VALUES('operation','synthetic','admin','admin','{}','running',?)")
+        sqlx::query("INSERT INTO operations(id,idempotency_key,principal,source,request_json,status,created_at) VALUES('operation','synthetic','admin','admin','{}','running',$1)")
             .bind(db::now()).execute(&state.db).await.unwrap();
         sqlx::query("INSERT INTO operation_items(operation_id,idx,kind,action_json,status) VALUES('operation',2,'create_folder','{}','running')")
             .execute(&state.db).await.unwrap();
@@ -4524,7 +4524,7 @@ mod tests {
             let state = state.clone();
             async move {
                 let request = serde_json::json!({"root_id": "root", "path": path}).to_string();
-                sqlx::query("INSERT INTO operations(id,idempotency_key,principal,source,request_json,status,created_at) VALUES(?,?,'admin','peer',?,'queued',?)")
+                sqlx::query("INSERT INTO operations(id,idempotency_key,principal,source,request_json,status,created_at) VALUES($1,$2,'admin','peer',$3,'queued',$4)")
                     .bind(id).bind(id).bind(request).bind(db::now())
                     .execute(&state.db).await.unwrap();
             }
@@ -4563,7 +4563,7 @@ mod tests {
             ("opm", "opm", "opm-folder"),
         ] {
             let request = serde_json::json!({"root_id": "root", "path": path}).to_string();
-            sqlx::query("INSERT INTO operations(id,idempotency_key,principal,source,request_json,status,created_at) VALUES(?,?,'admin',?,?,'queued',?)")
+            sqlx::query("INSERT INTO operations(id,idempotency_key,principal,source,request_json,status,created_at) VALUES($1,$2,'admin',$3,$4,'queued',$5)")
                 .bind(id).bind(id).bind(source).bind(request).bind(db::now())
                 .execute(&state.db).await.unwrap();
         }
@@ -4599,7 +4599,7 @@ mod tests {
         let later = db::ts(chrono::Utc::now() + std::time::Duration::from_secs(600));
         for (id, retry_after) in [("deferred", Some(later)), ("ready", None)] {
             let request = serde_json::json!({"root_id": "root", "path": id}).to_string();
-            sqlx::query("INSERT INTO operations(id,idempotency_key,principal,source,request_json,status,created_at,retry_after) VALUES(?,?,'admin','peer',?,'queued',?,?)")
+            sqlx::query("INSERT INTO operations(id,idempotency_key,principal,source,request_json,status,created_at,retry_after) VALUES($1,$2,'admin','peer',$3,'queued',$4,$5)")
                 .bind(id).bind(id).bind(request).bind(db::now()).bind(retry_after)
                 .execute(&state.db).await.unwrap();
         }
@@ -4785,7 +4785,7 @@ mod tests {
             .unwrap();
         sqlx::query(
             "INSERT INTO immich_servers (id, name, url, maintenance_json, created_at) VALUES \
-             ('server-1', 'Immich', ?, ?, ?)",
+             ('server-1', 'Immich', $1, $2, $3)",
         )
         .bind(server.uri())
         .bind(serde_json::to_string(&ism_core::maintenance::MaintenanceState::default()).unwrap())
@@ -4799,7 +4799,7 @@ mod tests {
         ] {
             sqlx::query(
                 "INSERT INTO immich_accounts (id, server_id, label, email, immich_user_id, \
-                 is_admin, api_key_enc, status, created_at) VALUES (?, 'server-1', ?, ?, ?, 1, ?, 'ok', ?)",
+                 is_admin, api_key_enc, status, created_at) VALUES ($1, 'server-1', $2, $3, $4, 1, $5, 'ok', $6)",
             )
             .bind(account_id)
             .bind(account_id)
@@ -4902,7 +4902,7 @@ mod tests {
             .unwrap();
         sqlx::query(
             "INSERT INTO immich_servers (id, name, url, external_library_move_mode, \
-             maintenance_json, created_at) VALUES ('server-1', 'Immich', ?, 'api_with_db_fallback', ?, ?)",
+             maintenance_json, created_at) VALUES ('server-1', 'Immich', $1, 'api_with_db_fallback', $2, $3)",
         )
         .bind(server.uri())
         .bind(
@@ -4915,7 +4915,7 @@ mod tests {
         sqlx::query(
             "INSERT INTO immich_accounts (id, server_id, label, email, immich_user_id, \
              is_admin, api_key_enc, status, created_at) \
-             VALUES ('account-1', 'server-1', 'Admin', 'admin@example.test', 'user-1', 1, ?, 'ok', ?)",
+             VALUES ('account-1', 'server-1', 'Admin', 'admin@example.test', 'user-1', 1, $1, 'ok', $2)",
         )
         .bind(
             state

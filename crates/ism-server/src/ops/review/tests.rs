@@ -4,14 +4,14 @@ use super::*;
 
 const OWNER: &str = "admin:example";
 
-async fn setup() -> (tempfile::TempDir, SqlitePool, Location, PathBuf) {
+async fn setup() -> (tempfile::TempDir, PgPool, Location, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let pool = db::connect(dir.path()).await.unwrap();
     let folder = dir.path().join("photos");
     std::fs::create_dir(&folder).unwrap();
     sqlx::query(
         "INSERT INTO mappings(root_id,name,container_path,created_at)
-         VALUES ('photos','Photos',?,'2026-01-01')",
+         VALUES ('photos','Photos',$1,'2026-01-01')",
     )
     .bind(dir.path().to_str().unwrap())
     .execute(&pool)
@@ -282,7 +282,7 @@ async fn wrong_owner_location_revision_and_incomplete_reviews_fail_closed() {
     assert_eq!(bad_cursor.code(), "bad_review_cursor");
     sqlx::query(
         "INSERT INTO folder_review_manifests(id,owner,root_id,path,state,expires_at)
-         VALUES ('unfinished',?,'photos','photos','building','2099-01-01')",
+         VALUES ('unfinished',$1,'photos','photos','building','2099-01-01')",
     )
     .bind(OWNER)
     .execute(&pool)
@@ -294,14 +294,14 @@ async fn wrong_owner_location_revision_and_incomplete_reviews_fail_closed() {
             .is_err()
     );
     assert!(
-        sqlx::query("DELETE FROM folder_review_entries WHERE manifest_id=?")
+        sqlx::query("DELETE FROM folder_review_entries WHERE manifest_id=$1")
             .bind(&manifest.id)
             .execute(&pool)
             .await
             .is_err()
     );
     // Removing the whole manifest must still cascade its rows.
-    sqlx::query("DELETE FROM folder_review_manifests WHERE id=?")
+    sqlx::query("DELETE FROM folder_review_manifests WHERE id=$1")
         .bind(&manifest.id)
         .execute(&pool)
         .await
@@ -320,7 +320,7 @@ async fn reconnect_preserves_active_staging_and_restart_cleans_expired_staging()
     let manifest = build(&pool, OWNER, &location, path, limit()).await.unwrap();
     sqlx::query(
         "INSERT INTO folder_review_manifests(id,owner,root_id,path,state,expires_at)
-         VALUES ('unfinished',?,'photos','photos','building','2099-01-01')",
+         VALUES ('unfinished',$1,'photos','photos','building','2099-01-01')",
     )
     .bind(OWNER)
     .execute(&pool)
@@ -390,7 +390,7 @@ async fn expired_preparation_cannot_publish_or_be_used_as_evidence() {
     let (_dir, pool, location, path) = setup().await;
     sqlx::query(
         "INSERT INTO folder_review_manifests(id,owner,root_id,path,state,expires_at)
-         VALUES ('expired',?,'photos','photos','building','2000-01-01')",
+         VALUES ('expired',$1,'photos','photos','building','2000-01-01')",
     )
     .bind(OWNER)
     .execute(&pool)

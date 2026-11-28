@@ -33,7 +33,7 @@ impl Fixture {
         .unwrap();
         sqlx::query(
             "INSERT INTO mappings(root_id,name,container_path,created_at)
-             VALUES('root-1','Synthetic library',?,?)",
+             VALUES('root-1','Synthetic library',$1,$2)",
         )
         .bind(base.to_str().unwrap())
         .bind(db::now())
@@ -100,11 +100,11 @@ impl Fixture {
         }
         sqlx::query(
             "INSERT INTO operations(id,idempotency_key,principal,source,request_json,status,created_at)
-             VALUES('op-1','recovery-test','admin:synthetic','admin','{}','recovery_required',?)",
+             VALUES('op-1','recovery-test','admin:synthetic','admin','{}','recovery_required',$1)",
         ).bind(db::now()).execute(&state.db).await.unwrap();
         sqlx::query(
             "INSERT INTO operation_items(operation_id,idx,kind,action_json,status)
-             VALUES('op-1',0,?,?, 'recovery_required')",
+             VALUES('op-1',0,$1,$2, 'recovery_required')",
         )
         .bind(if folder { "move_folder" } else { "move" })
         .bind(serde_json::to_string(&action).unwrap())
@@ -146,12 +146,12 @@ impl Fixture {
             self.immich(server).await;
             sqlx::query(
                 "INSERT INTO immich_libraries(id,server_id,name,owner_user_id,import_paths_json,refreshed_at)
-                 VALUES('library-1','server-1','Synthetic library','owner-1','[\"/library\"]',?)",
+                 VALUES('library-1','server-1','Synthetic library','owner-1','[\"/library\"]',$1)",
             ).bind(db::now()).execute(&self.state.db).await.unwrap();
         }
         sqlx::query(
             "INSERT INTO peers(id,name,url,instance_id,secret_enc,status,created_at)
-             VALUES('peer-1','Synthetic peer','https://peer.example','peer-instance',?,'offline',?)",
+             VALUES('peer-1','Synthetic peer','https://peer.example','peer-instance',$1,'offline',$2)",
         ).bind(self.state.secrets.encrypt(crate::peers::net::SECRET_PURPOSE, "synthetic-peer-key").unwrap())
             .bind(db::now()).execute(&self.state.db).await.unwrap();
         sqlx::query(
@@ -188,7 +188,7 @@ impl Fixture {
         };
         sqlx::query(
             "INSERT INTO uploads(id,principal,request_json,status,operation_id,created_at)
-             VALUES('up-1','peer:peer-1',?,'failed','op-1',?)",
+             VALUES('up-1','peer:peer-1',$1,'failed','op-1',$2)",
         )
         .bind(serde_json::to_string(&request).unwrap())
         .bind(db::now())
@@ -210,10 +210,10 @@ impl Fixture {
             allow_partial: false,
         };
         sqlx::query(
-            "UPDATE operations SET principal='peer:peer-1',source='peer',idempotency_key='upload:up-1',request_json=?
+            "UPDATE operations SET principal='peer:peer-1',source='peer',idempotency_key='upload:up-1',request_json=$1
              WHERE id='op-1'",
         ).bind(serde_json::to_string(&operation_request).unwrap()).execute(&self.state.db).await.unwrap();
-        sqlx::query("UPDATE operation_items SET kind='publish_upload',action_json=? WHERE operation_id='op-1'")
+        sqlx::query("UPDATE operation_items SET kind='publish_upload',action_json=$1 WHERE operation_id='op-1'")
             .bind(serde_json::to_string(&self.action).unwrap()).execute(&self.state.db).await.unwrap();
         let target = self.base.join("moved/photo.jpg");
         self.plan = Plan {
@@ -282,7 +282,7 @@ impl Fixture {
         use ism_core::dto::{CreateUpload, OnConflict, OperationRequest, UploadFileSpec};
         sqlx::query(
             "INSERT INTO peers(id,name,url,instance_id,secret_enc,status,created_at)
-             VALUES('peer-1','Synthetic peer','https://peer.example','peer-instance',?,'offline',?)",
+             VALUES('peer-1','Synthetic peer','https://peer.example','peer-instance',$1,'offline',$2)",
         )
         .bind(self.state.secrets.encrypt(crate::peers::net::SECRET_PURPOSE, "synthetic-key").unwrap())
         .bind(db::now()).execute(&self.state.db).await.unwrap();
@@ -302,7 +302,7 @@ impl Fixture {
         })
         .unwrap();
         sqlx::query(
-            "UPDATE operations SET principal='peer:peer-1',source='peer',request_json=? WHERE id='op-1'",
+            "UPDATE operations SET principal='peer:peer-1',source='peer',request_json=$1 WHERE id='op-1'",
         ).bind(&request).execute(&self.state.db).await.unwrap();
         let root = files::root(&self.state.db, "root-1").await.unwrap();
         let mut directories = Vec::new();
@@ -346,7 +346,7 @@ impl Fixture {
             };
             sqlx::query(
                 "INSERT INTO uploads(id,principal,request_json,status,created_at)
-                 VALUES(?,'peer:peer-1',?,'receiving',?)",
+                 VALUES($1,'peer:peer-1',$2,'receiving',$3)",
             )
             .bind(&upload_id)
             .bind(serde_json::to_string(&spec).unwrap())
@@ -377,7 +377,7 @@ impl Fixture {
         });
         sqlx::query(
             "INSERT INTO pending_peer_ops(operation_id,idx,share_id,kind,vv_json,peer_id)
-             VALUES('folder-restore:op-1',0,'share-1','folder_restore',?,'peer-1')",
+             VALUES('folder-restore:op-1',0,'share-1','folder_restore',$1,'peer-1')",
         )
         .bind(manifest.to_string())
         .execute(&self.state.db)
@@ -413,7 +413,7 @@ async fn folder_resume_rejects_reopened_or_superseded_manifest_before_mutating()
         .unwrap();
         sqlx::query(
             "INSERT INTO conflicts(id,share_id,rel_path,kind,detail,local_json,remote_json,remote_vv_json,peer_id,status,created_at)
-             VALUES('cf-test','share-1','moved/album','folder_restore','Synthetic changed evidence','{}','{}','{}','peer-1','open',?)",
+             VALUES('cf-test','share-1','moved/album','folder_restore','Synthetic changed evidence','{}','{}','{}','peer-1','open',$1)",
         )
         .bind(db::now())
         .execute(&fixture.state.db)
@@ -452,7 +452,7 @@ async fn folder_resume_rejects_reopened_or_superseded_manifest_before_mutating()
             assert_eq!(operation, "failed");
         }
         sqlx::query(
-            "UPDATE pending_peer_ops SET conflict_id=NULL,vv_json=? WHERE operation_id='folder-restore:op-1'",
+            "UPDATE pending_peer_ops SET conflict_id=NULL,vv_json=$1 WHERE operation_id='folder-restore:op-1'",
         )
         .bind(&before)
         .execute(&fixture.state.db)
@@ -589,7 +589,7 @@ async fn folder_restoration_refuses_tampering_foreign_references_and_unfinished_
                 .unwrap();
             }
             "foreign" => {
-                sqlx::query("UPDATE uploads SET principal='peer:foreign' WHERE id=?")
+                sqlx::query("UPDATE uploads SET principal='peer:foreign' WHERE id=$1")
                     .bind(&uploads[0])
                     .execute(&fixture.state.db)
                     .await
@@ -678,7 +678,7 @@ async fn linked_folder_prerequisites_preserve_the_journaled_asset_and_original_h
         fixture.immich(&server).await;
         sqlx::query(
             "INSERT INTO immich_libraries(id,server_id,name,owner_user_id,import_paths_json,refreshed_at)
-             VALUES('library-1','server-1','Synthetic library','owner-1','[\"/library\"]',?)",
+             VALUES('library-1','server-1','Synthetic library','owner-1','[\"/library\"]',$1)",
         ).bind(db::now()).execute(&fixture.state.db).await.unwrap();
         let Some(Step::Api(effect)) = fixture.plan.steps.last_mut() else {
             panic!("missing API effect")
@@ -1222,7 +1222,7 @@ async fn foreign_upload_owner_association_root_and_stage_are_refused() {
                     ));
                 }
                 journal["execution_steps"][2]["Fs"]["from"] = json!(foreign);
-                sqlx::query("UPDATE operation_items SET journal_json=? WHERE operation_id='op-1'")
+                sqlx::query("UPDATE operation_items SET journal_json=$1 WHERE operation_id='op-1'")
                     .bind(journal.to_string())
                     .execute(&fixture.state.db)
                     .await
@@ -1321,12 +1321,12 @@ impl Fixture {
         };
         sqlx::query(
             "INSERT INTO immich_servers(id,name,url,external_library_move_mode,maintenance_json,created_at)
-             VALUES('server-1','Synthetic Immich',?,'api_only',?,?)",
+             VALUES('server-1','Synthetic Immich',$1,'api_only',$2,$3)",
         ).bind(server.uri()).bind(serde_json::to_string(&maintenance).unwrap())
             .bind(db::now()).execute(&self.state.db).await.unwrap();
         sqlx::query(
             "INSERT INTO immich_accounts(id,server_id,label,email,immich_user_id,is_admin,api_key_enc,status,created_at)
-             VALUES('account-1','server-1','Synthetic user','synthetic@example.test','owner-1',1,?,'ok',?)",
+             VALUES('account-1','server-1','Synthetic user','synthetic@example.test','owner-1',1,$1,'ok',$2)",
         ).bind(self.state.secrets.encrypt(registry::API_KEY_PURPOSE, "synthetic-key").unwrap())
             .bind(db::now()).execute(&self.state.db).await.unwrap();
         sqlx::query(
@@ -1382,7 +1382,7 @@ async fn setup_unattached_recovery(fixture: &mut Fixture, server: &MockServer, a
     } else {
         Default::default()
     };
-    sqlx::query("UPDATE immich_servers SET maintenance_json=? WHERE id='server-1'")
+    sqlx::query("UPDATE immich_servers SET maintenance_json=$1 WHERE id='server-1'")
         .bind(serde_json::to_string(&maintenance).unwrap())
         .execute(&fixture.state.db)
         .await
@@ -1577,7 +1577,7 @@ async fn recovery_admission_waits_for_sqlite_writer() {
     let mut writer = fixture
         .state
         .db
-        .begin_with("BEGIN IMMEDIATE")
+        .begin()
         .await
         .unwrap();
     sqlx::query("INSERT INTO settings (key,value) VALUES ('synthetic-writer','held')")
@@ -1765,7 +1765,7 @@ async fn recovery_archive_intent_survives_interruption_after_rename() {
         .execute(&fixture.state.db)
         .await
         .unwrap();
-    sqlx::query("UPDATE operation_items SET journal_json=? WHERE operation_id='op-1'")
+    sqlx::query("UPDATE operation_items SET journal_json=$1 WHERE operation_id='op-1'")
         .bind(journal.to_string())
         .execute(&fixture.state.db)
         .await
@@ -1780,7 +1780,7 @@ async fn missing_content_or_legacy_inventory_never_fabricates_recovery_proof() {
     let fixture = Fixture::new(false, false).await;
     let (mut journal, _) = fixture.evidence().await;
     journal["verification"] = json!([]);
-    sqlx::query("UPDATE operation_items SET journal_json=? WHERE operation_id='op-1'")
+    sqlx::query("UPDATE operation_items SET journal_json=$1 WHERE operation_id='op-1'")
         .bind(journal.to_string())
         .execute(&fixture.state.db)
         .await
@@ -1878,7 +1878,7 @@ async fn legacy_journal_with_full_content_proof_still_finishes_file_moves() {
         .unwrap();
     let (mut journal, _) = fixture.evidence().await;
     journal.as_object_mut().unwrap().remove("execution_steps");
-    sqlx::query("UPDATE operation_items SET journal_json=? WHERE operation_id='op-1'")
+    sqlx::query("UPDATE operation_items SET journal_json=$1 WHERE operation_id='op-1'")
         .bind(journal.to_string())
         .execute(&fixture.state.db)
         .await
@@ -1934,7 +1934,7 @@ async fn missing_original_maintenance_hold_refuses_filesystem_mutation() {
     let server = MockServer::start().await;
     let mut fixture = Fixture::new(false, false).await;
     fixture.immich(&server).await;
-    sqlx::query("UPDATE immich_servers SET maintenance_json=? WHERE id='server-1'")
+    sqlx::query("UPDATE immich_servers SET maintenance_json=$1 WHERE id='server-1'")
         .bind(serde_json::to_string(&ism_core::maintenance::MaintenanceState::default()).unwrap())
         .execute(&fixture.state.db)
         .await
@@ -1958,7 +1958,7 @@ async fn api_native_interruption_acquires_original_operation_barrier_without_chi
         .execute(&fixture.state.db)
         .await
         .unwrap();
-    sqlx::query("UPDATE immich_servers SET maintenance_json=? WHERE id='server-1'")
+    sqlx::query("UPDATE immich_servers SET maintenance_json=$1 WHERE id='server-1'")
         .bind(serde_json::to_string(&ism_core::maintenance::MaintenanceState::default()).unwrap())
         .execute(&fixture.state.db)
         .await

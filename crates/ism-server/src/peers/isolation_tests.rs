@@ -36,7 +36,7 @@ async fn share_scan_yields_to_operations_and_rechecks_missing_files() {
             () = async {
                 loop {
                     let published: bool = sqlx::query_scalar(
-                        "SELECT EXISTS(SELECT 1 FROM replica_files WHERE share_id=? AND rel_path LIKE 'photo-%')",
+                        "SELECT EXISTS(SELECT 1 FROM replica_files WHERE share_id=$1 AND rel_path LIKE 'photo-%')",
                     )
                     .bind(&share.id)
                     .fetch_one(&b.state.db)
@@ -115,7 +115,7 @@ async fn share_scan_yields_to_operations_and_rechecks_missing_files() {
         "an enumeration taken before the move is not evidence of deletion"
     );
     let checked: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM replica_files WHERE share_id=? AND rel_path LIKE 'photo-%' AND deleted=0",
+        "SELECT count(*) FROM replica_files WHERE share_id=$1 AND rel_path LIKE 'photo-%' AND deleted=0",
     )
     .bind(&share.id)
     .fetch_one(&b.state.db)
@@ -219,7 +219,7 @@ async fn unresolved_server_barrier_does_not_protect_an_independent_server() {
         ("one", "https://one.example"),
         ("two", "https://two.example"),
     ] {
-        sqlx::query("INSERT INTO immich_servers(id,name,url,maintenance_json,created_at) VALUES(?,?,?,'{}',?)")
+        sqlx::query("INSERT INTO immich_servers(id,name,url,maintenance_json,created_at) VALUES($1,$2,$3,'{}',$4)")
             .bind(id).bind(id).bind(url).bind(crate::db::now()).execute(&b.state.db).await.unwrap();
     }
     sqlx::query("UPDATE mappings SET server_id='one' WHERE root_id='photos'")
@@ -229,7 +229,7 @@ async fn unresolved_server_barrier_does_not_protect_an_independent_server() {
     let other = b._dir.path().join("other");
     std::fs::create_dir(&other).unwrap();
     std::fs::write(other.join(".ism-root"), "other\n").unwrap();
-    sqlx::query("INSERT INTO mappings(root_id,name,container_path,server_id,created_at) VALUES('other','Other',?,'two',?)")
+    sqlx::query("INSERT INTO mappings(root_id,name,container_path,server_id,created_at) VALUES('other','Other',$1,'two',$2)")
         .bind(other.to_string_lossy().as_ref()).bind(crate::db::now()).execute(&b.state.db).await.unwrap();
     let family = peers::shares(&b.state).await.unwrap().remove(0);
     let independent = peers::Share {
@@ -242,7 +242,7 @@ async fn unresolved_server_barrier_does_not_protect_an_independent_server() {
         junk: b.state.junk_rules(),
     };
     for admitted in ["[\"one\"]", "not-json", "{}"] {
-        sqlx::query("UPDATE operations SET status='recovery_required',server_ids_json='[\"one\"]',admitted_server_ids_json=? WHERE id=?")
+        sqlx::query("UPDATE operations SET status='recovery_required',server_ids_json='[\"one\"]',admitted_server_ids_json=$1 WHERE id=$2")
             .bind(admitted).bind(&accepted.operation_id).execute(&b.state.db).await.unwrap();
         let path = if admitted == "[\"one\"]" {
             "uncertain/photo.jpg"
@@ -274,7 +274,7 @@ async fn unavailable_root_does_not_stop_receiving_another_share_from_the_same_pe
     std::fs::create_dir_all(&other).unwrap();
     std::fs::write(other.join(".ism-root"), "other\n").unwrap();
     sqlx::query(
-        "INSERT INTO mappings(root_id,name,container_path,created_at) VALUES('other','Other',?,?)",
+        "INSERT INTO mappings(root_id,name,container_path,created_at) VALUES('other','Other',$1,$2)",
     )
     .bind(other.to_string_lossy().as_ref())
     .bind(crate::db::now())
@@ -346,7 +346,7 @@ async fn backfill_defers_pending_folder_entries_without_losing_independent_inven
     write_old(&a.shared.join("z-independent.jpg"), b"independent");
     scan(&a).await;
     let share = peers::shares(&b.state).await.unwrap().remove(0);
-    let mut tx = b.state.db.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    let mut tx = crate::db::begin_write(&b.state.db, "global").await.unwrap();
     peers::request_backfill_in(
         &mut tx,
         &b.state.instance_id,
@@ -494,9 +494,9 @@ async fn operation_waiting_for_maintenance_does_not_hold_share_scans() {
     // Server two's barrier is still being prepared, so admission keeps the operation waiting.
     let mut preparing = MaintenanceState::default();
     preparing.begin_prepare();
-    sqlx::query("INSERT INTO immich_servers(id,name,url,database_url_enc,direct_writes_enabled,version,compatible,maintenance_json,created_at) VALUES('two','two','https://two.example','unused',1,'3.4.1',1,?,?)")
+    sqlx::query("INSERT INTO immich_servers(id,name,url,database_url_enc,direct_writes_enabled,version,compatible,maintenance_json,created_at) VALUES('two','two','https://two.example','unused',1,'3.4.1',1,$1,$2)")
         .bind(serde_json::to_string(&preparing).unwrap()).bind(crate::db::now()).execute(&b.state.db).await.unwrap();
-    sqlx::query("INSERT INTO mappings(root_id,name,container_path,server_id,created_at) VALUES('other','Other',?,'two',?)")
+    sqlx::query("INSERT INTO mappings(root_id,name,container_path,server_id,created_at) VALUES('other','Other',$1,'two',$2)")
         .bind(other.to_string_lossy().as_ref()).bind(crate::db::now()).execute(&b.state.db).await.unwrap();
     for (name, location) in [
         ("Family", loc("shared")),
@@ -548,7 +548,7 @@ async fn operation_waiting_for_maintenance_does_not_hold_share_scans() {
     .await
     .unwrap();
     // Peer bookkeeping for the independent share makes it sync-managed: it needs the barrier.
-    sqlx::query("INSERT INTO pending_peer_ops(operation_id,idx,share_id,kind,vv_json,peer_id) VALUES(?,0,?,'folder_created','{}','peer-example')")
+    sqlx::query("INSERT INTO pending_peer_ops(operation_id,idx,share_id,kind,vv_json,peer_id) VALUES($1,0,$2,'folder_created','{}','peer-example')")
         .bind(&accepted.operation_id).bind(&independent.id).execute(&b.state.db).await.unwrap();
     write_old(&b.shared.join("independent.jpg"), b"photo");
 
@@ -561,7 +561,7 @@ async fn operation_waiting_for_maintenance_does_not_hold_share_scans() {
         result = &mut operation => panic!("operation was not held by the barrier: {result:?}"),
         () = async {
             loop {
-                let status: String = sqlx::query_scalar("SELECT status FROM operations WHERE id = ?")
+                let status: String = sqlx::query_scalar("SELECT status FROM operations WHERE id = $1")
                     .bind(&accepted.operation_id).fetch_one(&b.state.db).await.unwrap();
                 if status == "waiting_maintenance" {
                     break;
@@ -646,7 +646,7 @@ async fn active_operation_without_a_registration_does_not_stop_scans() {
     .await
     .unwrap();
     let id = accepted.operation_id;
-    sqlx::query("UPDATE operations SET status = 'running' WHERE id = ?")
+    sqlx::query("UPDATE operations SET status = 'running' WHERE id = $1")
         .bind(&id)
         .execute(&b.state.db)
         .await
@@ -669,7 +669,7 @@ async fn active_operation_without_a_registration_does_not_stop_scans() {
 
     // Either active phase left behind by a restart has no registration in this process.
     for status in ["waiting_maintenance", "running"] {
-        sqlx::query("UPDATE operations SET status = ? WHERE id = ?")
+        sqlx::query("UPDATE operations SET status = $1 WHERE id = $2")
             .bind(status)
             .bind(&id)
             .execute(&b.state.db)
@@ -720,7 +720,7 @@ async fn running_operation_blocks_only_its_own_paths() {
     .await
     .unwrap();
     for status in ["running", "waiting_maintenance"] {
-        sqlx::query("UPDATE operations SET status = ? WHERE id = ?")
+        sqlx::query("UPDATE operations SET status = $1 WHERE id = $2")
             .bind(status)
             .bind(&accepted.operation_id)
             .execute(&b.state.db)
@@ -769,13 +769,13 @@ async fn abandoned_operations_are_settled_instead_of_staying_active() {
         (&ids[1], "running", "running"),
         (&ids[2], "waiting_maintenance", "pending"),
     ] {
-        sqlx::query("UPDATE operations SET status = ? WHERE id = ?")
+        sqlx::query("UPDATE operations SET status = $1 WHERE id = $2")
             .bind(status)
             .bind(id)
             .execute(&b.state.db)
             .await
             .unwrap();
-        sqlx::query("UPDATE operation_items SET status = ? WHERE operation_id = ?")
+        sqlx::query("UPDATE operation_items SET status = $1 WHERE operation_id = $2")
             .bind(item)
             .bind(id)
             .execute(&b.state.db)
@@ -790,7 +790,7 @@ async fn abandoned_operations_are_settled_instead_of_staying_active() {
         (&ids[1], "recovery_required"),
         (&ids[2], "queued"),
     ] {
-        let status: String = sqlx::query_scalar("SELECT status FROM operations WHERE id = ?")
+        let status: String = sqlx::query_scalar("SELECT status FROM operations WHERE id = $1")
             .bind(id)
             .fetch_one(&b.state.db)
             .await

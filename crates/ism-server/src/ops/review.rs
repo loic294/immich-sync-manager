@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use ism_core::dto::{ClientAction, Location};
 use sha2::{Digest, Sha256};
-use sqlx::SqlitePool;
+use sqlx::PgPool;
 use tokio::sync::Semaphore;
 
 use super::tree;
@@ -93,7 +93,7 @@ fn entry(row: EntryRow) -> Entry {
 }
 
 async fn rows(
-    pool: &SqlitePool,
+    pool: &PgPool,
     id: &str,
     after: Option<&str>,
     limit: usize,
@@ -102,15 +102,15 @@ async fn rows(
     let query = match after {
         Some(after) => sqlx::query_as(
             "SELECT name,sha256,size FROM folder_review_entries
-             WHERE manifest_id=? AND name > ? COLLATE BINARY
-             ORDER BY name COLLATE BINARY LIMIT ?",
+             WHERE manifest_id=$1 AND name > $2 COLLATE BINARY
+             ORDER BY name COLLATE BINARY LIMIT $3",
         )
         .bind(id)
         .bind(after)
         .bind(limit),
         None => sqlx::query_as(
             "SELECT name,sha256,size FROM folder_review_entries
-             WHERE manifest_id=? ORDER BY name COLLATE BINARY LIMIT ?",
+             WHERE manifest_id=$1 ORDER BY name COLLATE BINARY LIMIT $2",
         )
         .bind(id)
         .bind(limit),
@@ -119,7 +119,7 @@ async fn rows(
     Ok(rows.into_iter().map(entry).collect())
 }
 
-async fn digest(pool: &SqlitePool, id: &str, location: &Location) -> AppResult<String> {
+async fn digest(pool: &PgPool, id: &str, location: &Location) -> AppResult<String> {
     let mut hash = Sha256::new();
     hash.update(b"ism-folder-review-v1\0");
     let scope = serde_json::to_vec(location)?;
@@ -142,7 +142,7 @@ async fn digest(pool: &SqlitePool, id: &str, location: &Location) -> AppResult<S
 }
 
 async fn verify_tree(
-    pool: &SqlitePool,
+    pool: &PgPool,
     id: &str,
     count: i64,
     path: PathBuf,
@@ -153,7 +153,7 @@ async fn verify_tree(
     while let Some(item) = scan.next().await? {
         let actual = persisted(item)?;
         let expected: Option<EntryRow> = sqlx::query_as(
-            "SELECT name,sha256,size FROM folder_review_entries WHERE manifest_id=? AND name=?",
+            "SELECT name,sha256,size FROM folder_review_entries WHERE manifest_id=$1 AND name=$2",
         )
         .bind(id)
         .bind(&actual.name)
@@ -171,20 +171,20 @@ async fn verify_tree(
 }
 
 async fn build(
-    pool: &SqlitePool,
+    pool: &PgPool,
     owner: &str,
     location: &Location,
     path: PathBuf,
     limit: Arc<Semaphore>,
 ) -> AppResult<Manifest> {
     let id = crypto::random_secret(24);
-    sqlx::query("DELETE FROM folder_review_manifests WHERE expires_at <= ?")
+    sqlx::query("DELETE FROM folder_review_manifests WHERE expires_at <= $1")
         .bind(db::now())
         .execute(pool)
         .await?;
     sqlx::query(
         "INSERT INTO folder_review_manifests(id,owner,root_id,path,state,expires_at)
-         VALUES (?,?,?,?,'building',?)",
+         VALUES ($1,$2,$3,$4,'building',$5)",
     )
     .bind(&id)
     .bind(owner)
@@ -195,7 +195,7 @@ async fn build(
     .await?;
     let result = build_entries(pool, &id, location, path, limit).await;
     if result.is_err()
-        && let Err(error) = sqlx::query("DELETE FROM folder_review_manifests WHERE id=?")
+        && let Err(error) = sqlx::query("DELETE FROM folder_review_manifests WHERE id=$1")
             .bind(&id)
             .execute(pool)
             .await
@@ -206,7 +206,7 @@ async fn build(
 }
 
 async fn build_entries(
-    pool: &SqlitePool,
+    pool: &PgPool,
     id: &str,
     location: &Location,
     path: PathBuf,
@@ -228,7 +228,7 @@ async fn build_entries(
         let mut tx = pool.begin().await?;
         for item in batch {
             sqlx::query(
-                "INSERT INTO folder_review_entries(manifest_id,name,sha256,size) VALUES (?,?,?,?)",
+                "INSERT INTO folder_review_entries(manifest_id,name,sha256,size) VALUES ($1,$2,$3,$4)",
             )
             .bind(id)
             .bind(item.name)
@@ -243,8 +243,8 @@ async fn build_entries(
     verify_tree(pool, id, count, path, limit).await?;
     let revision = digest(pool, id, location).await?;
     let published = sqlx::query(
-        "UPDATE folder_review_manifests SET state='ready',revision=?,entry_count=?
-         WHERE id=? AND state='building' AND expires_at > ?",
+        "UPDATE folder_review_manifests SET state='ready',revision=$1,entry_count=$2
+         WHERE id=$3 AND state='building' AND expires_at > $4",
     )
     .bind(&revision)
     .bind(count)
@@ -280,7 +280,7 @@ pub async fn capture(
 }
 
 async fn recall(
-    pool: &SqlitePool,
+    pool: &PgPool,
     owner: &str,
     location: &Location,
     id: &str,
@@ -288,8 +288,8 @@ async fn recall(
 ) -> AppResult<Manifest> {
     let count: Option<i64> = sqlx::query_scalar(
         "SELECT entry_count FROM folder_review_manifests
-         WHERE id=? AND owner=? AND root_id=? AND path=? AND revision=?
-         AND state='ready' AND expires_at > ?",
+         WHERE id=$1 AND owner=$2 AND root_id=$3 AND path=$4 AND revision=$5
+         AND state='ready' AND expires_at > $6",
     )
     .bind(id)
     .bind(owner)
@@ -329,7 +329,7 @@ pub async fn page(
 }
 
 async fn read_page(
-    pool: &SqlitePool,
+    pool: &PgPool,
     owner: &str,
     location: &Location,
     id: &str,
@@ -346,7 +346,7 @@ async fn read_page(
     let manifest = recall(pool, owner, location, id, revision).await?;
     if let Some(after) = after {
         let exists: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM folder_review_entries WHERE manifest_id=? AND name=?)",
+            "SELECT EXISTS(SELECT 1 FROM folder_review_entries WHERE manifest_id=$1 AND name=$2)",
         )
         .bind(id)
         .bind(after)

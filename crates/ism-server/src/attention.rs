@@ -95,7 +95,7 @@ pub async fn snapshot(state: &AppState) -> AppResult<AttentionSnapshot> {
     );
     for wait in state.replication_operation_lock.waiting() {
         let queued: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM operations WHERE id=? AND status='queued')",
+            "SELECT EXISTS(SELECT 1 FROM operations WHERE id=$1 AND status='queued')",
         )
         .bind(&wait.operation_id)
         .fetch_one(&state.db)

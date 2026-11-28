@@ -7,7 +7,7 @@ use ism_core::dto::{
     ClientSettings, FileSettings, InstanceRef, PrimaryCandidate, SettingsInput, SettingsView,
 };
 use ism_core::file_settings::{JunkRules, ManagedByPrimary, SharedSettings};
-use sqlx::SqlitePool;
+use sqlx::PgPool;
 
 use crate::db;
 use crate::error::{AppError, AppResult};
@@ -37,7 +37,7 @@ fn now_ms() -> i64 {
 }
 
 /// Reads the stored settings, migrating the legacy companion list on first start.
-pub async fn load(db: &SqlitePool, self_id: &str) -> anyhow::Result<SharedSettings> {
+pub async fn load(db: &PgPool, self_id: &str) -> anyhow::Result<SharedSettings> {
     if let Some(raw) = db::get_setting(db, KEY).await? {
         match serde_json::from_str::<SharedSettings>(&raw) {
             Ok(mut settings) => {
@@ -64,7 +64,7 @@ pub async fn load(db: &SqlitePool, self_id: &str) -> anyhow::Result<SharedSettin
     };
     let settings = SharedSettings::initial(self_id, files);
     db::set_setting(db, KEY, &serde_json::to_string(&settings)?).await?;
-    sqlx::query("DELETE FROM settings WHERE key = ?")
+    sqlx::query("DELETE FROM settings WHERE key = $1")
         .bind(LEGACY_COMPANIONS_KEY)
         .execute(db)
         .await?;
@@ -120,7 +120,7 @@ async fn instance_name(state: &AppState, instance_id: &str, recorded: Option<&st
     if instance_id == state.instance_id {
         return state.instance_name().await;
     }
-    let peer: Option<String> = sqlx::query_scalar("SELECT name FROM peers WHERE instance_id = ?")
+    let peer: Option<String> = sqlx::query_scalar("SELECT name FROM peers WHERE instance_id = $1")
         .bind(instance_id)
         .fetch_optional(&state.db)
         .await

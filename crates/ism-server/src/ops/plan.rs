@@ -212,8 +212,8 @@ impl<'a> Ctx<'a> {
             let deletions: Vec<(String, String, String)> = sqlx::query_as(
                 "SELECT p.share_id,p.to_path,i.action_json FROM pending_peer_ops p
                  JOIN operation_items i ON i.operation_id=p.operation_id AND i.idx=p.idx
-                 WHERE p.operation_id=? AND p.kind='delete'
-                 AND (p.peer_id=? OR (? AND EXISTS(SELECT 1 FROM conflicts c WHERE
+                 WHERE p.operation_id=$1 AND p.kind='delete'
+                 AND (p.peer_id=$2 OR ($3 AND EXISTS(SELECT 1 FROM conflicts c WHERE
                     c.id=p.conflict_id AND c.peer_id=p.peer_id AND c.status='resolving'
                     AND json_extract(c.remote_json,'$.deleted')=1)))",
             )
@@ -308,7 +308,7 @@ impl<'a> Ctx<'a> {
             OperationAction::CreateFolder { target } => roots.push(target.root_id.clone()),
             OperationAction::Restore { trash_id } | OperationAction::Purge { trash_id } => {
                 if let Some(root) =
-                    sqlx::query_scalar::<_, String>("SELECT root_id FROM trash WHERE id = ?")
+                    sqlx::query_scalar::<_, String>("SELECT root_id FROM trash WHERE id = $1")
                         .bind(trash_id)
                         .fetch_optional(&self.state.db)
                         .await?
@@ -318,7 +318,7 @@ impl<'a> Ctx<'a> {
             }
             OperationAction::PublishUpload { upload_id } => {
                 if let Some(raw) =
-                    sqlx::query_scalar::<_, String>("SELECT request_json FROM uploads WHERE id = ?")
+                    sqlx::query_scalar::<_, String>("SELECT request_json FROM uploads WHERE id = $1")
                         .bind(upload_id)
                         .fetch_optional(&self.state.db)
                         .await?
@@ -1355,7 +1355,7 @@ struct TrashRow {
 #[allow(clippy::type_complexity)]
 async fn trash_row(ctx: &Ctx<'_>, trash_id: &str) -> AppResult<TrashRow> {
     let row: Option<(String, String, String, String, Option<String>, Option<String>, Option<String>, i64, Option<String>)> = sqlx::query_as(
-        "SELECT root_id, path, quarantine_rel, asset_ids_json, server_id, restored_at, purged_at, is_folder, file_inventory_json FROM trash WHERE id = ?",
+        "SELECT root_id, path, quarantine_rel, asset_ids_json, server_id, restored_at, purged_at, is_folder, file_inventory_json FROM trash WHERE id = $1",
     )
     .bind(trash_id)
     .fetch_optional(&ctx.state.db)
@@ -1711,7 +1711,7 @@ fn check_existing_original(
 }
 
 async fn plan_publish(ctx: &Ctx<'_>, plan: &mut Plan, upload_id: &str) -> AppResult<()> {
-    let raw: Option<String> = sqlx::query_scalar("SELECT request_json FROM uploads WHERE id = ?")
+    let raw: Option<String> = sqlx::query_scalar("SELECT request_json FROM uploads WHERE id = $1")
         .bind(upload_id)
         .fetch_optional(&ctx.state.db)
         .await?;

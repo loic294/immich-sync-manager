@@ -36,7 +36,7 @@ async fn map_root(state: &AppState, dir: &Path) -> (Root, PathBuf) {
     std::fs::write(base.join(files::SENTINEL), "photos").unwrap();
     sqlx::query(
         "INSERT INTO immich_libraries (id, server_id, name, owner_user_id, import_paths_json, exclusion_patterns_json, refreshed_at)
-         VALUES ('lib1', 's1', 'Family', 'u1', '[\"/library\"]', '[\"**/@eaDir/**\"]', ?)",
+         VALUES ('lib1', 's1', 'Family', 'u1', '[\"/library\"]', '[\"**/@eaDir/**\"]', $1)",
     )
     .bind(crate::db::now())
     .execute(&state.db)
@@ -44,7 +44,7 @@ async fn map_root(state: &AppState, dir: &Path) -> (Root, PathBuf) {
     .unwrap();
     sqlx::query(
         "INSERT INTO mappings (root_id, name, container_path, server_id, library_id, immich_import_path, created_at)
-         VALUES ('photos', 'Photos', ?, 's1', 'lib1', '/library', ?)",
+         VALUES ('photos', 'Photos', $1, 's1', 'lib1', '/library', $2)",
     )
     .bind(base.to_str().unwrap())
     .bind(crate::db::now())
@@ -453,7 +453,7 @@ async fn file_api_errors_do_not_mask_authentication_or_claim_removals_were_scann
     ] {
         let (dir, state, server, _fake) = setup().await;
         let (root, _) = map_root(&state, dir.path()).await;
-        sqlx::query("UPDATE immich_servers SET external_library_api_capable = ? WHERE id = 's1'")
+        sqlx::query("UPDATE immich_servers SET external_library_api_capable = $1 WHERE id = 's1'")
             .bind(capable)
             .execute(&state.db)
             .await
@@ -596,7 +596,7 @@ async fn unsupported_recreated_file_does_not_block_supported_files_or_retain_the
     sqlx::query(
         "WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 2499)
          INSERT INTO scan_work (library_id, work_json)
-         SELECT 'lib1', json_object('path', ?, 'kind', 'Removed') FROM n",
+         SELECT 'lib1', json_object('path', $1, 'kind', 'Removed') FROM n",
     )
     .bind("/library/trip/Thumbs.db")
     .execute(&state.db)
@@ -660,7 +660,7 @@ async fn restart_retries_only_known_recoverable_file_rejections() {
         )
         .await
         .unwrap();
-        sqlx::query("UPDATE scan_schedule SET due_at = NULL, last_error = ?")
+        sqlx::query("UPDATE scan_schedule SET due_at = NULL, last_error = $1")
             .bind(format!("Immich answered 400: {message}"))
             .execute(&state.db)
             .await
@@ -889,13 +889,13 @@ async fn real_immich_recreated_file_recovery_preserves_asset_identity() {
         .encrypt(registry::API_KEY_PURPOSE, &key)
         .unwrap();
     sqlx::query(
-        "UPDATE immich_servers SET url = ?, external_library_api_capable = 1 WHERE id = 's1'",
+        "UPDATE immich_servers SET url = $1, external_library_api_capable = 1 WHERE id = 's1'",
     )
     .bind(&url)
     .execute(&state.db)
     .await
     .unwrap();
-    sqlx::query("UPDATE immich_accounts SET api_key_enc = ?, immich_user_id = ? WHERE id = 'a1'")
+    sqlx::query("UPDATE immich_accounts SET api_key_enc = $1, immich_user_id = $2 WHERE id = 'a1'")
         .bind(encrypted)
         .bind(user)
         .execute(&state.db)
@@ -903,7 +903,7 @@ async fn real_immich_recreated_file_recovery_preserves_asset_identity() {
         .unwrap();
     sqlx::query(
         "INSERT INTO immich_libraries (id,server_id,name,owner_user_id,import_paths_json,exclusion_patterns_json,refreshed_at)
-         VALUES (?,'s1','Synthetic','proof','[\"/mnt/ext\"]','[]',?)",
+         VALUES ($1,'s1','Synthetic','proof','[\"/mnt/ext\"]','[]',$2)",
     )
     .bind(&library)
     .bind(crate::db::now())
@@ -912,7 +912,7 @@ async fn real_immich_recreated_file_recovery_preserves_asset_identity() {
     .unwrap();
     sqlx::query(
         "INSERT INTO mappings (root_id,name,container_path,server_id,library_id,immich_import_path,created_at)
-         VALUES ('photos','Synthetic',?,'s1',?,'/mnt/ext',?)",
+         VALUES ('photos','Synthetic',$1,'s1',$2,'/mnt/ext',$3)",
     )
     .bind(root.to_str().unwrap())
     .bind(&library)
@@ -954,7 +954,7 @@ async fn real_immich_recreated_file_recovery_preserves_asset_identity() {
     )
     .await
     .unwrap();
-    sqlx::query("UPDATE scan_schedule SET due_at = NULL, last_error = 'Immich answered 400: Removed file still exists' WHERE library_id = ?")
+    sqlx::query("UPDATE scan_schedule SET due_at = NULL, last_error = 'Immich answered 400: Removed file still exists' WHERE library_id = $1")
         .bind(&library)
         .execute(&state.db)
         .await
@@ -964,7 +964,7 @@ async fn real_immich_recreated_file_recovery_preserves_asset_identity() {
     tokio::time::timeout(std::time::Duration::from_secs(30), async {
         loop {
             let running: bool =
-                sqlx::query_scalar("SELECT running FROM scan_schedule WHERE library_id = ?")
+                sqlx::query_scalar("SELECT running FROM scan_schedule WHERE library_id = $1")
                     .bind(&library)
                     .fetch_one(&state.db)
                     .await
@@ -978,7 +978,7 @@ async fn real_immich_recreated_file_recovery_preserves_asset_identity() {
     .await
     .unwrap();
     let error: Option<String> =
-        sqlx::query_scalar("SELECT last_error FROM scan_schedule WHERE library_id = ?")
+        sqlx::query_scalar("SELECT last_error FROM scan_schedule WHERE library_id = $1")
             .bind(&library)
             .fetch_one(&state.db)
             .await
@@ -1421,7 +1421,7 @@ async fn store_pre_migration_removal(state: &AppState, path: &str) {
         .execute(&state.db)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO scan_work (library_id, work_json) VALUES ('lib1', ?)")
+    sqlx::query("INSERT INTO scan_work (library_id, work_json) VALUES ('lib1', $1)")
         .bind(json!({ "path": path, "kind": "Removed" }).to_string())
         .execute(&state.db)
         .await
@@ -1479,7 +1479,7 @@ async fn stored_requests_without_a_path_keep_the_whole_batch_unacknowledged() {
         json!({ "kind": "Changed" }),
         json!({ "path": null, "kind": "Added" }),
     ] {
-        sqlx::query("INSERT INTO scan_work (library_id, work_json) VALUES ('lib1', ?)")
+        sqlx::query("INSERT INTO scan_work (library_id, work_json) VALUES ('lib1', $1)")
             .bind(malformed.to_string())
             .execute(&state.db)
             .await
@@ -1554,7 +1554,7 @@ async fn migrating_corrupt_stored_requests_keeps_them_unacknowledged() {
         "{",
         r#"{"path":5,"kind":"Added"}"#,
     ] {
-        sqlx::query("INSERT INTO scan_work (library_id, work_json) VALUES ('lib1', ?)")
+        sqlx::query("INSERT INTO scan_work (library_id, work_json) VALUES ('lib1', $1)")
             .bind(work)
             .execute(&state.db)
             .await
@@ -1621,7 +1621,7 @@ async fn an_unreadable_request_after_a_full_page_stops_the_batch_before_dispatch
         r#"{"path":"library/relative.jpg","kind":"Removed"}"#,
         r#"{"path":"","kind":"Changed"}"#,
     ] {
-        sqlx::query("INSERT INTO scan_work (library_id, work_json) VALUES ('lib1', ?)")
+        sqlx::query("INSERT INTO scan_work (library_id, work_json) VALUES ('lib1', $1)")
             .bind(work)
             .execute(&state.db)
             .await
@@ -1672,7 +1672,7 @@ async fn admission_appends_after_unreadable_stored_requests_and_keeps_other_path
         r#"{"path":"/library/b.jpg","path":"/library/x.jpg","kind":"Removed"}"#,
     ];
     for work in corrupt {
-        sqlx::query("INSERT INTO scan_work (library_id, work_json) VALUES ('lib1', ?)")
+        sqlx::query("INSERT INTO scan_work (library_id, work_json) VALUES ('lib1', $1)")
             .bind(work)
             .execute(&state.db)
             .await
@@ -1760,7 +1760,7 @@ async fn admission_reads_a_bounded_window_of_a_large_legacy_backlog() {
     sqlx::query(
         "WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 2000)
          INSERT INTO scan_work (library_id, work_json)
-         SELECT 'lib1', json_object('path', ?, 'kind', CASE i WHEN 0 THEN 'Added' ELSE 'Changed' END)
+         SELECT 'lib1', json_object('path', $1, 'kind', CASE i WHEN 0 THEN 'Added' ELSE 'Changed' END)
          FROM n ORDER BY i",
     )
     .bind(file)

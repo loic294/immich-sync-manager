@@ -183,7 +183,7 @@ async fn submit_locked(
     req: OperationRequest,
 ) -> AppResult<OperationAccepted> {
     let cancelled: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM operation_cancellations WHERE principal = ? AND idempotency_key = ?)",
+        "SELECT EXISTS(SELECT 1 FROM operation_cancellations WHERE principal = $1 AND idempotency_key = $2)",
     )
     .bind(principal.key())
     .bind(&req.idempotency_key)
@@ -196,7 +196,7 @@ async fn submit_locked(
         ));
     }
     if let Some((id, status, stored)) = sqlx::query_as::<_, (String, String, String)>(
-        "SELECT id, status, request_json FROM operations WHERE principal = ? AND idempotency_key = ?",
+        "SELECT id, status, request_json FROM operations WHERE principal = $1 AND idempotency_key = $2",
     )
     .bind(principal.key())
     .bind(&req.idempotency_key)
@@ -234,12 +234,12 @@ async fn submit_locked(
         }
         return insert(state, principal, &req).await;
     }
-    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
+    let mut tx = crate::db::begin_write(&state.db, "global").await?;
     let accepted = insert_in(&mut tx, principal, &req, None).await?;
     for item in &preview.items {
         if let Some(blocker) = item.blockers.first() {
             sqlx::query(
-                "UPDATE operation_items SET status = 'failed', error_code = ?, error_message = ? WHERE operation_id = ? AND idx = ?",
+                "UPDATE operation_items SET status = 'failed', error_code = $1, error_message = $2 WHERE operation_id = $3 AND idx = $4",
             )
             .bind(&blocker.code)
             .bind(&blocker.message)
@@ -287,7 +287,7 @@ async fn insert_inner(
     req: &OperationRequest,
     upload_id: Option<&str>,
 ) -> AppResult<OperationAccepted> {
-    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
+    let mut tx = crate::db::begin_write(&state.db, "global").await?;
     let accepted = insert_in(&mut tx, principal, req, upload_id).await?;
     tx.commit().await?;
     announce_queued(state, &accepted);
@@ -295,7 +295,7 @@ async fn insert_inner(
 }
 
 pub(crate) async fn insert_in(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut sqlx::PgConnection,
     principal: &Principal,
     req: &OperationRequest,
     upload_id: Option<&str>,
@@ -303,7 +303,7 @@ pub(crate) async fn insert_in(
     let id = crate::crypto::new_id("op");
     let now = db::now();
     let cancelled: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM operation_cancellations WHERE principal = ? AND idempotency_key = ?)",
+        "SELECT EXISTS(SELECT 1 FROM operation_cancellations WHERE principal = $1 AND idempotency_key = $2)",
     )
     .bind(principal.key())
     .bind(&req.idempotency_key)
@@ -317,7 +317,7 @@ pub(crate) async fn insert_in(
     }
     if let Some(upload_id) = upload_id {
         let updated = sqlx::query(
-            "UPDATE uploads SET status = 'publishing', operation_id = ? WHERE id = ? AND principal = ? AND status = 'receiving'",
+            "UPDATE uploads SET status = 'publishing', operation_id = $1 WHERE id = $2 AND principal = $3 AND status = 'receiving'",
         )
         .bind(&id)
         .bind(upload_id)
@@ -333,7 +333,7 @@ pub(crate) async fn insert_in(
     }
     sqlx::query(
         "INSERT INTO operations (id, idempotency_key, principal, source, label, request_json, status, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, 'queued', ?)",
+         VALUES ($1, $2, $3, $4, $5, $6, 'queued', $7)",
     )
     .bind(&id)
     .bind(&req.idempotency_key)
@@ -346,7 +346,7 @@ pub(crate) async fn insert_in(
     .await?;
     for (index, action) in req.actions.iter().enumerate() {
         sqlx::query(
-            "INSERT INTO operation_items (operation_id, idx, kind, action_json, status) VALUES (?, ?, ?, ?, 'pending')",
+            "INSERT INTO operation_items (operation_id, idx, kind, action_json, status) VALUES ($1, $2, $3, $4, 'pending')",
         )
         .bind(&id)
         .bind(index as i64)
@@ -389,7 +389,7 @@ type ItemRow = (
 
 pub async fn load(state: &AppState, id: &str) -> AppResult<(Operation, String)> {
     let row: Option<OpRow> = sqlx::query_as(
-        "SELECT id, status, label, source, created_at, principal, finished_at FROM operations WHERE id = ?",
+        "SELECT id, status, label, source, created_at, principal, finished_at FROM operations WHERE id = $1",
     )
     .bind(id)
     .fetch_optional(&state.db)
@@ -400,7 +400,7 @@ pub async fn load(state: &AppState, id: &str) -> AppResult<(Operation, String)> 
     };
     let rows: Vec<ItemRow> = sqlx::query_as(
         "SELECT idx, kind, status, error_code, error_message, result_json FROM operation_items
-         WHERE operation_id = ? ORDER BY idx",
+         WHERE operation_id = $1 ORDER BY idx",
     )
     .bind(id)
     .fetch_all(&state.db)
@@ -447,7 +447,7 @@ pub(crate) async fn load_item(
 ) -> AppResult<OperationItem> {
     let row: Option<ItemRow> = sqlx::query_as(
         "SELECT idx, kind, status, error_code, error_message, result_json
-             FROM operation_items WHERE operation_id = ? AND idx = ?",
+             FROM operation_items WHERE operation_id = $1 AND idx = $2",
     )
     .bind(operation_id)
     .bind(index)
@@ -485,7 +485,7 @@ pub async fn find_by_key(
 ) -> AppResult<Operation> {
     validate_key(key)?;
     let id: Option<String> =
-        sqlx::query_scalar("SELECT id FROM operations WHERE principal = ? AND idempotency_key = ?")
+        sqlx::query_scalar("SELECT id FROM operations WHERE principal = $1 AND idempotency_key = $2")
             .bind(principal.key())
             .bind(key)
             .fetch_optional(&state.db)
@@ -494,7 +494,7 @@ pub async fn find_by_key(
         return Ok(load(state, &id).await?.0);
     }
     let cancelled: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM operation_cancellations WHERE principal = ? AND idempotency_key = ?)",
+        "SELECT EXISTS(SELECT 1 FROM operation_cancellations WHERE principal = $1 AND idempotency_key = $2)",
     )
     .bind(principal.key())
     .bind(key)
@@ -516,7 +516,7 @@ pub async fn list(state: &AppState, status: Option<&str>, limit: i64) -> AppResu
     let ids: Vec<String> = match status {
         Some(s) => {
             sqlx::query_scalar(
-                "SELECT id FROM operations WHERE status = ? ORDER BY created_at DESC LIMIT ?",
+                "SELECT id FROM operations WHERE status = $1 ORDER BY created_at DESC LIMIT $2",
             )
             .bind(s)
             .bind(limit)
@@ -524,7 +524,7 @@ pub async fn list(state: &AppState, status: Option<&str>, limit: i64) -> AppResu
             .await?
         }
         None => {
-            sqlx::query_scalar("SELECT id FROM operations ORDER BY created_at DESC LIMIT ?")
+            sqlx::query_scalar("SELECT id FROM operations ORDER BY created_at DESC LIMIT $1")
                 .bind(limit)
                 .fetch_all(&state.db)
                 .await?
@@ -541,22 +541,22 @@ pub async fn list(state: &AppState, status: Option<&str>, limit: i64) -> AppResu
 
 pub async fn cancel(state: &AppState, principal: &Principal, id: &str) -> AppResult<Operation> {
     get(state, principal, id).await?;
-    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
-    sqlx::query("UPDATE operations SET cancel_requested = 1 WHERE id = ?")
+    let mut tx = crate::db::begin_write(&state.db, "global").await?;
+    sqlx::query("UPDATE operations SET cancel_requested = 1 WHERE id = $1")
         .bind(id)
         .execute(&mut *tx)
         .await?;
-    sqlx::query("UPDATE operations SET status = 'cancelled', finished_at = ? WHERE id = ? AND status = 'queued'")
+    sqlx::query("UPDATE operations SET status = 'cancelled', finished_at = $1 WHERE id = $2 AND status = 'queued'")
         .bind(db::now())
         .bind(id)
         .execute(&mut *tx)
         .await?;
-    let status: String = sqlx::query_scalar("SELECT status FROM operations WHERE id = ?")
+    let status: String = sqlx::query_scalar("SELECT status FROM operations WHERE id = $1")
         .bind(id)
         .fetch_one(&mut *tx)
         .await?;
     if status == "cancelled" {
-        sqlx::query("UPDATE operation_items SET status = 'skipped' WHERE operation_id = ? AND status = 'pending'")
+        sqlx::query("UPDATE operation_items SET status = 'skipped' WHERE operation_id = $1 AND status = 'pending'")
             .bind(id)
             .execute(&mut *tx)
             .await?;
@@ -595,9 +595,9 @@ pub async fn cancel_by_key(
     let (state, principal) = (state.clone(), principal.clone());
     tokio::spawn(async move {
         let _guard = guard;
-        let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = crate::db::begin_write(&state.db, "global").await?;
         let row: Option<(String, String)> = sqlx::query_as(
-            "SELECT id, request_json FROM operations WHERE principal = ? AND idempotency_key = ?",
+            "SELECT id, request_json FROM operations WHERE principal = $1 AND idempotency_key = $2",
         )
         .bind(principal.key())
         .bind(&key)
@@ -605,7 +605,7 @@ pub async fn cancel_by_key(
         .await?;
         let Some((id, stored)) = row else {
             sqlx::query(
-                "INSERT OR IGNORE INTO operation_cancellations (principal, idempotency_key, created_at) VALUES (?, ?, ?)",
+                "INSERT OR IGNORE INTO operation_cancellations (principal, idempotency_key, created_at) VALUES ($1, $2, $3)",
             )
             .bind(principal.key())
             .bind(&key)
@@ -629,7 +629,7 @@ pub async fn cancel_by_key(
             ));
         }
         let updated = sqlx::query(
-            "UPDATE operations SET status = 'cancelled', cancel_requested = 1, finished_at = ? WHERE id = ? AND status = 'queued'",
+            "UPDATE operations SET status = 'cancelled', cancel_requested = 1, finished_at = $1 WHERE id = $2 AND status = 'queued'",
         )
         .bind(db::now())
         .bind(&id)
@@ -637,7 +637,7 @@ pub async fn cancel_by_key(
         .await?;
         if updated.rows_affected() != 0 {
             sqlx::query(
-                "UPDATE operation_items SET status = 'skipped' WHERE operation_id = ? AND status = 'pending'",
+                "UPDATE operation_items SET status = 'skipped' WHERE operation_id = $1 AND status = 'pending'",
             )
             .bind(&id)
             .execute(&mut *tx)
@@ -694,15 +694,15 @@ pub async fn record(
     event: &str,
     data: &serde_json::Value,
 ) -> AppResult<i64> {
-    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
+    let mut tx = crate::db::begin_write(&state.db, "global").await?;
     let seq: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(MAX(seq), 0) + 1 FROM operation_events WHERE operation_id = ?",
+        "SELECT COALESCE(MAX(seq), 0) + 1 FROM operation_events WHERE operation_id = $1",
     )
     .bind(operation_id)
     .fetch_one(&mut *tx)
     .await?;
     sqlx::query(
-        "INSERT INTO operation_events (operation_id, seq, event, data, at) VALUES (?, ?, ?, ?, ?)",
+        "INSERT INTO operation_events (operation_id, seq, event, data, at) VALUES ($1, $2, $3, $4, $5)",
     )
     .bind(operation_id)
     .bind(seq)
@@ -712,7 +712,7 @@ pub async fn record(
     .execute(&mut *tx)
     .await?;
     // Keep the stream bounded; clients with older cursors resync.
-    sqlx::query("DELETE FROM operation_events WHERE operation_id = ? AND seq <= ?")
+    sqlx::query("DELETE FROM operation_events WHERE operation_id = $1 AND seq <= $2")
         .bind(operation_id)
         .bind(seq - 2000)
         .execute(&mut *tx)

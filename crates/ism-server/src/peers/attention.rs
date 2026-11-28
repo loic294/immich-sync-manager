@@ -307,7 +307,7 @@ async fn configuration_key(
     peer: &net::Peer,
     shares: &[Share],
 ) -> AppResult<String> {
-    let encrypted: String = sqlx::query_scalar("SELECT secret_enc FROM peers WHERE id=?")
+    let encrypted: String = sqlx::query_scalar("SELECT secret_enc FROM peers WHERE id=$1")
         .bind(&peer.id)
         .fetch_one(&state.db)
         .await?;
@@ -473,7 +473,7 @@ pub(crate) async fn report(state: &AppState, peer: &net::Peer) -> AppResult<Repo
         .any(|id| !state.replication_operation_lock.is_registered(id));
     let queued: HashMap<String, i64> = sqlx::query_as::<_, (String, i64)>(
         "SELECT share_id,COUNT(*) FROM transfers
-         WHERE peer_id=? AND status='queued' GROUP BY share_id",
+         WHERE peer_id=$1 AND status='queued' GROUP BY share_id",
     )
     .bind(&peer.id)
     .fetch_all(&state.db)
@@ -936,7 +936,7 @@ mod tests {
         .unwrap();
         sqlx::query(
                 "INSERT INTO peers(id,name,url,instance_id,secret_enc,status,created_at)
-                 VALUES ('peer','Example peer','https://peer.example','remote','ciphertext','online',?)",
+                 VALUES ('peer','Example peer','https://peer.example','remote','ciphertext','online',$1)",
             ).bind(db::now()).execute(&state.db).await.unwrap();
         let observation = Observation {
             key: cache_key(Some("remote"), "https://peer.example", "ciphertext", &[]).unwrap(),

@@ -115,7 +115,7 @@ async fn setup_paths(
     };
     sqlx::query(
         "INSERT INTO peer_inbox(peer_id,seq,origin,origin_seq,share_name,event_json,error)
-         VALUES (?,?,?,?,?,?,'synthetic move conflict')",
+         VALUES ($1,$2,$3,$4,$5,$6,'synthetic move conflict')",
     )
     .bind(&peer.id)
     .bind(seq)
@@ -126,7 +126,7 @@ async fn setup_paths(
     .execute(&a.state.db)
     .await
     .unwrap();
-    sqlx::query("UPDATE peers SET cursor=?,received_cursor=? WHERE id=?")
+    sqlx::query("UPDATE peers SET cursor=$1,received_cursor=$2 WHERE id=$3")
         .bind(seq - 1)
         .bind(seq)
         .bind(&peer.id)
@@ -138,7 +138,7 @@ async fn setup_paths(
 
 async fn missing_folder() -> (Instance, Instance, String) {
     let (a, b, conflict) = setup(true, false).await;
-    sqlx::query("DELETE FROM conflicts WHERE id=?")
+    sqlx::query("DELETE FROM conflicts WHERE id=$1")
         .bind(conflict)
         .execute(&a.state.db)
         .await
@@ -169,7 +169,7 @@ async fn missing_folder() -> (Instance, Instance, String) {
     std::fs::remove_dir_all(a.shared.join("old")).unwrap();
     sqlx::query(
             "INSERT INTO pending_peer_ops(operation_id,idx,share_id,kind,from_path,to_path,vv_json,peer_id)
-             VALUES (?,0,?,'folder_move','old','new','{}',?)",
+             VALUES ($1,0,$2,'folder_move','old','new','{}',$3)",
         )
         .bind(&accepted.operation_id)
         .bind(&share.id)
@@ -177,7 +177,7 @@ async fn missing_folder() -> (Instance, Instance, String) {
         .execute(&a.state.db)
         .await
         .unwrap();
-    sqlx::query("UPDATE peer_inbox SET operation_id=?,status='applying',error=NULL")
+    sqlx::query("UPDATE peer_inbox SET operation_id=$1,status='applying',error=NULL")
         .bind(&accepted.operation_id)
         .execute(&a.state.db)
         .await
@@ -280,7 +280,7 @@ async fn recovery_missing_folder_restores_source_before_final_move() {
     );
     assert!(!a.shared.join("old").exists());
     assert!(!a.shared.join("new").exists());
-    let early: String = sqlx::query_scalar("SELECT status FROM operations WHERE id=?")
+    let early: String = sqlx::query_scalar("SELECT status FROM operations WHERE id=$1")
         .bind(&operation)
         .fetch_one(&a.state.db)
         .await
@@ -294,7 +294,7 @@ async fn recovery_missing_folder_restores_source_before_final_move() {
     restart(&mut b);
     for _ in 0..400 {
         let completed: bool =
-            sqlx::query_scalar("SELECT status='completed' FROM operations WHERE id=?")
+            sqlx::query_scalar("SELECT status='completed' FROM operations WHERE id=$1")
                 .bind(&operation)
                 .fetch_one(&a.state.db)
                 .await
@@ -323,7 +323,7 @@ async fn recovery_missing_folder_restores_source_before_final_move() {
         std::fs::read(b.shared.join("new/nested/photo.jpg.xmp")).unwrap(),
         b"synthetic metadata"
     );
-    let status: String = sqlx::query_scalar("SELECT status FROM operations WHERE id=?")
+    let status: String = sqlx::query_scalar("SELECT status FROM operations WHERE id=$1")
         .bind(&operation)
         .fetch_one(&a.state.db)
         .await
@@ -359,7 +359,7 @@ async fn recovery_missing_folder_unavailable_evidence_preserves_work_and_retries
     assert!(!a.shared.join("old").exists());
     assert!(!a.shared.join("new").exists());
     let attempts: i64 = sqlx::query_scalar(
-        "SELECT attempts FROM sync_recovery WHERE target_id=? AND kind='operation'",
+        "SELECT attempts FROM sync_recovery WHERE target_id=$1 AND kind='operation'",
     )
     .bind(&operation)
     .fetch_one(&a.state.db)
@@ -627,7 +627,7 @@ async fn interrupted_initial_restoration_conflict_is_reassociated_before_resume(
     .unwrap();
     sqlx::query(
         "UPDATE pending_peer_ops SET conflict_id=NULL,vv_json=json_remove(vv_json,'$.conflict_id')
-         WHERE kind='folder_restore' AND conflict_id=?",
+         WHERE kind='folder_restore' AND conflict_id=$1",
     )
     .bind(&conflict)
     .execute(&a.state.db)
@@ -644,7 +644,7 @@ async fn interrupted_initial_restoration_conflict_is_reassociated_before_resume(
         "choose_version"
     );
     let linked: Option<String> = sqlx::query_scalar(
-        "SELECT conflict_id FROM pending_peer_ops WHERE kind='folder_restore' AND operation_id=?",
+        "SELECT conflict_id FROM pending_peer_ops WHERE kind='folder_restore' AND operation_id=$1",
     )
     .bind(format!("folder-restore:{operation}"))
     .fetch_one(&a.state.db)
@@ -653,7 +653,7 @@ async fn interrupted_initial_restoration_conflict_is_reassociated_before_resume(
     assert_eq!(linked.as_deref(), Some(conflict.as_str()));
     assert_eq!(status(&a, &conflict).await, "open");
     assert!(!a.shared.join("new").exists());
-    let operation_status: String = sqlx::query_scalar("SELECT status FROM operations WHERE id=?")
+    let operation_status: String = sqlx::query_scalar("SELECT status FROM operations WHERE id=$1")
         .bind(&operation)
         .fetch_one(&a.state.db)
         .await
@@ -769,7 +769,7 @@ async fn resolved_restoration_reopens_with_a_fresh_reviewed_decision_before_clea
     assert!(finished, "the first reviewed generation did not finish");
     assert_eq!(status(&a, &conflict).await, "resolved");
     let pending: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM pending_peer_ops WHERE kind='folder_restore' AND conflict_id=?)",
+        "SELECT EXISTS(SELECT 1 FROM pending_peer_ops WHERE kind='folder_restore' AND conflict_id=$1)",
     )
     .bind(&conflict)
     .fetch_one(&a.state.db)
@@ -779,7 +779,7 @@ async fn resolved_restoration_reopens_with_a_fresh_reviewed_decision_before_clea
     let old_snapshot = admin::snapshot_restoration(&a.state, &operation)
         .await
         .unwrap();
-    sqlx::query("UPDATE sync_recovery SET updated_at='2000-01-01T00:00:00Z' WHERE kind='conflict' AND target_id=?")
+    sqlx::query("UPDATE sync_recovery SET updated_at='2000-01-01T00:00:00Z' WHERE kind='conflict' AND target_id=$1")
         .bind(&conflict)
         .execute(&a.state.db)
         .await
@@ -925,7 +925,7 @@ async fn resolved_restoration_reopens_with_a_fresh_reviewed_decision_before_clea
         .await
         .unwrap();
     let pending: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM pending_peer_ops WHERE kind='folder_restore' AND conflict_id=?)",
+        "SELECT EXISTS(SELECT 1 FROM pending_peer_ops WHERE kind='folder_restore' AND conflict_id=$1)",
     )
     .bind(&conflict)
     .fetch_one(&a.state.db)
@@ -934,14 +934,14 @@ async fn resolved_restoration_reopens_with_a_fresh_reviewed_decision_before_clea
     assert!(pending, "stale cleanup must preserve the newer generation");
     admin::process_folder_restorations(&a.state).await.unwrap();
     let pending: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM pending_peer_ops WHERE kind='folder_restore' AND conflict_id=?)",
+        "SELECT EXISTS(SELECT 1 FROM pending_peer_ops WHERE kind='folder_restore' AND conflict_id=$1)",
     )
     .bind(&conflict)
     .fetch_one(&a.state.db)
     .await
     .unwrap();
     assert!(!pending, "the finished generation must be cleaned up");
-    sqlx::query("UPDATE sync_recovery SET updated_at='2000-01-01T00:00:00Z' WHERE kind='conflict' AND target_id=?")
+    sqlx::query("UPDATE sync_recovery SET updated_at='2000-01-01T00:00:00Z' WHERE kind='conflict' AND target_id=$1")
         .bind(&conflict)
         .execute(&a.state.db)
         .await
@@ -1426,7 +1426,7 @@ async fn disposable_linked_overlapping_keep_both_moves_existing_asset_under_barr
     .unwrap();
     let (a, b, id) = setup(true, false).await;
     let (server, assets) = linked_restore(&a, &b, "no-existing-operation", Some(&url)).await;
-    sqlx::query("UPDATE immich_servers SET version='3.4.1',maintenance_json=? WHERE id='server-1'")
+    sqlx::query("UPDATE immich_servers SET version='3.4.1',maintenance_json=$1 WHERE id='server-1'")
         .bind(serde_json::to_string(&ism_core::maintenance::MaintenanceState::default()).unwrap())
         .execute(&a.state.db)
         .await
@@ -1549,7 +1549,7 @@ async fn changed_version_choice(
     )
     .await
     .unwrap();
-    let original_status: String = sqlx::query_scalar("SELECT status FROM operations WHERE id=?")
+    let original_status: String = sqlx::query_scalar("SELECT status FROM operations WHERE id=$1")
         .bind(&operation)
         .fetch_one(&a.state.db)
         .await
@@ -1557,7 +1557,7 @@ async fn changed_version_choice(
     assert_ne!(original_status, "completed");
     assert!(!a.shared.join("new").exists());
     let recovery_status: String = sqlx::query_scalar(
-        "SELECT state FROM sync_recovery WHERE kind='operation' AND target_id=?",
+        "SELECT state FROM sync_recovery WHERE kind='operation' AND target_id=$1",
     )
     .bind(&operation)
     .fetch_one(&a.state.db)
@@ -1596,7 +1596,7 @@ async fn changed_version_choice(
     assert!(contains_bytes(&a, b"remote source"));
     assert!(contains_bytes(&b, b"changed current bytes"));
     assert_eq!(
-        sqlx::query_scalar::<_, String>("SELECT status FROM operations WHERE id=?")
+        sqlx::query_scalar::<_, String>("SELECT status FROM operations WHERE id=$1")
             .bind(&operation)
             .fetch_one(&a.state.db)
             .await
@@ -1669,14 +1669,14 @@ async fn verify_changed_retained(a: &mut Instance, b: &Instance, operation: &str
     assert!(a.shared.join("old").is_dir());
     assert!(!a.shared.join("new").exists());
     let state: String = sqlx::query_scalar(
-        "SELECT state FROM sync_recovery WHERE target_id=? AND kind='operation'",
+        "SELECT state FROM sync_recovery WHERE target_id=$1 AND kind='operation'",
     )
     .bind(operation)
     .fetch_one(&a.state.db)
     .await
     .unwrap();
     assert_eq!(state, "needs_decision");
-    let status: String = sqlx::query_scalar("SELECT status FROM operations WHERE id=?")
+    let status: String = sqlx::query_scalar("SELECT status FROM operations WHERE id=$1")
         .bind(operation)
         .fetch_one(&a.state.db)
         .await
@@ -1822,7 +1822,7 @@ async fn linked_restore(
     };
     sqlx::query(
         "INSERT INTO immich_servers(id,name,url,database_url_enc,compatible,external_library_move_mode,maintenance_json,created_at)
-         VALUES('server-1','Synthetic Immich',?,?,1,'api_only',?,?)",
+         VALUES('server-1','Synthetic Immich',$1,$2,1,'api_only',$3,$4)",
     ).bind(server.uri())
         .bind(instance.state.secrets.encrypt(crate::immich::registry::DATABASE_URL_PURPOSE,
             database_url.unwrap_or("postgres://test:test@db.example/immich")).unwrap())
@@ -1830,22 +1830,22 @@ async fn linked_restore(
         .bind(crate::db::now()).execute(&instance.state.db).await.unwrap();
     sqlx::query(
         "INSERT INTO immich_accounts(id,server_id,label,email,immich_user_id,is_admin,api_key_enc,status,created_at)
-         VALUES('account-1','server-1','Synthetic user','synthetic@account.example','owner-1',1,?,'ok',?)",
+         VALUES('account-1','server-1','Synthetic user','synthetic@account.example','owner-1',1,$1,'ok',$2)",
     ).bind(instance.state.secrets.encrypt(crate::immich::registry::API_KEY_PURPOSE, "synthetic-key").unwrap())
         .bind(crate::db::now()).execute(&instance.state.db).await.unwrap();
     sqlx::query(
         "INSERT INTO immich_libraries(id,server_id,name,owner_user_id,import_paths_json,refreshed_at)
-         VALUES('library-1','server-1','Synthetic library','owner-1','[\"/library\"]',?)",
+         VALUES('library-1','server-1','Synthetic library','owner-1','[\"/library\"]',$1)",
     ).bind(crate::db::now()).execute(&instance.state.db).await.unwrap();
     sqlx::query(
         "UPDATE mappings SET server_id='server-1',library_id='library-1',immich_import_path='/library' WHERE root_id='photos'",
     ).execute(&instance.state.db).await.unwrap();
-    sqlx::query("UPDATE operations SET admitted_server_ids_json='[\"server-1\"]',status='recovery_required' WHERE id=?")
+    sqlx::query("UPDATE operations SET admitted_server_ids_json='[\"server-1\"]',status='recovery_required' WHERE id=$1")
         .bind(operation)
         .execute(&instance.state.db)
         .await
         .unwrap();
-    sqlx::query("UPDATE operation_items SET status='recovery_required' WHERE operation_id=?")
+    sqlx::query("UPDATE operation_items SET status='recovery_required' WHERE operation_id=$1")
         .bind(operation)
         .execute(&instance.state.db)
         .await
@@ -1918,7 +1918,7 @@ async fn linked_restore(
             },
         ],
     };
-    sqlx::query("UPDATE operation_items SET journal_json=?,progress_json=? WHERE operation_id=?")
+    sqlx::query("UPDATE operation_items SET journal_json=$1,progress_json=$2 WHERE operation_id=$3")
         .bind(journal.to_string())
         .bind(serde_json::to_string(&progress).unwrap())
         .bind(operation)
@@ -1962,7 +1962,7 @@ async fn preparations(instance: &Instance) {
         crate::ops::exec::run_operation(&instance.state, &operation)
             .await
             .unwrap();
-        let status: String = sqlx::query_scalar("SELECT status FROM operations WHERE id=?")
+        let status: String = sqlx::query_scalar("SELECT status FROM operations WHERE id=$1")
             .bind(&operation)
             .fetch_one(&instance.state.db)
             .await
@@ -1973,7 +1973,7 @@ async fn preparations(instance: &Instance) {
 }
 
 async fn status(instance: &Instance, id: &str) -> String {
-    sqlx::query_scalar("SELECT status FROM conflicts WHERE id=?")
+    sqlx::query_scalar("SELECT status FROM conflicts WHERE id=$1")
         .bind(id)
         .fetch_one(&instance.state.db)
         .await
@@ -2125,7 +2125,7 @@ async fn preserves_addition(directory: bool, destination: bool) {
     );
     assert_eq!(status(&a, &id).await, "open");
     assert!(
-        sqlx::query_scalar::<_, bool>("SELECT recovery_resolved FROM operations WHERE id=?")
+        sqlx::query_scalar::<_, bool>("SELECT recovery_resolved FROM operations WHERE id=$1")
             .bind(&operation)
             .fetch_one(&a.state.db)
             .await
@@ -2254,7 +2254,7 @@ async fn folder_keep_remote_rejects_legacy_or_incomplete_queued_evidence() {
         .await
         .unwrap();
         sqlx::query(
-            "UPDATE pending_peer_ops SET vv_json=json_remove(vv_json,?) WHERE operation_id=?",
+            "UPDATE pending_peer_ops SET vv_json=json_remove(vv_json,$1) WHERE operation_id=$2",
         )
         .bind(field)
         .bind(&operation)
@@ -2268,7 +2268,7 @@ async fn folder_keep_remote_rejects_legacy_or_incomplete_queued_evidence() {
         assert_eq!(status(&a, &id).await, "open");
         assert_eq!(
             sqlx::query_scalar::<_, String>(
-                "SELECT error_code FROM operation_items WHERE operation_id=?"
+                "SELECT error_code FROM operation_items WHERE operation_id=$1"
             )
             .bind(&operation)
             .fetch_one(&a.state.db)
@@ -2341,7 +2341,7 @@ async fn folder_streaming_verification_rejects_changes_after_managed_planning() 
             .await
             .unwrap();
         let operation: String = sqlx::query_scalar(
-            "SELECT operation_id FROM pending_peer_ops WHERE kind='move_decision_step' AND conflict_id=?",
+            "SELECT operation_id FROM pending_peer_ops WHERE kind='move_decision_step' AND conflict_id=$1",
         )
         .bind(&id)
         .fetch_one(&a.state.db)
@@ -2364,7 +2364,7 @@ async fn folder_streaming_verification_rejects_changes_after_managed_planning() 
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 let checking: bool = sqlx::query_scalar(
-                    "SELECT EXISTS(SELECT 1 FROM operation_items WHERE operation_id=?
+                    "SELECT EXISTS(SELECT 1 FROM operation_items WHERE operation_id=$1
                      AND json_extract(progress_json,'$.steps[0].status')='running'
                      AND json_type(journal_json,'$.execution_steps[0].CheckTree.expected')='array')",
                 )
@@ -2408,7 +2408,7 @@ async fn folder_streaming_verification_rejects_changes_after_managed_planning() 
         a.tasks.pop().unwrap().await.unwrap();
         std::fs::set_permissions(&original, permissions).unwrap();
         let result: (String, Option<String>) = sqlx::query_as(
-            "SELECT status,error_code FROM operation_items WHERE operation_id=? AND idx=0",
+            "SELECT status,error_code FROM operation_items WHERE operation_id=$1 AND idx=0",
         )
         .bind(&operation)
         .fetch_one(&a.state.db)
@@ -2424,7 +2424,7 @@ async fn folder_streaming_verification_rejects_changes_after_managed_planning() 
             }),
             "{change}",
         );
-        let trashed: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM trash WHERE operation_id=?")
+        let trashed: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM trash WHERE operation_id=$1")
             .bind(&operation)
             .fetch_one(&a.state.db)
             .await
@@ -3157,7 +3157,7 @@ async fn ancestor_decision_supersedes_intermediate_folder_removal() {
     )
     .await;
     for _ in 0..400 {
-        let applied: bool = sqlx::query_scalar("SELECT cursor>=? FROM peers LIMIT 1")
+        let applied: bool = sqlx::query_scalar("SELECT cursor>=$1 FROM peers LIMIT 1")
             .bind(removed_seq)
             .fetch_one(&a.state.db)
             .await
@@ -3168,7 +3168,7 @@ async fn ancestor_decision_supersedes_intermediate_folder_removal() {
         a.state.sync_wake.notify_waiters();
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    let applied: bool = sqlx::query_scalar("SELECT cursor>=? FROM peers LIMIT 1")
+    let applied: bool = sqlx::query_scalar("SELECT cursor>=$1 FROM peers LIMIT 1")
         .bind(removed_seq)
         .fetch_one(&a.state.db)
         .await
@@ -3246,7 +3246,7 @@ async fn folder_returning_to_destination_supersedes_intermediate_removal() {
     restart(&mut b);
     resolved(&a, &id).await;
     for _ in 0..400 {
-        let applied: bool = sqlx::query_scalar("SELECT cursor>=? FROM peers LIMIT 1")
+        let applied: bool = sqlx::query_scalar("SELECT cursor>=$1 FROM peers LIMIT 1")
             .bind(removed_seq)
             .fetch_one(&a.state.db)
             .await
@@ -3257,7 +3257,7 @@ async fn folder_returning_to_destination_supersedes_intermediate_removal() {
         a.state.sync_wake.notify_waiters();
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    let applied: bool = sqlx::query_scalar("SELECT cursor>=? FROM peers LIMIT 1")
+    let applied: bool = sqlx::query_scalar("SELECT cursor>=$1 FROM peers LIMIT 1")
         .bind(removed_seq)
         .fetch_one(&a.state.db)
         .await
@@ -3339,7 +3339,7 @@ async fn parent_removal_expands_decision_to_preserve_siblings() {
         restart(&mut b);
         resolved(&a, &id).await;
         for _ in 0..400 {
-            let applied: bool = sqlx::query_scalar("SELECT cursor>=? FROM peers LIMIT 1")
+            let applied: bool = sqlx::query_scalar("SELECT cursor>=$1 FROM peers LIMIT 1")
                 .bind(removed_seq)
                 .fetch_one(&a.state.db)
                 .await
@@ -3350,7 +3350,7 @@ async fn parent_removal_expands_decision_to_preserve_siblings() {
             a.state.sync_wake.notify_waiters();
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        let applied: bool = sqlx::query_scalar("SELECT cursor>=? FROM peers LIMIT 1")
+        let applied: bool = sqlx::query_scalar("SELECT cursor>=$1 FROM peers LIMIT 1")
             .bind(removed_seq)
             .fetch_one(&a.state.db)
             .await
@@ -3854,7 +3854,7 @@ async fn relocated_peer_folder_during_wait_rebases_durable_choice_without_duplic
     relocate(&b).await;
     admin::process_move_decisions(&a.state).await.unwrap();
     preparations(&a).await;
-    let updated: (String, String) = sqlx::query_as("SELECT id,rel_path FROM transfers WHERE id=?")
+    let updated: (String, String) = sqlx::query_as("SELECT id,rel_path FROM transfers WHERE id=$1")
         .bind(&transfer)
         .fetch_one(&a.state.db)
         .await
@@ -3925,7 +3925,7 @@ async fn changed_peer_folder_choice_refreshes_needs_decision_without_selecting_n
     assert_eq!(status(&a, &id).await, "open");
     assert!(!a.shared.join("new/nested/photo.jpg").exists());
     let recovery: (String, Option<String>) = sqlx::query_as(
-        "SELECT state,resolution FROM sync_recovery WHERE kind='conflict' AND target_id=?",
+        "SELECT state,resolution FROM sync_recovery WHERE kind='conflict' AND target_id=$1",
     )
     .bind(&id)
     .fetch_one(&a.state.db)

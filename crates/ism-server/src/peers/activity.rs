@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use ism_core::dto::{Location, SyncActivity, SyncPage, SyncProgress};
 use serde::{Deserialize, Serialize};
-use sqlx::{Row, SqliteConnection};
+use sqlx::{Row, PgConnection};
 
 use super::net;
 use crate::db;
@@ -182,13 +182,13 @@ struct Selection<'a> {
 }
 
 async fn select(
-    conn: &mut SqliteConnection,
+    conn: &mut PgConnection,
     name: &str,
     q: Selection<'_>,
 ) -> AppResult<(Vec<SyncActivity>, i64)> {
-    let filter = "t.outgoing <= ?1 AND (?2 IS NULL OR t.peer_id = ?2)
-        AND (?3 IS NULL OR t.id IN (SELECT value FROM json_each(?3)))
-        AND (?4 = 'all' OR (?4 = 'completed') = (t.status = 'completed'))";
+    let filter = "t.outgoing <= $1 AND ($2 IS NULL OR t.peer_id = $2)
+        AND ($3 IS NULL OR t.id IN (SELECT value FROM json_each($3)))
+        AND ($4 = 'all' OR ($4 = 'completed') = (t.status = 'completed'))";
     let total = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "{CTE} SELECT COUNT(*) FROM activity t
          JOIN shares s ON s.id = t.share_id JOIN mappings m ON m.root_id = s.root_id
@@ -208,7 +208,7 @@ async fn select(
          JOIN mappings m ON m.root_id = s.root_id WHERE {filter}
          ORDER BY CASE t.status WHEN 'running' THEN 0 WHEN 'publishing' THEN 1 WHEN 'queued' THEN 2 ELSE 3 END,
             CASE WHEN t.status = 'completed' THEN t.finished_at END DESC,t.queued_at,t.id,t.peer_id
-         LIMIT ?5 OFFSET ?6"
+         LIMIT $5 OFFSET $6"
     )))
     .bind(q.outgoing)
     .bind(q.peer)
@@ -269,7 +269,7 @@ fn estimate(progress: &mut SyncProgress) {
     };
 }
 
-async fn progress(conn: &mut SqliteConnection, peer: Option<&str>) -> AppResult<SyncProgress> {
+async fn progress(conn: &mut PgConnection, peer: Option<&str>) -> AppResult<SyncProgress> {
     let row = sqlx::query(sqlx::AssertSqlSafe(format!(
         "{CTE} SELECT COUNT(*) AS files_total,
             COALESCE(SUM(t.status = 'completed'),0) AS files_completed,
@@ -281,7 +281,7 @@ async fn progress(conn: &mut SqliteConnection, peer: Option<&str>) -> AppResult<
             COALESCE(SUM(t.status IN ('failed','cancelled')),0) AS failed
          FROM received t LEFT JOIN sync_runs r ON r.peer_id = t.peer_id
          WHERE (t.run_id = '' OR r.run_id = t.run_id)
-           AND (?1 IS NULL OR t.peer_id = ?1)"
+           AND ($1 IS NULL OR t.peer_id = $1)"
     )))
     .bind(peer)
     .fetch_one(&mut *conn)
@@ -301,7 +301,7 @@ async fn progress(conn: &mut SqliteConnection, peer: Option<&str>) -> AppResult<
     let rates: Vec<(i64, String)> = sqlx::query_as(
         "SELECT SUM(s.bytes),r.started_at FROM sync_byte_samples s
          JOIN sync_runs r ON r.peer_id = s.peer_id
-         WHERE s.at > ? AND (? IS NULL OR s.peer_id = ?) GROUP BY s.peer_id",
+         WHERE s.at > $1 AND ($2 IS NULL OR s.peer_id = $3) GROUP BY s.peer_id",
     )
     .bind(now.timestamp_millis() - 60_000)
     .bind(peer)
@@ -417,16 +417,16 @@ pub async fn page(
     })
 }
 
-pub async fn ensure_run(conn: &mut SqliteConnection, peer: &str) -> AppResult<String> {
+pub async fn ensure_run(conn: &mut PgConnection, peer: &str) -> AppResult<String> {
     let current: Option<String> =
-        sqlx::query_scalar("SELECT run_id FROM sync_runs WHERE peer_id = ?")
+        sqlx::query_scalar("SELECT run_id FROM sync_runs WHERE peer_id = $1")
             .bind(peer)
             .fetch_optional(&mut *conn)
             .await?;
     let pending: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM transfers WHERE peer_id = ?1 AND status IN ('queued','running','failed'))
+        "SELECT EXISTS(SELECT 1 FROM transfers WHERE peer_id = $1 AND status IN ('queued','running','failed'))
          OR EXISTS(SELECT 1 FROM transfer_history h JOIN operations o ON o.id = h.operation_id
-                   WHERE h.peer_id = ?1 AND o.status NOT IN ('completed','cancelled'))",
+                   WHERE h.peer_id = $1 AND o.status NOT IN ('completed','cancelled'))",
     )
     .bind(peer)
     .fetch_one(&mut *conn)
@@ -438,7 +438,7 @@ pub async fn ensure_run(conn: &mut SqliteConnection, peer: &str) -> AppResult<St
     }
     let id = crate::crypto::new_id("sync");
     sqlx::query(
-        "INSERT INTO sync_runs (peer_id,run_id,started_at) VALUES (?,?,?)
+        "INSERT INTO sync_runs (peer_id,run_id,started_at) VALUES ($1,$2,$3)
          ON CONFLICT(peer_id) DO UPDATE SET run_id = excluded.run_id,started_at = excluded.started_at",
     )
     .bind(peer)
@@ -446,7 +446,7 @@ pub async fn ensure_run(conn: &mut SqliteConnection, peer: &str) -> AppResult<St
     .bind(db::now())
     .execute(&mut *conn)
     .await?;
-    sqlx::query("DELETE FROM sync_byte_samples WHERE peer_id = ?")
+    sqlx::query("DELETE FROM sync_byte_samples WHERE peer_id = $1")
         .bind(peer)
         .execute(&mut *conn)
         .await?;
@@ -460,9 +460,9 @@ pub async fn record_progress(
     done: u64,
     delta: u64,
 ) -> AppResult<bool> {
-    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
+    let mut tx = crate::db::begin_write(&state.db, "global").await?;
     let updated = sqlx::query(
-        "UPDATE transfers SET bytes_done = ?,updated_at = ? WHERE id = ? AND status = 'running'",
+        "UPDATE transfers SET bytes_done = $1,updated_at = $2 WHERE id = $3 AND status = 'running'",
     )
     .bind(i64::try_from(done).map_err(AppError::internal)?)
     .bind(db::now())
@@ -474,13 +474,13 @@ pub async fn record_progress(
     }
     if delta > 0 {
         let now = chrono::Utc::now().timestamp_millis();
-        sqlx::query("INSERT INTO sync_byte_samples (peer_id,at,bytes) VALUES (?,?,?)")
+        sqlx::query("INSERT INTO sync_byte_samples (peer_id,at,bytes) VALUES ($1,$2,$3)")
             .bind(peer)
             .bind(now)
             .bind(i64::try_from(delta).map_err(AppError::internal)?)
             .execute(&mut *tx)
             .await?;
-        sqlx::query("DELETE FROM sync_byte_samples WHERE at <= ?")
+        sqlx::query("DELETE FROM sync_byte_samples WHERE at <= $1")
             .bind(now - 60_000)
             .execute(&mut *tx)
             .await?;
@@ -514,7 +514,7 @@ pub async fn changes(state: &AppState, peer: &str, after: i64) -> AppResult<Chan
     let name = state.instance_name().await;
     let mut tx = state.db.begin().await?;
     let events: Vec<(i64, String)> = sqlx::query_as(
-        "SELECT seq,transfer_id FROM sync_changes WHERE peer_id = ? AND seq > ? ORDER BY seq LIMIT ?",
+        "SELECT seq,transfer_id FROM sync_changes WHERE peer_id = $1 AND seq > $2 ORDER BY seq LIMIT $3",
     )
     .bind(peer)
     .bind(after)
@@ -581,7 +581,7 @@ type CachedProgress = (i64, Option<String>, Option<String>, Option<String>);
 
 pub async fn refresh(state: &AppState, peer: &net::Peer) -> Result<(), String> {
     let mut cursor: i64 =
-        sqlx::query_scalar("SELECT cursor FROM peer_sync_state WHERE peer_id = ?")
+        sqlx::query_scalar("SELECT cursor FROM peer_sync_state WHERE peer_id = $1")
             .bind(&peer.id)
             .fetch_optional(&state.db)
             .await
@@ -617,7 +617,7 @@ pub async fn refresh(state: &AppState, peer: &net::Peer) -> Result<(), String> {
         if batch.changes.is_empty() && !batch.more {
             // Unchanged recent snapshots skip the writer lock; the write path rechecks.
             let old: Option<CachedProgress> = sqlx::query_as(
-                "SELECT cursor,progress_json,error,updated_at FROM peer_sync_state WHERE peer_id = ?",
+                "SELECT cursor,progress_json,error,updated_at FROM peer_sync_state WHERE peer_id = $1",
             )
             .bind(&peer.id)
             .fetch_optional(&state.db)
@@ -638,7 +638,7 @@ pub async fn refresh(state: &AppState, peer: &net::Peer) -> Result<(), String> {
         let mut clock =
             db::WriterClock::start("peer_activity_snapshot", batch.changes.len() as u64);
         let mut conn = clock.acquire(&state.db).await.map_err(|e| e.to_string())?;
-        let mut tx = clock.begin(&mut conn).await.map_err(|e| e.to_string())?;
+        let mut tx = clock.begin(&mut conn, &format!("peer-activity:{}", peer.id)).await.map_err(|e| e.to_string())?;
         for change in &mut batch.changes {
             if let Some(row) = &mut change.activity {
                 if row.id != change.id
@@ -662,7 +662,7 @@ pub async fn refresh(state: &AppState, peer: &net::Peer) -> Result<(), String> {
                     row.outgoing = true;
                     row.peer_id = peer.id.clone();
                     sqlx::query(
-                        "INSERT INTO outgoing_sync (peer_id,id,activity_json) VALUES (?,?,?)
+                        "INSERT INTO outgoing_sync (peer_id,id,activity_json) VALUES ($1,$2,$3)
                          ON CONFLICT(peer_id,id) DO UPDATE SET activity_json = excluded.activity_json",
                     )
                     .bind(&peer.id).bind(&change.id)
@@ -671,7 +671,7 @@ pub async fn refresh(state: &AppState, peer: &net::Peer) -> Result<(), String> {
                     continue;
                 }
             }
-            sqlx::query("DELETE FROM outgoing_sync WHERE peer_id = ? AND id = ?")
+            sqlx::query("DELETE FROM outgoing_sync WHERE peer_id = $1 AND id = $2")
                 .bind(&peer.id)
                 .bind(&change.id)
                 .execute(&mut *tx)
@@ -679,7 +679,7 @@ pub async fn refresh(state: &AppState, peer: &net::Peer) -> Result<(), String> {
                 .map_err(|e| e.to_string())?;
         }
         let old: Option<CachedProgress> = sqlx::query_as(
-            "SELECT cursor,progress_json,error,updated_at FROM peer_sync_state WHERE peer_id = ?",
+            "SELECT cursor,progress_json,error,updated_at FROM peer_sync_state WHERE peer_id = $1",
         )
         .bind(&peer.id)
         .fetch_optional(&mut *tx)
@@ -699,7 +699,7 @@ pub async fn refresh(state: &AppState, peer: &net::Peer) -> Result<(), String> {
         });
         if changed || !recent {
             sqlx::query(
-                "INSERT INTO peer_sync_state (peer_id,cursor,progress_json,updated_at,error) VALUES (?,?,?,?,NULL)
+                "INSERT INTO peer_sync_state (peer_id,cursor,progress_json,updated_at,error) VALUES ($1,$2,$3,$4,NULL)
                  ON CONFLICT(peer_id) DO UPDATE SET cursor = excluded.cursor,progress_json = excluded.progress_json,
                      updated_at = excluded.updated_at,error = NULL",
             ).bind(&peer.id).bind(batch.cursor).bind(json).bind(updated_at)
@@ -719,7 +719,7 @@ pub async fn refresh(state: &AppState, peer: &net::Peer) -> Result<(), String> {
 
 pub async fn unavailable(state: &AppState, peer: &str, error: &str) {
     let updated = sqlx::query(
-        "INSERT INTO peer_sync_state (peer_id,error) VALUES (?,?)
+        "INSERT INTO peer_sync_state (peer_id,error) VALUES ($1,$2)
          ON CONFLICT(peer_id) DO UPDATE SET error = excluded.error
          WHERE peer_sync_state.error IS NOT excluded.error",
     )

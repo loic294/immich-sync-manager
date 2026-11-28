@@ -52,8 +52,8 @@ async fn fixture(status: u16) -> (Instance, Instance, net::Peer) {
 
 async fn ready(a: &Instance, peer: &net::Peer) -> bool {
     let snapshots = sqlx::query_scalar::<_, bool>(
-        "SELECT EXISTS(SELECT 1 FROM peer_sync_state WHERE peer_id=? AND error IS NULL)
-         AND EXISTS(SELECT 1 FROM peer_recovery_state WHERE peer_id=? AND error IS NULL)",
+        "SELECT EXISTS(SELECT 1 FROM peer_sync_state WHERE peer_id=$1 AND error IS NULL)
+         AND EXISTS(SELECT 1 FROM peer_recovery_state WHERE peer_id=$2 AND error IS NULL)",
     )
     .bind(&peer.id)
     .bind(&peer.id)
@@ -86,7 +86,7 @@ async fn failed_remote_operation(b: &Instance) {
     let peer = net::peers(&b.state).await.unwrap().remove(0);
     sqlx::query(
         "INSERT INTO operations(id,idempotency_key,principal,source,request_json,status,created_at)
-         VALUES('heartbeat-example','heartbeat',?,'peer','{}','failed',?)",
+         VALUES('heartbeat-example','heartbeat',$1,'peer','{}','failed',$2)",
     )
     .bind(format!("peer:{}", peer.id))
     .bind(crate::db::now())
@@ -312,7 +312,7 @@ async fn notification_client_healthy_stream_keeps_old_snapshots_available() {
         "title": "example.jpg", "state": "needs_decision", "code": "choose_version",
         "detail": null, "can_fix": false, "can_dismiss": false, "replacement_operation_id": null
     });
-    sqlx::query("INSERT INTO outgoing_recovery(peer_id,kind,target_id,view_json) VALUES (?, 'conflict', 'heartbeat-conflict', ?)")
+    sqlx::query("INSERT INTO outgoing_recovery(peer_id,kind,target_id,view_json) VALUES ($1, 'conflict', 'heartbeat-conflict', $2)")
         .bind(&peer.id)
         .bind(conflict.to_string())
         .execute(&a.state.db)
@@ -360,7 +360,7 @@ async fn notification_client_healthy_stream_keeps_old_snapshots_available() {
     );
     for table in ["peer_sync_state", "peer_recovery_state"] {
         let timestamp: String = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-            "SELECT updated_at FROM {table} WHERE peer_id=?"
+            "SELECT updated_at FROM {table} WHERE peer_id=$1"
         )))
         .bind(&peer.id)
         .fetch_one(&a.state.db)
@@ -696,7 +696,7 @@ async fn notification_client_retries_failed_snapshots_and_fetches_recovery_hints
     let remote_peer = net::peers(&b.state).await.unwrap().remove(0);
     sqlx::query(
         "INSERT INTO operations(id,idempotency_key,principal,source,request_json,status,created_at)
-             VALUES('failed-example','example',?,'peer','{}','failed',?)",
+             VALUES('failed-example','example',$1,'peer','{}','failed',$2)",
     )
     .bind(format!("peer:{}", remote_peer.id))
     .bind(crate::db::now())
@@ -706,7 +706,7 @@ async fn notification_client_retries_failed_snapshots_and_fetches_recovery_hints
     crate::peers::recovery::discover(&b.state).await.unwrap();
     wait("recovery hint fetches receiver-owned evidence", || async {
             sqlx::query_scalar::<_, bool>(
-                "SELECT EXISTS(SELECT 1 FROM outgoing_recovery WHERE peer_id=? AND target_id='failed-example')",
+                "SELECT EXISTS(SELECT 1 FROM outgoing_recovery WHERE peer_id=$1 AND target_id='failed-example')",
             ).bind(&peer.id).fetch_one(&a.state.db).await.unwrap()
         }).await;
 }
@@ -759,7 +759,7 @@ async fn notification_client_stalled_recovery_keeps_sync_page_fresh_without_veri
     wait("activity persisted while recovery is stalled", || async {
         sqlx::query_scalar::<_, bool>(
             "SELECT EXISTS(SELECT 1 FROM peer_sync_state
-             WHERE peer_id=? AND error IS NULL AND updated_at IS NOT NULL)",
+             WHERE peer_id=$1 AND error IS NULL AND updated_at IS NOT NULL)",
         )
         .bind(&peer.id)
         .fetch_one(&a.state.db)
@@ -897,7 +897,7 @@ async fn activity_repeated_updates_coalesce_and_preserve_paging_and_deletion() {
             .unwrap();
     }
     let events: Vec<(i64, String)> = sqlx::query_as(
-        "SELECT seq,transfer_id FROM sync_changes WHERE peer_id=? AND seq>? ORDER BY seq",
+        "SELECT seq,transfer_id FROM sync_changes WHERE peer_id=$1 AND seq>$2 ORDER BY seq",
     )
     .bind(&remote_peer)
     .bind(before)
@@ -922,7 +922,7 @@ async fn activity_repeated_updates_coalesce_and_preserve_paging_and_deletion() {
     assert_eq!(page["changes"][0]["activity"]["bytes_done"], 200);
     activity::refresh(&a.state, &peer).await.unwrap();
     let mirrored: String =
-        sqlx::query_scalar("SELECT activity_json FROM outgoing_sync WHERE peer_id=? AND id=?")
+        sqlx::query_scalar("SELECT activity_json FROM outgoing_sync WHERE peer_id=$1 AND id=$2")
             .bind(&peer.id)
             .bind(&transfer)
             .fetch_one(&a.state.db)
@@ -936,13 +936,13 @@ async fn activity_repeated_updates_coalesce_and_preserve_paging_and_deletion() {
     // Exactly one page of genuine tombstones, then a later update to the live transfer.
     sqlx::query(
         "WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i<499)
-         INSERT INTO sync_changes(transfer_id,peer_id) SELECT 'deleted-example-' || i,? FROM n",
+         INSERT INTO sync_changes(transfer_id,peer_id) SELECT 'deleted-example-' || i,$1 FROM n",
     )
     .bind(&remote_peer)
     .execute(&b.state.db)
     .await
     .unwrap();
-    let boundary: i64 = sqlx::query_scalar("SELECT MAX(seq) FROM sync_changes WHERE peer_id=?")
+    let boundary: i64 = sqlx::query_scalar("SELECT MAX(seq) FROM sync_changes WHERE peer_id=$1")
         .bind(&remote_peer)
         .fetch_one(&b.state.db)
         .await
@@ -978,7 +978,7 @@ async fn activity_repeated_updates_coalesce_and_preserve_paging_and_deletion() {
     assert_eq!(page["changes"][0]["activity"]["bytes_done"], 400);
     activity::refresh(&a.state, &peer).await.unwrap();
     let mirrored: String =
-        sqlx::query_scalar("SELECT activity_json FROM outgoing_sync WHERE peer_id=? AND id=?")
+        sqlx::query_scalar("SELECT activity_json FROM outgoing_sync WHERE peer_id=$1 AND id=$2")
             .bind(&peer.id)
             .bind(&transfer)
             .fetch_one(&a.state.db)
@@ -990,7 +990,7 @@ async fn activity_repeated_updates_coalesce_and_preserve_paging_and_deletion() {
     );
 
     let before_delete = page["cursor"].as_i64().unwrap();
-    sqlx::query("DELETE FROM transfers WHERE id=?")
+    sqlx::query("DELETE FROM transfers WHERE id=$1")
         .bind(&transfer)
         .execute(&b.state.db)
         .await
@@ -1007,7 +1007,7 @@ async fn activity_repeated_updates_coalesce_and_preserve_paging_and_deletion() {
     assert!(page["changes"][0]["activity"].is_null());
     activity::refresh(&a.state, &peer).await.unwrap();
     let remaining: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM outgoing_sync WHERE peer_id=? AND id=?")
+        sqlx::query_scalar("SELECT COUNT(*) FROM outgoing_sync WHERE peer_id=$1 AND id=$2")
             .bind(&peer.id)
             .bind(&transfer)
             .fetch_one(&a.state.db)
@@ -1095,7 +1095,7 @@ async fn receiver_activity_does_not_wait_for_unrelated_recovery_discovery() {
     // Undiscovered recovery unrelated to the activity rows, then an unrelated SQLite writer.
     sqlx::query(
         "INSERT INTO operations(id,idempotency_key,principal,source,request_json,status,created_at)
-         VALUES('unrelated-example','unrelated',?,'peer','{}','failed',?)",
+         VALUES('unrelated-example','unrelated',$1,'peer','{}','failed',$2)",
     )
     .bind(format!("peer:{remote_peer}"))
     .bind(crate::db::now())
@@ -1103,13 +1103,13 @@ async fn receiver_activity_does_not_wait_for_unrelated_recovery_discovery() {
     .await
     .unwrap();
     // Recently seen peers need no last-seen write, isolating discovery as the only writer.
-    sqlx::query("UPDATE peers SET status='online',last_seen_at=?")
+    sqlx::query("UPDATE peers SET status='online',last_seen_at=$1")
         .bind(crate::db::now())
         .execute(&b.state.db)
         .await
         .unwrap();
-    let mut writer = b.state.db.begin_with("BEGIN IMMEDIATE").await.unwrap();
-    sqlx::query("UPDATE peers SET last_error='held' WHERE id=?")
+    let mut writer = crate::db::begin_write(&b.state.db, "global").await.unwrap();
+    sqlx::query("UPDATE peers SET last_error='held' WHERE id=$1")
         .bind(&remote_peer)
         .execute(&mut *writer)
         .await
@@ -1136,13 +1136,13 @@ async fn receiver_activity_does_not_wait_for_unrelated_recovery_discovery() {
     writer.rollback().await.unwrap();
 
     // A selected row that needs discovery waits for the writer instead of omitting recovery.
-    sqlx::query("UPDATE transfers SET status='failed',error='synthetic' WHERE id=?")
+    sqlx::query("UPDATE transfers SET status='failed',error='synthetic' WHERE id=$1")
         .bind(&transfer)
         .execute(&b.state.db)
         .await
         .unwrap();
-    let mut writer = b.state.db.begin_with("BEGIN IMMEDIATE").await.unwrap();
-    sqlx::query("UPDATE peers SET last_error='held again' WHERE id=?")
+    let mut writer = crate::db::begin_write(&b.state.db, "global").await.unwrap();
+    sqlx::query("UPDATE peers SET last_error='held again' WHERE id=$1")
         .bind(&remote_peer)
         .execute(&mut *writer)
         .await
@@ -1194,7 +1194,7 @@ async fn competing_writer(
     let mut worst = Duration::ZERO;
     while !stop.load(Ordering::SeqCst) {
         let started = std::time::Instant::now();
-        sqlx::query("UPDATE peers SET last_error=? WHERE id=?")
+        sqlx::query("UPDATE peers SET last_error=$1 WHERE id=$2")
             .bind(crate::db::now())
             .bind(&peer)
             .execute(&state.db)
@@ -1232,14 +1232,14 @@ async fn measure_activity_page_discovery() {
     sqlx::query(
         "WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i < 4999)
          INSERT INTO operations(id,idempotency_key,principal,source,request_json,status,created_at)
-         SELECT 'backlog-' || i,'backlog-' || i,?,'peer','{}','failed',? FROM n",
+         SELECT 'backlog-' || i,'backlog-' || i,$1,'peer','{}','failed',$2 FROM n",
     )
     .bind(format!("peer:{}", remote_peer.id))
     .bind(crate::db::now())
     .execute(&b.state.db)
     .await
     .unwrap();
-    sqlx::query("UPDATE peers SET status='online',last_seen_at=?")
+    sqlx::query("UPDATE peers SET status='online',last_seen_at=$1")
         .bind(crate::db::now())
         .execute(&b.state.db)
         .await
@@ -1308,8 +1308,8 @@ async fn measure_activity_page_discovery() {
                 .await
                 .unwrap();
         }
-        let mut writer = b.state.db.begin_with("BEGIN IMMEDIATE").await.unwrap();
-        sqlx::query("UPDATE peers SET last_error='held' WHERE id=?")
+        let mut writer = crate::db::begin_write(&b.state.db, "global").await.unwrap();
+        sqlx::query("UPDATE peers SET last_error='held' WHERE id=$1")
             .bind(&remote_peer.id)
             .execute(&mut *writer)
             .await
@@ -1358,7 +1358,7 @@ async fn measure_recovery_refresh_contention() {
     sqlx::query(
         "WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i < 4999)
          INSERT INTO operations(id,idempotency_key,principal,source,request_json,status,created_at)
-         SELECT printf('measure-%04d',i),'measure-' || i,?,'peer','{}','failed',? FROM n",
+         SELECT printf('measure-%04d',i),'measure-' || i,$1,'peer','{}','failed',$2 FROM n",
     )
     .bind(format!("peer:{}", remote_peer.id))
     .bind(crate::db::now())
@@ -1394,7 +1394,7 @@ async fn measure_recovery_refresh_contention() {
         let peer_id = peer_id.clone();
         async move {
             let rows: Vec<(String, String, String)> = sqlx::query_as(
-                "SELECT kind,target_id,view_json FROM outgoing_recovery WHERE peer_id=?
+                "SELECT kind,target_id,view_json FROM outgoing_recovery WHERE peer_id=$1
                  ORDER BY target_id",
             )
             .bind(&peer_id)
@@ -1434,7 +1434,7 @@ async fn measure_recovery_refresh_contention() {
             for _ in 0..RUNS {
                 match scenario {
                     "5,000 inserted" => {
-                        sqlx::query("DELETE FROM outgoing_recovery WHERE peer_id=?")
+                        sqlx::query("DELETE FROM outgoing_recovery WHERE peer_id=$1")
                             .bind(&peer.id)
                             .execute(&a.state.db)
                             .await
@@ -1443,7 +1443,7 @@ async fn measure_recovery_refresh_contention() {
                     "5,000 changed" => {
                         sqlx::query(
                             "UPDATE outgoing_recovery SET view_json=json_object('stale',rowid)
-                             WHERE peer_id=?",
+                             WHERE peer_id=$1",
                         )
                         .bind(&peer.id)
                         .execute(&a.state.db)
@@ -1452,7 +1452,7 @@ async fn measure_recovery_refresh_contention() {
                     }
                     _ => {
                         // Keep the 10 s recency window open so this measures the read-only path.
-                        sqlx::query("UPDATE peer_recovery_state SET updated_at=? WHERE peer_id=?")
+                        sqlx::query("UPDATE peer_recovery_state SET updated_at=$1 WHERE peer_id=$2")
                             .bind(crate::db::now())
                             .bind(&peer.id)
                             .execute(&a.state.db)
@@ -1495,7 +1495,7 @@ async fn measure_recovery_refresh_contention() {
                 }
                 assert_eq!(mirrored().await, expected, "{scenario}: mirror matches GET");
                 let error: Option<String> =
-                    sqlx::query_scalar("SELECT error FROM peer_recovery_state WHERE peer_id=?")
+                    sqlx::query_scalar("SELECT error FROM peer_recovery_state WHERE peer_id=$1")
                         .bind(&peer.id)
                         .fetch_one(&a.state.db)
                         .await
@@ -1534,7 +1534,7 @@ async fn measure_recovery_refresh_contention() {
     // Semantic write counts, measured after timing so audit triggers do not inflate it.
     audit_writes(&a).await;
     sqlx::query(
-        "UPDATE outgoing_recovery SET view_json=json_object('stale',rowid) WHERE peer_id=?",
+        "UPDATE outgoing_recovery SET view_json=json_object('stale',rowid) WHERE peer_id=$1",
     )
     .bind(&peer.id)
     .execute(&a.state.db)
@@ -1592,7 +1592,7 @@ async fn unchanged_peer_snapshots_do_not_rewrite_mirrors() {
         "title": "stale.jpg", "state": "needs_decision", "code": "choose_version",
         "detail": null, "can_fix": false, "can_dismiss": false, "replacement_operation_id": null
     });
-    sqlx::query("INSERT INTO outgoing_recovery(peer_id,kind,target_id,view_json) VALUES (?, 'conflict', 'stale-example', ?)")
+    sqlx::query("INSERT INTO outgoing_recovery(peer_id,kind,target_id,view_json) VALUES ($1, 'conflict', 'stale-example', $2)")
         .bind(&peer.id)
         .bind(stale.to_string())
         .execute(&a.state.db)
@@ -1625,7 +1625,7 @@ async fn unchanged_peer_snapshots_do_not_rewrite_mirrors() {
         "old unchanged snapshots refresh only their timestamps"
     );
     let mirrored: Vec<String> =
-        sqlx::query_scalar("SELECT target_id FROM outgoing_recovery WHERE peer_id=?")
+        sqlx::query_scalar("SELECT target_id FROM outgoing_recovery WHERE peer_id=$1")
             .bind(&peer.id)
             .fetch_all(&a.state.db)
             .await
@@ -1650,7 +1650,7 @@ async fn unchanged_recent_refresh_skips_the_writer_lock_and_changes_still_persis
         .unwrap();
     assert_eq!(mode, "wal");
 
-    let writer = a.state.db.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    let writer = crate::db::begin_write(&a.state.db, "global").await.unwrap();
     tokio::time::timeout(Duration::from_secs(3), async {
         crate::peers::recovery::refresh(&a.state, &peer)
             .await
@@ -1666,19 +1666,19 @@ async fn unchanged_recent_refresh_skips_the_writer_lock_and_changes_still_persis
         "title": "stale.jpg", "state": "needs_decision", "code": "choose_version",
         "detail": null, "can_fix": false, "can_dismiss": false, "replacement_operation_id": null
     });
-    sqlx::query("INSERT INTO outgoing_recovery(peer_id,kind,target_id,view_json) VALUES (?, 'conflict', 'stale-example', ?)")
+    sqlx::query("INSERT INTO outgoing_recovery(peer_id,kind,target_id,view_json) VALUES ($1, 'conflict', 'stale-example', $2)")
         .bind(&peer.id)
         .bind(stale.to_string())
         .execute(&a.state.db)
         .await
         .unwrap();
     let before: Option<String> =
-        sqlx::query_scalar("SELECT updated_at FROM peer_recovery_state WHERE peer_id=?")
+        sqlx::query_scalar("SELECT updated_at FROM peer_recovery_state WHERE peer_id=$1")
             .bind(&peer.id)
             .fetch_one(&a.state.db)
             .await
             .unwrap();
-    let writer = a.state.db.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    let writer = crate::db::begin_write(&a.state.db, "global").await.unwrap();
     let changed = tokio::spawn({
         let state = a.state.clone();
         let peer = peer.clone();
@@ -1696,14 +1696,14 @@ async fn unchanged_recent_refresh_skips_the_writer_lock_and_changes_still_persis
         .unwrap()
         .unwrap();
     let mirrored: Vec<String> =
-        sqlx::query_scalar("SELECT target_id FROM outgoing_recovery WHERE peer_id=?")
+        sqlx::query_scalar("SELECT target_id FROM outgoing_recovery WHERE peer_id=$1")
             .bind(&peer.id)
             .fetch_all(&a.state.db)
             .await
             .unwrap();
     assert_eq!(mirrored, ["heartbeat-example"]);
     let after: Option<String> =
-        sqlx::query_scalar("SELECT updated_at FROM peer_recovery_state WHERE peer_id=?")
+        sqlx::query_scalar("SELECT updated_at FROM peer_recovery_state WHERE peer_id=$1")
             .bind(&peer.id)
             .fetch_one(&a.state.db)
             .await
@@ -1722,7 +1722,7 @@ async fn recovery_snapshot_started_before_acceptance_keeps_it_until_a_later_snap
     let share = crate::peers::shares(&b.state).await.unwrap().remove(0);
     sqlx::query(
         "INSERT INTO transfers (id,peer_id,share_id,rel_path,sha256,size,vv_json,status,queued_at,updated_at,error)
-         VALUES ('late-accept',?,?, 'photo.xmp',?,3,'{}','failed',?,?, 'peer unavailable')",
+         VALUES ('late-accept',$1,$2, 'photo.xmp',$3,3,'{}','failed',$4,$5, 'peer unavailable')",
     )
     .bind(&owner.id)
     .bind(&share.id)
@@ -1763,7 +1763,7 @@ async fn recovery_snapshot_started_before_acceptance_keeps_it_until_a_later_snap
     ] {
         sqlx::query(statement).execute(&a.state.db).await.unwrap();
     }
-    sqlx::query("DELETE FROM _sqlx_migrations WHERE version=?")
+    sqlx::query("DELETE FROM _sqlx_migrations WHERE version=$1")
         .bind(migration)
         .execute(&a.state.db)
         .await
@@ -1777,7 +1777,7 @@ async fn recovery_snapshot_started_before_acceptance_keeps_it_until_a_later_snap
     .execute(&a.state.db)
     .await
     .unwrap();
-    sqlx::query("DELETE FROM peer_recovery_state WHERE peer_id=?")
+    sqlx::query("DELETE FROM peer_recovery_state WHERE peer_id=$1")
         .bind(&receiver.id)
         .execute(&a.state.db)
         .await
@@ -1793,7 +1793,7 @@ async fn recovery_snapshot_started_before_acceptance_keeps_it_until_a_later_snap
     .unwrap();
     let legacy: (String, i64) = sqlx::query_as(
         "SELECT state,accepted_generation FROM outgoing_recovery_requests
-         WHERE peer_id=? AND target_id='legacy-accept'",
+         WHERE peer_id=$1 AND target_id='legacy-accept'",
     )
     .bind(&receiver.id)
     .fetch_one(&a.state.db)
@@ -1801,7 +1801,7 @@ async fn recovery_snapshot_started_before_acceptance_keeps_it_until_a_later_snap
     .unwrap();
     assert_eq!(legacy, ("accepted".to_owned(), 0));
     let state_exists: bool =
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM peer_recovery_state WHERE peer_id=?)")
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM peer_recovery_state WHERE peer_id=$1)")
             .bind(&receiver.id)
             .fetch_one(&a.state.db)
             .await
@@ -1832,7 +1832,7 @@ async fn recovery_snapshot_started_before_acceptance_keeps_it_until_a_later_snap
     let generation: (i64, i64) = sqlx::query_as(
         "SELECT s.acceptance_generation,r.accepted_generation
          FROM peer_recovery_state s JOIN outgoing_recovery_requests r ON r.peer_id=s.peer_id
-         WHERE s.peer_id=? AND r.target_id='late-accept'",
+         WHERE s.peer_id=$1 AND r.target_id='late-accept'",
     )
     .bind(&receiver.id)
     .fetch_one(&a.state.db)
@@ -1894,7 +1894,7 @@ async fn recovery_acceptance_counter_exhaustion_fails_closed() {
     .await
     .unwrap();
     sqlx::query(
-        "UPDATE peer_recovery_state SET acceptance_generation=9223372036854775807 WHERE peer_id=?",
+        "UPDATE peer_recovery_state SET acceptance_generation=9223372036854775807 WHERE peer_id=$1",
     )
     .bind(&peer.id)
     .execute(&a.state.db)
@@ -1906,7 +1906,7 @@ async fn recovery_acceptance_counter_exhaustion_fails_closed() {
     assert_eq!(error.code(), "peer_recovery_generation_exhausted");
     let counter: (i64, String) = sqlx::query_as(
         "SELECT acceptance_generation,typeof(acceptance_generation)
-         FROM peer_recovery_state WHERE peer_id=?",
+         FROM peer_recovery_state WHERE peer_id=$1",
     )
     .bind(&peer.id)
     .fetch_one(&a.state.db)
@@ -1914,7 +1914,7 @@ async fn recovery_acceptance_counter_exhaustion_fails_closed() {
     .unwrap();
     assert_eq!(counter, (i64::MAX, "integer".to_owned()));
     let accepted: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM outgoing_recovery_requests WHERE peer_id=? AND state='accepted'",
+        "SELECT COUNT(*) FROM outgoing_recovery_requests WHERE peer_id=$1 AND state='accepted'",
     )
     .bind(&peer.id)
     .fetch_one(&a.state.db)

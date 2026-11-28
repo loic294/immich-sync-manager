@@ -84,10 +84,10 @@ pub async fn expect_writes(state: &AppState, items: &[Expected]) -> AppResult<()
                     .max(super::DEFAULT_POLL_SECS),
         );
     let expires = now_ms().saturating_add(ttl_ms);
-    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
+    let mut tx = crate::db::begin_write(&state.db, "global").await?;
     for item in items {
         sqlx::query(
-            "INSERT INTO self_writes (path, is_tree, size, mtime_ns, expires_at) VALUES (?, ?, ?, ?, ?)",
+            "INSERT INTO self_writes (path, is_tree, size, mtime_ns, expires_at) VALUES ($1, $2, $3, $4, $5)",
         )
         .bind(item.path.to_string_lossy().into_owned())
         .bind(item.is_tree)
@@ -103,7 +103,7 @@ pub async fn expect_writes(state: &AppState, items: &[Expected]) -> AppResult<()
 
 /// Unexpired records; expired ones are pruned.
 pub(crate) async fn load(state: &AppState, now_ms: i64) -> AppResult<Vec<Record>> {
-    sqlx::query("DELETE FROM self_writes WHERE expires_at <= ?")
+    sqlx::query("DELETE FROM self_writes WHERE expires_at <= $1")
         .bind(now_ms)
         .execute(&state.db)
         .await?;

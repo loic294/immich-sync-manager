@@ -78,7 +78,7 @@ async fn conflict_http_filters_preserve_include_resolved_and_support_resolved_on
         sqlx::query(
             "INSERT INTO conflicts(id,share_id,rel_path,kind,detail,local_json,remote_json,
              remote_vv_json,peer_id,status,created_at)
-             VALUES (?,'share',?,'changed_on_both','synthetic conflict',?,?,'{}','former-peer',?,?)",
+             VALUES ($1,'share',$2,'changed_on_both','synthetic conflict',$3,$4,'{}','former-peer',$5,$6)",
         )
         .bind(id)
         .bind(path)
@@ -152,7 +152,7 @@ async fn conflict_http_filters_preserve_include_resolved_and_support_resolved_on
     ] {
         sqlx::query(
             "INSERT INTO sync_recovery(id,kind,target_id,state,created_at,updated_at)
-             VALUES ('status','conflict','open',?,?,?)
+             VALUES ('status','conflict','open',$1,$2,$3)
              ON CONFLICT(kind,target_id) DO UPDATE SET state=excluded.state",
         )
         .bind(state)
@@ -209,7 +209,7 @@ async fn conflict_http_filters_preserve_include_resolved_and_support_resolved_on
 async fn watch_snapshot_ranges_keep_exact_paths_without_adjacent_prefixes_or_duplicates() {
     let h = harness().await;
     sqlx::query(
-        "INSERT INTO mappings(root_id,name,container_path,created_at) VALUES('photos','Archive','/photos',?)",
+        "INSERT INTO mappings(root_id,name,container_path,created_at) VALUES('photos','Archive','/photos',$1)",
     )
     .bind(crate::db::now())
     .execute(&h.state.db)
@@ -223,7 +223,7 @@ async fn watch_snapshot_ranges_keep_exact_paths_without_adjacent_prefixes_or_dup
         "trip2",
     ] {
         sqlx::query(
-            "INSERT INTO watch_snapshot(root_id,rel_path,size,mtime_ns,inode) VALUES('photos',?,1,2,3)",
+            "INSERT INTO watch_snapshot(root_id,rel_path,size,mtime_ns,inode) VALUES('photos',$1,1,2,3)",
         )
         .bind(path)
         .execute(&h.state.db)
@@ -381,7 +381,7 @@ async fn attention_covers_standalone_local_conditions_and_clears_resolved_source
     };
     sqlx::query(
         "INSERT INTO immich_servers(id,name,url,compatible,maintenance_json,created_at)
-         VALUES ('server','Example','https://immich.example',0,?,?)",
+         VALUES ('server','Example','https://immich.example',0,$1,$2)",
     )
     .bind(serde_json::to_string(&maintenance).unwrap())
     .bind(crate::db::now())
@@ -395,14 +395,14 @@ async fn attention_covers_standalone_local_conditions_and_clears_resolved_source
     .execute(&h.state.db)
     .await
     .unwrap();
-    sqlx::query("INSERT INTO watch_status(root_id,paused,last_pass_at) VALUES ('photos',1,?)")
+    sqlx::query("INSERT INTO watch_status(root_id,paused,last_pass_at) VALUES ('photos',1,$1)")
         .bind(crate::db::now())
         .execute(&h.state.db)
         .await
         .unwrap();
     sqlx::query(
         "INSERT INTO scan_schedule(library_id,server_id,last_error,last_finished_at)
-         VALUES ('library','server','synthetic scan failure',?)",
+         VALUES ('library','server','synthetic scan failure',$1)",
     )
     .bind(crate::db::now())
     .execute(&h.state.db)
@@ -419,7 +419,7 @@ async fn attention_covers_standalone_local_conditions_and_clears_resolved_source
         sqlx::query(
             "INSERT INTO conflicts(id,share_id,rel_path,kind,detail,local_json,remote_json,
                                    remote_vv_json,peer_id,status,created_at)
-             VALUES (?,'share',?,'edit','synthetic conflict','{}','{}','{}','former-peer','open',?)",
+             VALUES ($1,'share',$2,'edit','synthetic conflict','{}','{}','{}','former-peer','open',$3)",
         ).bind(format!("decision-{i}")).bind(format!("photo-{i}.jpg"))
             .bind(crate::db::now()).execute(&mut *tx).await.unwrap();
     }
@@ -498,7 +498,7 @@ async fn attention_covers_standalone_local_conditions_and_clears_resolved_source
         .unwrap();
     assert_eq!(failed_scan["count"], 0);
     assert_eq!(failed_scan["blocks_work"], false);
-    sqlx::query("UPDATE immich_servers SET compatible=1,maintenance_json=?")
+    sqlx::query("UPDATE immich_servers SET compatible=1,maintenance_json=$1")
         .bind(serde_json::to_string(&ism_core::maintenance::MaintenanceState::default()).unwrap())
         .execute(&h.state.db)
         .await
@@ -525,7 +525,7 @@ async fn attention_covers_standalone_local_conditions_and_clears_resolved_source
 
     sqlx::query(
         "INSERT INTO peers(id,name,url,secret_enc,status,created_at)
-         VALUES ('peer','Example','https://peer.example','unused','online',?)",
+         VALUES ('peer','Example','https://peer.example','unused','online',$1)",
     )
     .bind(crate::db::now())
     .execute(&h.state.db)
@@ -558,7 +558,7 @@ async fn attention_covers_standalone_local_conditions_and_clears_resolved_source
             "blocked",
         ),
     ] {
-        sqlx::query("UPDATE immich_servers SET maintenance_json=?")
+        sqlx::query("UPDATE immich_servers SET maintenance_json=$1")
             .bind(
                 serde_json::to_string(&ism_core::maintenance::MaintenanceState {
                     phase,
@@ -585,7 +585,7 @@ async fn attention_covers_standalone_local_conditions_and_clears_resolved_source
             "Remote coverage is unavailable"
         );
     }
-    sqlx::query("UPDATE immich_servers SET maintenance_json=?")
+    sqlx::query("UPDATE immich_servers SET maintenance_json=$1")
         .bind(serde_json::to_string(&ism_core::maintenance::MaintenanceState::default()).unwrap())
         .execute(&h.state.db)
         .await
@@ -714,7 +714,7 @@ async fn attention_rechecks_override_expiry_allowed_hours_and_retry_eligibility(
     h.map_root().await;
     sqlx::query(
         "INSERT INTO peers(id,name,url,secret_enc,status,created_at)
-         VALUES ('peer','Example','https://peer.example','unused','online',?)",
+         VALUES ('peer','Example','https://peer.example','unused','online',$1)",
     )
     .bind(crate::db::now())
     .execute(&h.state.db)
@@ -729,7 +729,7 @@ async fn attention_rechecks_override_expiry_allowed_hours_and_retry_eligibility(
     .unwrap();
     sqlx::query(
         "INSERT INTO transfers(id,peer_id,share_id,rel_path,sha256,size,vv_json,status,queued_at,updated_at)
-         VALUES ('transfer','peer','share','photo.jpg','synthetic',1,'{}','queued',?,?)",
+         VALUES ('transfer','peer','share','photo.jpg','synthetic',1,'{}','queued',$1,$2)",
     ).bind(crate::db::now()).bind(crate::db::now()).execute(&h.state.db).await.unwrap();
     crate::db::set_setting(
         &h.state.db,
@@ -742,7 +742,7 @@ async fn attention_rechecks_override_expiry_allowed_hours_and_retry_eligibility(
     let until = crate::db::ts(chrono::Utc::now() + chrono::Duration::minutes(5));
     sqlx::query(
         "INSERT INTO overrides(id,share_id,peer_id,until,reason,created_at)
-         VALUES ('override','share','peer',?,'synthetic',?)",
+         VALUES ('override','share','peer',$1,'synthetic',$2)",
     )
     .bind(&until)
     .bind(crate::db::now())
@@ -767,7 +767,7 @@ async fn attention_rechecks_override_expiry_allowed_hours_and_retry_eligibility(
             .iter()
             .any(|item| item["code"] == "transfer_scheduled")
     );
-    sqlx::query("UPDATE overrides SET revoked_at=?")
+    sqlx::query("UPDATE overrides SET revoked_at=$1")
         .bind(crate::db::now())
         .execute(&h.state.db)
         .await
@@ -811,7 +811,7 @@ async fn attention_rechecks_override_expiry_allowed_hours_and_retry_eligibility(
     let transition = crate::db::parse_ts(item["recheck_at"].as_str().unwrap()).unwrap();
     assert!(transition > now && transition <= now + chrono::Duration::hours(1));
     assert_eq!(transition.format("%H:%M").to_string(), end);
-    sqlx::query("UPDATE transfers SET attempts=1,updated_at=?")
+    sqlx::query("UPDATE transfers SET attempts=1,updated_at=$1")
         .bind(crate::db::now())
         .execute(&h.state.db)
         .await
@@ -856,7 +856,7 @@ async fn attention_requires_admin_and_distinguishes_recovery_from_historical_fai
         sqlx::query(
             "INSERT INTO operations
              (id,idempotency_key,principal,source,request_json,status,created_at,finished_at,handled_at,recovery_resolved)
-             VALUES (?,?,'admin','admin','{}',?,'2026-01-01T00:00:00Z','2026-01-01T00:01:00Z',?,?)",
+             VALUES ($1,$2,'admin','admin','{}',$3,'2026-01-01T00:00:00Z','2026-01-01T00:01:00Z',$4,$5)",
         )
         .bind(id)
         .bind(id)
@@ -926,7 +926,7 @@ async fn attention_reports_queue_scope_and_invalid_schedule_without_guessing_sta
     ] {
         sqlx::query(
             "INSERT INTO peers(id,name,url,instance_id,secret_enc,status,created_at)
-             VALUES (?,?,?,?,'unused',?,?)",
+             VALUES ($1,$2,$3,$4,'unused',$5,$6)",
         )
         .bind(id)
         .bind(id)
@@ -955,7 +955,7 @@ async fn attention_reports_queue_scope_and_invalid_schedule_without_guessing_sta
         for i in 0..count {
             sqlx::query(
                 "INSERT INTO transfers(id,peer_id,share_id,rel_path,sha256,size,vv_json,status,queued_at,updated_at)
-                 VALUES (?,?,'share',?,'example',10,'{}','queued',?,?)",
+                 VALUES ($1,$2,'share',$3,'example',10,'{}','queued',$4,$5)",
             )
             .bind(format!("{peer}-{i}"))
             .bind(peer)
@@ -970,7 +970,7 @@ async fn attention_reports_queue_scope_and_invalid_schedule_without_guessing_sta
     sqlx::query(
         "INSERT INTO transfers(id,peer_id,share_id,rel_path,sha256,size,vv_json,status,error,queued_at,updated_at)
          VALUES ('failed-transfer','ordinary-peer','share','failed.example.jpg','example',10,'{}','failed',
-                 'synthetic diagnostic detail',?,?)",
+                 'synthetic diagnostic detail',$1,$2)",
     )
     .bind(crate::db::now())
     .bind(crate::db::now())
@@ -979,7 +979,7 @@ async fn attention_reports_queue_scope_and_invalid_schedule_without_guessing_sta
     .unwrap();
     sqlx::query(
         "INSERT INTO overrides(id,peer_id,until,reason,created_at)
-         VALUES ('override','override-peer',?,'test',?)",
+         VALUES ('override','override-peer',$1,'test',$2)",
     )
     .bind(crate::db::ts(
         chrono::Utc::now() + chrono::Duration::days(1),
@@ -1069,7 +1069,7 @@ async fn attention_reports_queue_scope_and_invalid_schedule_without_guessing_sta
     );
     assert!(items.iter().all(|item| item["state"] != "stalled"));
 
-    sqlx::query("UPDATE overrides SET revoked_at=? WHERE id='override'")
+    sqlx::query("UPDATE overrides SET revoked_at=$1 WHERE id='override'")
         .bind(crate::db::now())
         .execute(&h.state.db)
         .await
@@ -1099,7 +1099,7 @@ async fn attention_reports_queue_scope_and_invalid_schedule_without_guessing_sta
         ("ordinary-peer-0", crate::db::now()),
         ("ordinary-peer-1", chrono::Utc::now().to_rfc3339()),
     ] {
-        sqlx::query("UPDATE transfers SET attempts=2,updated_at=? WHERE id=?")
+        sqlx::query("UPDATE transfers SET attempts=2,updated_at=$1 WHERE id=$2")
             .bind(updated_at)
             .bind(id)
             .execute(&h.state.db)
@@ -1157,7 +1157,7 @@ async fn attention_reports_queue_scope_and_invalid_schedule_without_guessing_sta
 
     sqlx::query(
         "INSERT INTO operations(id,idempotency_key,principal,source,request_json,status,created_at)
-         VALUES ('active','active','admin','admin','{}','running',?)",
+         VALUES ('active','active','admin','admin','{}','running',$1)",
     )
     .bind(crate::db::now())
     .execute(&h.state.db)
@@ -1170,7 +1170,7 @@ async fn attention_reports_queue_scope_and_invalid_schedule_without_guessing_sta
         })
     };
     for status in ["running", "waiting_maintenance"] {
-        sqlx::query("UPDATE operations SET status=? WHERE id='active'")
+        sqlx::query("UPDATE operations SET status=$1 WHERE id='active'")
             .bind(status)
             .execute(&h.state.db)
             .await
@@ -1196,7 +1196,7 @@ async fn attention_distinguishes_fresh_receiver_failures_from_stale_peer_evidenc
     ] {
         sqlx::query(
             "INSERT INTO peers(id,name,url,instance_id,secret_enc,status,created_at)
-             VALUES (?,?,?,?,'unused','online',?)",
+             VALUES ($1,$2,$3,$4,'unused','online',$5)",
         )
         .bind(peer)
         .bind(peer)
@@ -1209,7 +1209,7 @@ async fn attention_distinguishes_fresh_receiver_failures_from_stale_peer_evidenc
         let progress = serde_json::to_string(&ism_core::dto::SyncProgress::default()).unwrap();
         sqlx::query(
             "INSERT INTO peer_sync_state(peer_id,cursor,progress_json,updated_at)
-             VALUES (?,0,?,?)",
+             VALUES ($1,0,$2,$3)",
         )
         .bind(peer)
         .bind(progress)
@@ -1235,7 +1235,7 @@ async fn attention_distinguishes_fresh_receiver_failures_from_stale_peer_evidenc
             "finished_at": null,
             "operation_id": null
         });
-        sqlx::query("INSERT INTO outgoing_sync(peer_id,id,activity_json) VALUES (?,?,?)")
+        sqlx::query("INSERT INTO outgoing_sync(peer_id,id,activity_json) VALUES ($1,$2,$3)")
             .bind(peer)
             .bind(format!("{peer}-file"))
             .bind(transfer.to_string())
@@ -1350,7 +1350,7 @@ async fn partially_received_peer_snapshot_is_not_reported_as_current() {
     });
     sqlx::query(
         "INSERT INTO peers(id,name,url,instance_id,secret_enc,status,created_at)
-         VALUES ('peer','Peer example',?,'remote','unused','online',?)",
+         VALUES ('peer','Peer example',$1,'remote','unused','online',$2)",
     )
     .bind(&url)
     .bind(crate::db::now())
@@ -1359,7 +1359,7 @@ async fn partially_received_peer_snapshot_is_not_reported_as_current() {
     .unwrap();
     sqlx::query(
         "INSERT INTO peer_sync_state(peer_id,cursor,progress_json,updated_at)
-         VALUES ('peer',0,?,?)",
+         VALUES ('peer',0,$1,$2)",
     )
     .bind(serde_json::to_string(&ism_core::dto::SyncProgress::default()).unwrap())
     .bind(crate::db::now())
@@ -1385,7 +1385,7 @@ async fn partially_received_peer_snapshot_is_not_reported_as_current() {
         "operation_id": null
     });
     sqlx::query(
-        "INSERT INTO outgoing_sync(peer_id,id,activity_json) VALUES ('peer','cached-file',?)",
+        "INSERT INTO outgoing_sync(peer_id,id,activity_json) VALUES ('peer','cached-file',$1)",
     )
     .bind(cached.to_string())
     .execute(&h.state.db)
@@ -1440,7 +1440,7 @@ async fn malformed_peer_activity_does_not_hide_other_attention_or_background_wor
     let h = harness().await;
     sqlx::query(
         "INSERT INTO peers(id,name,url,instance_id,secret_enc,status,created_at)
-         VALUES ('peer','Peer example','https://peer.example','remote','unused','online',?)",
+         VALUES ('peer','Peer example','https://peer.example','remote','unused','online',$1)",
     )
     .bind(crate::db::now())
     .execute(&h.state.db)
@@ -1454,7 +1454,7 @@ async fn malformed_peer_activity_does_not_hide_other_attention_or_background_wor
     .unwrap();
     sqlx::query(
         "INSERT INTO operations(id,idempotency_key,principal,source,request_json,status,created_at)
-         VALUES ('failure','failure','admin','admin','{}','failed',?)",
+         VALUES ('failure','failure','admin','admin','{}','failed',$1)",
     )
     .bind(crate::db::now())
     .execute(&h.state.db)
@@ -1494,7 +1494,7 @@ async fn retained_peer_failures_are_grouped_and_scoped_to_pending_work() {
     h.map_root().await;
     sqlx::query(
         "INSERT INTO peers(id,name,url,instance_id,secret_enc,status,created_at)
-         VALUES ('peer','Peer example','https://peer.example','remote','unused','online',?)",
+         VALUES ('peer','Peer example','https://peer.example','remote','unused','online',$1)",
     )
     .bind(crate::db::now())
     .execute(&h.state.db)
@@ -1536,7 +1536,7 @@ async fn retained_peer_failures_are_grouped_and_scoped_to_pending_work() {
         };
         sqlx::query(
             "INSERT INTO peer_inbox(peer_id,seq,origin,origin_seq,share_name,event_json,error,attempted_at)
-             VALUES ('peer',?,'remote',?,'Archive',?,?,?)",
+             VALUES ('peer',$1,'remote',$2,'Archive',$3,$4,$5)",
         )
         .bind(seq)
         .bind(seq)
@@ -1564,7 +1564,7 @@ async fn retained_peer_failures_are_grouped_and_scoped_to_pending_work() {
     });
     sqlx::query(
         "INSERT INTO peer_inbox(peer_id,seq,origin,origin_seq,share_name,event_json)
-         VALUES ('peer',201,'',201,'Archive',?)",
+         VALUES ('peer',201,'',201,'Archive',$1)",
     )
     .bind(invalid_identity.to_string())
     .execute(&mut *tx)
@@ -1581,7 +1581,7 @@ async fn retained_peer_failures_are_grouped_and_scoped_to_pending_work() {
         });
         sqlx::query(
             "INSERT INTO peer_backfill_inbox(peer_id,share_id,path,entry_json,error)
-             VALUES ('peer','share',?,?,?)",
+             VALUES ('peer','share',$1,$2,$3)",
         )
         .bind(path)
         .bind(inventory.to_string())
@@ -1690,7 +1690,7 @@ async fn unsaved_transfer_outcome_remains_visible_until_the_running_row_changes(
     h.map_root().await;
     sqlx::query(
         "INSERT INTO peers(id,name,url,instance_id,secret_enc,status,created_at)
-         VALUES ('peer','Peer example','https://peer.example','remote','invalid','online',?)",
+         VALUES ('peer','Peer example','https://peer.example','remote','invalid','online',$1)",
     )
     .bind(crate::db::now())
     .execute(&h.state.db)
@@ -1705,7 +1705,7 @@ async fn unsaved_transfer_outcome_remains_visible_until_the_running_row_changes(
     .unwrap();
     sqlx::query(
         "INSERT INTO transfers(id,peer_id,share_id,rel_path,sha256,size,vv_json,status,queued_at,updated_at)
-         VALUES ('transfer','peer','share','photo.example.jpg','example',10,'{}','queued',?,?)",
+         VALUES ('transfer','peer','share','photo.example.jpg','example',10,'{}','queued',$1,$2)",
     )
     .bind(crate::db::now())
     .bind(crate::db::now())
@@ -1958,7 +1958,7 @@ async fn repeated_client_requests_do_not_write_token_usage_each_time() {
         writes, 1,
         "concurrent requests refresh an old timestamp once"
     );
-    sqlx::query("UPDATE client_tokens SET revoked_at = ?")
+    sqlx::query("UPDATE client_tokens SET revoked_at = $1")
         .bind(crate::db::now())
         .execute(&h.state.db)
         .await
@@ -2227,7 +2227,7 @@ async fn recovery_filters_page_and_fix_only_matching_local_and_peer_issues() {
         .secrets
         .encrypt(crate::peers::net::SECRET_PURPOSE, "synthetic-key")
         .unwrap();
-    sqlx::query("INSERT INTO peers(id,name,url,instance_id,secret_enc,status,created_at) VALUES('peer1','Remote','https://peer.example','remote',?,'online',?)")
+    sqlx::query("INSERT INTO peers(id,name,url,instance_id,secret_enc,status,created_at) VALUES('peer1','Remote','https://peer.example','remote',$1,'online',$2)")
         .bind(secret).bind(crate::db::now()).execute(&h.state.db).await.unwrap();
     sqlx::query("INSERT INTO shares(id,name,root_id,path,peer_ids_json,enabled) VALUES('share1','Photos','photos','2024','[\"peer1\"]',1)")
         .execute(&h.state.db).await.unwrap();
@@ -2239,7 +2239,7 @@ async fn recovery_filters_page_and_fix_only_matching_local_and_peer_issues() {
     ] {
         sqlx::query(
             "INSERT INTO transfers(id,peer_id,share_id,rel_path,sha256,size,vv_json,status,queued_at,updated_at)
-             VALUES(?,'peer1','share1',?,'hash',1,'{}','failed',?,?)",
+             VALUES($1,'peer1','share1',$2,'hash',1,'{}','failed',$3,$4)",
         )
         .bind(id)
         .bind(path)
@@ -2252,7 +2252,7 @@ async fn recovery_filters_page_and_fix_only_matching_local_and_peer_issues() {
     crate::peers::recovery::discover(&h.state).await.unwrap();
     sqlx::query("UPDATE sync_recovery SET state='waiting',code=CASE WHEN target_id='uncoded' THEN NULL ELSE 'peer_unreachable' END")
         .execute(&h.state.db).await.unwrap();
-    sqlx::query("INSERT INTO peer_recovery_state(peer_id,updated_at) VALUES('peer1',?)")
+    sqlx::query("INSERT INTO peer_recovery_state(peer_id,updated_at) VALUES('peer1',$1)")
         .bind(crate::db::now())
         .execute(&h.state.db)
         .await
@@ -2270,7 +2270,7 @@ async fn recovery_filters_page_and_fix_only_matching_local_and_peer_issues() {
             "detail":null,"can_fix":true,"can_dismiss":false,"replacement_operation_id":null,
             "scopes":scope
         });
-        sqlx::query("INSERT INTO outgoing_recovery(peer_id,kind,target_id,view_json) VALUES('peer1','transfer',?,?)")
+        sqlx::query("INSERT INTO outgoing_recovery(peer_id,kind,target_id,view_json) VALUES('peer1','transfer',$1,$2)")
             .bind(id).bind(view.to_string()).execute(&h.state.db).await.unwrap();
     }
     let legacy_conflict = json!({
@@ -2279,7 +2279,7 @@ async fn recovery_filters_page_and_fix_only_matching_local_and_peer_issues() {
         "detail":null,"can_fix":false,"can_dismiss":false,"replacement_operation_id":null,
         "conflict_scope":{"share_name":"Photos","path":"Trips/legacy.jpg"}
     });
-    sqlx::query("INSERT INTO outgoing_recovery(peer_id,kind,target_id,view_json) VALUES('peer1','conflict','legacy-conflict',?)")
+    sqlx::query("INSERT INTO outgoing_recovery(peer_id,kind,target_id,view_json) VALUES('peer1','conflict','legacy-conflict',$1)")
         .bind(legacy_conflict.to_string()).execute(&h.state.db).await.unwrap();
 
     let filter =
@@ -2430,7 +2430,7 @@ async fn activity_details_include_original_sidecars_and_live_step_states() {
     let steps = body["tasks"][0]["steps"].as_array().unwrap();
     assert!(steps.len() >= 3);
     assert!(steps.iter().all(|step| step["status"] == "done"));
-    sqlx::query("UPDATE operation_items SET status='running', progress_json = ? WHERE operation_id = ?")
+    sqlx::query("UPDATE operation_items SET status='running', progress_json = $1 WHERE operation_id = $2")
         .bind(json!({"files": [], "steps": [{"label":"Move original", "status":"done"},{"label":"Update Immich","status":"running"},{"label":"Record changes","status":"pending"}]}).to_string())
         .bind(&id).execute(&h.state.db).await.unwrap();
     let detail = send(
@@ -2446,7 +2446,7 @@ async fn activity_details_include_original_sidecars_and_live_step_states() {
 async fn sync_activity_keeps_running_first_and_pages_completed_publications_separately() {
     let h = harness().await;
     h.map_root().await;
-    sqlx::query("INSERT INTO peers (id,name,url,secret_enc,status,created_at) VALUES ('peer1','Remote','https://peer.example','unused','online',?)")
+    sqlx::query("INSERT INTO peers (id,name,url,secret_enc,status,created_at) VALUES ('peer1','Remote','https://peer.example','unused','online',$1)")
         .bind(crate::db::now()).execute(&h.state.db).await.unwrap();
     sqlx::query("INSERT INTO shares (id,name,root_id,path,peer_ids_json,enabled) VALUES ('share1','Photos','photos','2024','[\"peer1\"]',1)")
         .execute(&h.state.db).await.unwrap();
@@ -2458,15 +2458,15 @@ async fn sync_activity_keeps_running_first_and_pages_completed_publications_sepa
     ] {
         sqlx::query(
             "INSERT INTO transfers (id,peer_id,share_id,rel_path,sha256,size,vv_json,status,bytes_done,queued_at,updated_at)
-             VALUES (?, 'peer1','share1',?,'hash',100,'{}',?,50,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
+             VALUES ($1, 'peer1','share1',$2,'hash',100,'{}',$3,50,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
         ).bind(id).bind(format!("{id}.jpg")).bind(status).execute(&h.state.db).await.unwrap();
     }
-    sqlx::query("INSERT INTO operations (id,idempotency_key,principal,source,request_json,status,created_at) VALUES ('publish1','publish-key','peer:peer1','peer','{}','running',?)")
+    sqlx::query("INSERT INTO operations (id,idempotency_key,principal,source,request_json,status,created_at) VALUES ('publish1','publish-key','peer:peer1','peer','{}','running',$1)")
         .bind(crate::db::now()).execute(&h.state.db).await.unwrap();
     for (id, operation) in [("history1", None), ("history2", Some("publish1"))] {
         sqlx::query(
             "INSERT INTO transfer_history (id,peer_id,share_id,rel_path,sha256,size,queued_at,finished_at,operation_id)
-             VALUES (?,'peer1','share1',?,'hash',100,'2026-01-01T00:00:00Z','2026-01-02T00:00:00Z',?)",
+             VALUES ($1,'peer1','share1',$2,'hash',100,'2026-01-01T00:00:00Z','2026-01-02T00:00:00Z',$3)",
         ).bind(id).bind(format!("{id}.jpg")).bind(operation).execute(&h.state.db).await.unwrap();
     }
     let response = send(&h.app, get("/api/admin/sync/page?limit=2", &h.admin())).await;
@@ -2761,7 +2761,7 @@ async fn attention_reports_only_sustained_gate_waits_for_queued_operations() {
     let h = harness().await;
     sqlx::query(
         "INSERT INTO operations(id,idempotency_key,principal,source,request_json,status,created_at)
-         VALUES ('gate-op','gate-key','admin:test','admin','{}','queued',?)",
+         VALUES ('gate-op','gate-key','admin:test','admin','{}','queued',$1)",
     )
     .bind(crate::db::now())
     .execute(&h.state.db)
@@ -2825,7 +2825,7 @@ async fn attention_wait_messages_follow_the_evidenced_holder() {
     let h = harness().await;
     sqlx::query(
         "INSERT INTO operations(id,idempotency_key,principal,source,request_json,status,created_at)
-         VALUES ('gate-op','gate-key','admin:test','admin','{}','queued',?)",
+         VALUES ('gate-op','gate-key','admin:test','admin','{}','queued',$1)",
     )
     .bind(crate::db::now())
     .execute(&h.state.db)
@@ -3025,7 +3025,7 @@ async fn cancellation_rolls_back_if_skipping_queued_items_fails() {
     assert_eq!(response.status, StatusCode::INTERNAL_SERVER_ERROR);
     let state: (String, i64, String) = sqlx::query_as(
         "SELECT o.status, o.cancel_requested, i.status FROM operations o
-         JOIN operation_items i ON i.operation_id = o.id WHERE o.id = ?",
+         JOIN operation_items i ON i.operation_id = o.id WHERE o.id = $1",
     )
     .bind(id)
     .fetch_one(&h.state.db)
@@ -3057,7 +3057,7 @@ async fn cancellation_by_key_does_not_claim_a_running_operation_was_cancelled() 
         .as_str()
         .unwrap()
         .to_string();
-    sqlx::query("UPDATE operations SET status = 'running' WHERE id = ?")
+    sqlx::query("UPDATE operations SET status = 'running' WHERE id = $1")
         .bind(&id)
         .execute(&h.state.db)
         .await
@@ -3074,7 +3074,7 @@ async fn cancellation_by_key_does_not_claim_a_running_operation_was_cancelled() 
     .await;
     assert_eq!(response.status, StatusCode::OK);
     assert_eq!(response.json()["operation"]["status"], "running");
-    let flag: i64 = sqlx::query_scalar("SELECT cancel_requested FROM operations WHERE id = ?")
+    let flag: i64 = sqlx::query_scalar("SELECT cancel_requested FROM operations WHERE id = $1")
         .bind(&id)
         .fetch_one(&h.state.db)
         .await
@@ -3323,7 +3323,7 @@ async fn migrated_server_defaults_to_api_with_db_fallback() {
     let h = harness().await;
     sqlx::query(
         "INSERT INTO immich_servers (id, name, url, maintenance_json, created_at) \
-         VALUES ('mode-default', 'Mode default', 'https://immich.example', ?, ?)",
+         VALUES ('mode-default', 'Mode default', 'https://immich.example', $1, $2)",
     )
     .bind(serde_json::to_string(&ism_core::maintenance::MaintenanceState::default()).unwrap())
     .bind(crate::db::now())
@@ -3346,7 +3346,7 @@ async fn an_empty_library_folder_does_not_require_immich_queue_access() {
     let h = harness().await;
     h.map_root().await;
     // Empty folders do not change Immich assets or require a queue pause.
-    sqlx::query("INSERT INTO immich_servers (id, name, url, database_url_enc, direct_writes_enabled, version, compatible, maintenance_json, created_at) VALUES ('server', 'Example', 'https://immich.example', 'encrypted', 1, '3.4.1', 1, ?, ?)")
+    sqlx::query("INSERT INTO immich_servers (id, name, url, database_url_enc, direct_writes_enabled, version, compatible, maintenance_json, created_at) VALUES ('server', 'Example', 'https://immich.example', 'encrypted', 1, '3.4.1', 1, $1, $2)")
         .bind(serde_json::to_string(&ism_core::maintenance::MaintenanceState::default()).unwrap())
         .bind(crate::db::now())
         .execute(&h.state.db)
@@ -3395,7 +3395,7 @@ async fn a_move_into_an_immich_library_schedules_an_import_scan() {
     .await;
     assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.json());
     let (_server, fake) = crate::maintenance::tests::fake_server(&h.state).await;
-    sqlx::query("INSERT INTO immich_libraries (id, server_id, name, owner_user_id, import_paths_json, refreshed_at) VALUES ('lib1', 's1', 'Photos', 'u1', '[\"/library/photos\"]', ?)")
+    sqlx::query("INSERT INTO immich_libraries (id, server_id, name, owner_user_id, import_paths_json, refreshed_at) VALUES ('lib1', 's1', 'Photos', 'u1', '[\"/library/photos\"]', $1)")
         .bind(crate::db::now())
         .execute(&h.state.db)
         .await
@@ -3481,7 +3481,7 @@ async fn a_move_into_an_immich_library_schedules_an_import_scan() {
     // Settings drift blocks the linked root with a reason; the plain root is unaffected.
     let mut maintenance = server.maintenance.clone();
     maintenance.drift = Some("the library watcher was re-enabled".into());
-    sqlx::query("UPDATE immich_servers SET maintenance_json = ? WHERE id = 's1'")
+    sqlx::query("UPDATE immich_servers SET maintenance_json = $1 WHERE id = 's1'")
         .bind(serde_json::to_string(&maintenance).unwrap())
         .execute(&h.state.db)
         .await
@@ -3559,7 +3559,7 @@ async fn ila_trash_requires_asset_identity_and_rejects_legacy_retry() {
     assert_eq!(retry.status, StatusCode::CONFLICT);
     assert_eq!(retry.json()["error"]["code"], "idempotency_key_conflict");
 
-    sqlx::query("INSERT INTO immich_servers (id, name, url, direct_writes_enabled, maintenance_json, created_at) VALUES ('server', 'Example', 'https://immich.example', 0, ?, ?)")
+    sqlx::query("INSERT INTO immich_servers (id, name, url, direct_writes_enabled, maintenance_json, created_at) VALUES ('server', 'Example', 'https://immich.example', 0, $1, $2)")
         .bind(serde_json::to_string(&ism_core::maintenance::MaintenanceState::default()).unwrap())
         .bind(crate::db::now())
         .execute(&h.state.db)
@@ -3698,7 +3698,7 @@ async fn operation_retries_reject_changed_requests_and_share_one_submission() {
     let id = first.json()["operation_id"].as_str().unwrap().to_owned();
     assert_eq!(retry.json()["operation_id"], id);
     let count: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM operations WHERE idempotency_key = ?")
+        sqlx::query_scalar("SELECT COUNT(*) FROM operations WHERE idempotency_key = $1")
             .bind("create-folder-1")
             .fetch_one(&h.state.db)
             .await
@@ -3885,7 +3885,7 @@ async fn restore_rejects_missing_quarantined_original() {
             .fetch_one(&h.state.db)
             .await
             .unwrap();
-    sqlx::query("UPDATE trash SET quarantine_rel = '.ism-trash/unexpected' WHERE id = ?")
+    sqlx::query("UPDATE trash SET quarantine_rel = '.ism-trash/unexpected' WHERE id = $1")
         .bind(&trash_id)
         .execute(&h.state.db)
         .await
@@ -3923,7 +3923,7 @@ async fn restore_rejects_missing_quarantined_original() {
     .await;
     assert_eq!(rejected.status, StatusCode::CONFLICT);
     assert_eq!(rejected.json()["error"]["code"], "trash_corrupt");
-    sqlx::query("UPDATE trash SET quarantine_rel = ? WHERE id = ?")
+    sqlx::query("UPDATE trash SET quarantine_rel = $1 WHERE id = $2")
         .bind(format!(".ism-trash/{trash_id}"))
         .bind(&trash_id)
         .execute(&h.state.db)
@@ -4033,7 +4033,7 @@ async fn restore_requires_complete_file_group_inventory() {
     );
     std::fs::remove_file(held.join("unexpected.txt")).unwrap();
 
-    sqlx::query("UPDATE trash SET file_inventory_json = NULL WHERE id = ?")
+    sqlx::query("UPDATE trash SET file_inventory_json = NULL WHERE id = $1")
         .bind(&trash_id)
         .execute(&h.state.db)
         .await
@@ -4047,13 +4047,13 @@ async fn restore_requires_complete_file_group_inventory() {
         preview.json()["items"][0]["blockers"][0]["code"],
         "trash_inventory_missing"
     );
-    sqlx::query("UPDATE trash SET file_inventory_json = ? WHERE id = ?")
+    sqlx::query("UPDATE trash SET file_inventory_json = $1 WHERE id = $2")
         .bind(inventory)
         .bind(&trash_id)
         .execute(&h.state.db)
         .await
         .unwrap();
-    sqlx::query("UPDATE trash SET asset_ids_json = 'broken' WHERE id = ?")
+    sqlx::query("UPDATE trash SET asset_ids_json = 'broken' WHERE id = $1")
         .bind(&trash_id)
         .execute(&h.state.db)
         .await
@@ -4065,7 +4065,7 @@ async fn restore_requires_complete_file_group_inventory() {
     .await;
     assert_eq!(preview.status, StatusCode::INTERNAL_SERVER_ERROR);
     assert!(held.join("a.jpg").is_file());
-    sqlx::query("UPDATE trash SET asset_ids_json = '[]' WHERE id = ?")
+    sqlx::query("UPDATE trash SET asset_ids_json = '[]' WHERE id = $1")
         .bind(&trash_id)
         .execute(&h.state.db)
         .await
@@ -4225,7 +4225,7 @@ async fn folder_trash_restores_only_a_complete_unchanged_tree() {
         std::fs::remove_file(tree.join("nested/link")).unwrap();
     }
 
-    sqlx::query("UPDATE trash SET file_inventory_json = NULL WHERE id = ?")
+    sqlx::query("UPDATE trash SET file_inventory_json = NULL WHERE id = $1")
         .bind(&trash_id)
         .execute(&h.state.db)
         .await
@@ -4239,7 +4239,7 @@ async fn folder_trash_restores_only_a_complete_unchanged_tree() {
         preview.json()["items"][0]["blockers"][0]["code"],
         "trash_inventory_missing"
     );
-    sqlx::query("UPDATE trash SET file_inventory_json = ? WHERE id = ?")
+    sqlx::query("UPDATE trash SET file_inventory_json = $1 WHERE id = $2")
         .bind(inventory)
         .bind(&trash_id)
         .execute(&h.state.db)
@@ -4450,7 +4450,7 @@ async fn cancelled_upload_cleanup_can_be_retried_after_root_recovers() {
     };
     assert!(!send(&h.app, delete()).await.status.is_success());
     assert!(staged.exists());
-    let status: String = sqlx::query_scalar("SELECT status FROM uploads WHERE id = ?")
+    let status: String = sqlx::query_scalar("SELECT status FROM uploads WHERE id = $1")
         .bind(&id)
         .fetch_one(&h.state.db)
         .await
@@ -4635,7 +4635,7 @@ async fn upload_expiry_rechecks_status_before_removing_staged_files() {
     });
     let response = send(&h.app, json_req("POST", "/api/v1/uploads", &auth, &body)).await;
     let id = response.json()["upload_id"].as_str().unwrap().to_owned();
-    sqlx::query("UPDATE uploads SET created_at = '2000-01-01T00:00:00Z' WHERE id = ?")
+    sqlx::query("UPDATE uploads SET created_at = '2000-01-01T00:00:00Z' WHERE id = $1")
         .bind(&id)
         .execute(&h.state.db)
         .await
@@ -4648,14 +4648,14 @@ async fn upload_expiry_rechecks_status_before_removing_staged_files() {
             .await
             .is_err()
     );
-    sqlx::query("UPDATE uploads SET status = 'publishing' WHERE id = ?")
+    sqlx::query("UPDATE uploads SET status = 'publishing' WHERE id = $1")
         .bind(&id)
         .execute(&h.state.db)
         .await
         .unwrap();
     drop(guard);
     expiry.await.unwrap();
-    let status: String = sqlx::query_scalar("SELECT status FROM uploads WHERE id = ?")
+    let status: String = sqlx::query_scalar("SELECT status FROM uploads WHERE id = $1")
         .bind(&id)
         .fetch_one(&h.state.db)
         .await
@@ -4703,7 +4703,7 @@ async fn upload_creation_retries_are_idempotent_per_credential() {
     assert_eq!(retry.json()["upload_id"], id);
     assert_eq!(retry.json()["files"][0]["received"], 5);
 
-    let old_request: String = sqlx::query_scalar("SELECT request_json FROM uploads WHERE id = ?")
+    let old_request: String = sqlx::query_scalar("SELECT request_json FROM uploads WHERE id = $1")
         .bind(&id)
         .fetch_one(&h.state.db)
         .await
@@ -4713,7 +4713,7 @@ async fn upload_creation_retries_are_idempotent_per_credential() {
         .as_object_mut()
         .unwrap()
         .remove("expected_revision");
-    sqlx::query("UPDATE uploads SET request_json = ? WHERE id = ?")
+    sqlx::query("UPDATE uploads SET request_json = $1 WHERE id = $2")
         .bind(old_request.to_string())
         .bind(&id)
         .execute(&h.state.db)
@@ -4729,7 +4729,7 @@ async fn upload_creation_retries_are_idempotent_per_credential() {
     assert_eq!(conflict.status, StatusCode::CONFLICT);
     assert_eq!(conflict.json()["error"]["code"], "idempotency_key_conflict");
 
-    sqlx::query("UPDATE uploads SET status = 'failed' WHERE id = ?")
+    sqlx::query("UPDATE uploads SET status = 'failed' WHERE id = $1")
         .bind(&id)
         .execute(&h.state.db)
         .await
@@ -5154,7 +5154,7 @@ async fn opm_alias_cannot_bypass_immich_for_nested_file_changes() {
             response.json()
         );
     }
-    sqlx::query("INSERT INTO immich_servers (id, name, url, maintenance_json, created_at) VALUES ('server', 'Example', 'https://immich.example', ?, ?)")
+    sqlx::query("INSERT INTO immich_servers (id, name, url, maintenance_json, created_at) VALUES ('server', 'Example', 'https://immich.example', $1, $2)")
         .bind(serde_json::to_string(&ism_core::maintenance::MaintenanceState::default()).unwrap())
         .bind(crate::db::now())
         .execute(&h.state.db).await.unwrap();
@@ -5409,7 +5409,7 @@ async fn an_upload_gets_its_asset_id_after_the_scoped_scan_fallback() {
         .expect(1)
         .mount(&server)
         .await;
-    sqlx::query("INSERT INTO immich_libraries (id, server_id, name, owner_user_id, import_paths_json, refreshed_at) VALUES ('lib1', 's1', 'Photos', 'u1', '[\"/library/photos\"]', ?)")
+    sqlx::query("INSERT INTO immich_libraries (id, server_id, name, owner_user_id, import_paths_json, refreshed_at) VALUES ('lib1', 's1', 'Photos', 'u1', '[\"/library/photos\"]', $1)")
         .bind(crate::db::now())
         .execute(&h.state.db)
         .await
@@ -5518,7 +5518,7 @@ async fn an_upload_immich_cannot_import_is_not_announced_to_it() {
         .expect(0)
         .mount(&server)
         .await;
-    sqlx::query("INSERT INTO immich_libraries (id, server_id, name, owner_user_id, import_paths_json, refreshed_at) VALUES ('lib1', 's1', 'Photos', 'u1', '[\"/library/photos\"]', ?)")
+    sqlx::query("INSERT INTO immich_libraries (id, server_id, name, owner_user_id, import_paths_json, refreshed_at) VALUES ('lib1', 's1', 'Photos', 'u1', '[\"/library/photos\"]', $1)")
         .bind(crate::db::now())
         .execute(&h.state.db)
         .await

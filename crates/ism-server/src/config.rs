@@ -12,8 +12,11 @@ const MAX_PEER_TRANSFER_CONCURRENCY: usize = 32;
 pub struct Config {
     /// `ISM_LISTEN`, default `0.0.0.0:8080`.
     pub listen: SocketAddr,
-    /// `ISM_DATA_DIR`, default `/data`. Database, key file.
+    /// `ISM_DATA_DIR`, default `/data`. Key file and staging data.
     pub data_dir: PathBuf,
+    /// `ISM_DATABASE_URL`, required. The PostgreSQL state database, for example
+    /// `postgres://ism:password@db.example:5432/ism`.
+    pub database_url: String,
     /// `ISM_WEB_DIR`, default `/app/web`. The built single-page app.
     pub web_dir: PathBuf,
     /// `ISM_MOUNTS_DIR`, default `/mnt`. Where volumes are mounted, offered in the mapping UI.
@@ -105,6 +108,8 @@ impl Config {
                 .parse()
                 .context("ISM_LISTEN must be an address like 0.0.0.0:8080")?,
             data_dir: env("ISM_DATA_DIR").unwrap_or_else(|| "/data".into()).into(),
+            database_url: env("ISM_DATABASE_URL")
+                .context("ISM_DATABASE_URL must point at the PostgreSQL state database")?,
             web_dir: env("ISM_WEB_DIR")
                 .unwrap_or_else(|| "/app/web".into())
                 .into(),
@@ -149,6 +154,7 @@ impl Config {
         Self {
             listen: "127.0.0.1:0".parse().expect("address"),
             data_dir: dir.to_path_buf(),
+            database_url: String::new(),
             web_dir: dir.join("web"),
             mounts_dir: dir.to_path_buf(),
             secure_cookies: false,

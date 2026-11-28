@@ -156,7 +156,7 @@ pub(crate) async fn snapshot(state: &AppState) -> AppResult<Snapshot> {
     let now = chrono::Utc::now();
     let now_string = db::ts(now);
     let mut tx = state.db.begin().await?;
-    let raw: Option<String> = sqlx::query_scalar("SELECT value FROM settings WHERE key = ?")
+    let raw: Option<String> = sqlx::query_scalar("SELECT value FROM settings WHERE key = $1")
         .bind(crate::peers::admin::SCHEDULE_KEY)
         .fetch_optional(&mut *tx)
         .await?;
@@ -178,7 +178,7 @@ pub(crate) async fn snapshot(state: &AppState) -> AppResult<Snapshot> {
         Err(error) => return Err(error),
     };
     let overrides: Vec<Override> = sqlx::query_as(
-        "SELECT share_id,peer_id,until FROM overrides WHERE revoked_at IS NULL AND until > ?",
+        "SELECT share_id,peer_id,until FROM overrides WHERE revoked_at IS NULL AND until > $1",
     )
     .bind(&now_string)
     .fetch_all(&mut *tx)
@@ -201,11 +201,11 @@ pub(crate) async fn snapshot(state: &AppState) -> AppResult<Snapshot> {
                 COUNT(*) AS count,COALESCE(SUM(t.size),0) AS size,
                 COALESCE(SUM(t.bytes_done),0) AS done,
                 MIN(t.queued_at) AS first_at,MAX(t.updated_at) AS last_at,
-                SUM(CASE WHEN t.retry_at > ? THEN 1 ELSE 0 END) AS backoff_count,
+                SUM(CASE WHEN t.retry_at > $1 THEN 1 ELSE 0 END) AS backoff_count,
                 SUM(CASE WHEN t.attempts > 0 AND COALESCE(
                     strftime('%Y-%m-%dT%H:%M:%fZ',julianday(t.updated_at)),''
                 ) != t.updated_at THEN 1 ELSE 0 END) AS unclassified_backoff,
-                MIN(CASE WHEN t.retry_at > ? THEN t.retry_at END) AS next_retry
+                MIN(CASE WHEN t.retry_at > $2 THEN t.retry_at END) AS next_retry
          FROM queued t JOIN peers p ON p.id=t.peer_id JOIN shares s ON s.id=t.share_id
          LEFT JOIN mappings m ON m.root_id=s.root_id
          GROUP BY p.id,p.name,p.status,s.id,s.name,s.root_id,m.container_path

@@ -127,7 +127,7 @@ async fn operation_page(
         "SELECT o.id, o.label, o.status, o.created_at, o.finished_at, o.handled_at,
             CASE WHEN o.status = 'partial' AND o.admitted_server_ids_json = '[]' THEN 1 ELSE o.recovery_resolved END AS recovery_resolved,
             CASE WHEN o.source = 'peer' THEN 'ISM: ' || COALESCE(p.name, 'removed peer')
-                 WHEN o.source = 'admin' THEN 'ISM: ' || ?
+                 WHEN o.source = 'admin' THEN 'ISM: ' || $1
                  ELSE upper(o.source) || CASE WHEN c.name IS NULL THEN '' ELSE ': ' || c.name END END AS source,
             (SELECT json_extract(step.value,'$.label') FROM operation_items item,
                 json_each(item.progress_json,'$.steps') step
@@ -141,9 +141,9 @@ async fn operation_page(
                 WHEN i.kind IN ('trash','trash_folder','trash_if_asset_matches') THEN 'Trash'
                 WHEN i.kind = 'restore' THEN 'Restore'
                 WHEN i.kind = 'purge' THEN 'Purge' ELSE 'Update' END) AS title,
-            group_concat(DISTINCT CASE WHEN s.name IS NOT NULL THEN 'Immich - ' || s.name ELSE 'ISM: ' || ? END) AS destination
+            group_concat(DISTINCT CASE WHEN s.name IS NOT NULL THEN 'Immich - ' || s.name ELSE 'ISM: ' || $2 END) AS destination
          FROM (SELECT * FROM operations o WHERE {filter}
-               ORDER BY {order} o.created_at DESC, o.id DESC LIMIT ? OFFSET ?) o
+               ORDER BY {order} o.created_at DESC, o.id DESC LIMIT $3 OFFSET $4) o
          LEFT JOIN operation_items i ON i.operation_id = o.id
          LEFT JOIN client_tokens c ON o.principal = 'token:' || c.id
          LEFT JOIN peers p ON o.principal = 'peer:' || p.id
@@ -239,7 +239,7 @@ async fn operation_detail(
         .next()
         .ok_or_else(|| AppError::not_found("operation not found"))?;
     let rows: Vec<Option<String>> = sqlx::query_scalar(
-        "SELECT progress_json FROM operation_items WHERE operation_id = ? ORDER BY idx",
+        "SELECT progress_json FROM operation_items WHERE operation_id = $1 ORDER BY idx",
     )
     .bind(&id)
     .fetch_all(&state.db)
@@ -370,7 +370,7 @@ async fn mark_handled(
             "only operations needing attention can be marked handled",
         ));
     }
-    sqlx::query("UPDATE operations SET handled_at = COALESCE(handled_at, ?) WHERE id = ?")
+    sqlx::query("UPDATE operations SET handled_at = COALESCE(handled_at, $1) WHERE id = $2")
         .bind(db::now())
         .bind(&id)
         .execute(&state.db)

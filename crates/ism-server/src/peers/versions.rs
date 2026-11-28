@@ -26,10 +26,10 @@ async fn remember(
     peer_id: &str,
     view: &RecoveryVersions,
 ) -> AppResult<()> {
-    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
+    let mut tx = crate::db::begin_write(&state.db, "global").await?;
     let valid: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM conflicts c JOIN conflict_evidence_jobs j ON j.target_id=c.id
-         WHERE c.id=? AND c.status='open' AND c.share_id=? AND c.peer_id=? AND j.generation=?)",
+         WHERE c.id=$1 AND c.status='open' AND c.share_id=$2 AND c.peer_id=$3 AND j.generation=$4)",
     )
     .bind(target)
     .bind(share_id)
@@ -45,7 +45,7 @@ async fn remember(
     }
     let saved = sqlx::query(
         "INSERT INTO recovery_version_snapshots(target_id,revision,share_id,peer_id,view_json,created_at)
-         VALUES (?,?,?,?,?,?) ON CONFLICT(target_id,revision) DO UPDATE SET
+         VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT(target_id,revision) DO UPDATE SET
          view_json=excluded.view_json, created_at=excluded.created_at
          WHERE recovery_version_snapshots.share_id=excluded.share_id
            AND recovery_version_snapshots.peer_id=excluded.peer_id",
@@ -65,10 +65,10 @@ async fn remember(
         ));
     }
     sqlx::query(
-        "DELETE FROM recovery_version_snapshots WHERE target_id=?
-         AND revision NOT IN (SELECT revision FROM recovery_version_snapshots WHERE target_id=?
+        "DELETE FROM recovery_version_snapshots WHERE target_id=$1
+         AND revision NOT IN (SELECT revision FROM recovery_version_snapshots WHERE target_id=$2
                               ORDER BY created_at DESC, rowid DESC LIMIT 4)
-         AND NOT EXISTS (SELECT 1 FROM sync_recovery WHERE kind='conflict' AND target_id=?
+         AND NOT EXISTS (SELECT 1 FROM sync_recovery WHERE kind='conflict' AND target_id=$3
                          AND decision_revision=recovery_version_snapshots.revision
                          AND state NOT IN ('fixed','dismissed'))",
     )
@@ -79,7 +79,7 @@ async fn remember(
     .await?;
     let prepared = sqlx::query(
         "UPDATE conflict_evidence_jobs SET state='ready',error=NULL,error_detail=NULL
-         WHERE target_id=? AND generation=? AND state='queued'",
+         WHERE target_id=$1 AND generation=$2 AND state='queued'",
     )
     .bind(target)
     .bind(generation)
@@ -96,7 +96,7 @@ async fn recall(state: &AppState, target: &str, revision: &str) -> AppResult<Opt
     let row: Option<(String, String, String)> = sqlx::query_as(
         "SELECT s.share_id,s.peer_id,s.view_json FROM recovery_version_snapshots s
          JOIN conflicts c ON c.id=s.target_id AND c.share_id=s.share_id AND c.peer_id=s.peer_id
-         WHERE s.target_id=? AND s.revision=?",
+         WHERE s.target_id=$1 AND s.revision=$2",
     )
     .bind(target)
     .bind(revision)
@@ -114,7 +114,7 @@ async fn recall(state: &AppState, target: &str, revision: &str) -> AppResult<Opt
 
 #[cfg(test)]
 pub(super) async fn expire(state: &AppState, target: &str) {
-    sqlx::query("DELETE FROM recovery_version_snapshots WHERE target_id=?")
+    sqlx::query("DELETE FROM recovery_version_snapshots WHERE target_id=$1")
         .bind(target)
         .execute(&state.db)
         .await
@@ -291,7 +291,7 @@ pub(super) async fn wake_peer(state: &AppState, peer_id: &str) -> AppResult<()> 
     sqlx::query(
         "UPDATE conflict_evidence_jobs SET next_attempt=''
          WHERE state='queued' AND error IS NOT NULL AND target_id IN
-         (SELECT id FROM conflicts WHERE peer_id=? AND status='open')",
+         (SELECT id FROM conflicts WHERE peer_id=$1 AND status='open')",
     )
     .bind(peer_id)
     .execute(&state.db)
@@ -303,7 +303,7 @@ pub(super) async fn wake_peer(state: &AppState, peer_id: &str) -> AppResult<()> 
 pub(super) async fn reprepare(state: &AppState, target: &str) -> AppResult<()> {
     sqlx::query(
         "UPDATE conflict_evidence_jobs SET generation=generation+1, state='queued',
-         attempts=0,next_attempt='',error=NULL,error_detail=NULL WHERE target_id=?",
+         attempts=0,next_attempt='',error=NULL,error_detail=NULL WHERE target_id=$1",
     )
     .bind(target)
     .execute(&state.db)
@@ -508,7 +508,7 @@ pub(super) async fn report_retained_waits(state: &AppState) -> AppResult<()> {
         let rows: Vec<EvidenceRow> = sqlx::query_as(
             "SELECT j.rowid,j.target_id,j.state,j.error,j.error_detail,j.next_attempt
              FROM conflict_evidence_jobs j NOT INDEXED JOIN conflicts c ON c.id=j.target_id
-             WHERE j.rowid>? AND c.status='open' AND j.state IN ('queued','blocked')
+             WHERE j.rowid>$1 AND c.status='open' AND j.state IN ('queued','blocked')
                  AND (j.error IS NOT NULL OR j.state='blocked')
              ORDER BY j.rowid LIMIT 256",
         )
@@ -542,7 +542,7 @@ async fn worker(state: AppState, name: &'static str) {
             "UPDATE conflict_evidence_jobs SET state='running'
              WHERE target_id=(SELECT j.target_id FROM conflict_evidence_jobs j
                  JOIN conflicts c ON c.id=j.target_id
-                 WHERE j.state='queued' AND j.next_attempt<=? AND c.status='open'
+                 WHERE j.state='queued' AND j.next_attempt<=$1 AND c.status='open'
                  ORDER BY j.next_attempt,j.target_id LIMIT 1)
              AND state='queued' RETURNING target_id,generation,attempts",
         )
@@ -567,7 +567,7 @@ async fn worker(state: AppState, name: &'static str) {
                     Ok(_) => {
                         sqlx::query(
                             "UPDATE conflict_evidence_jobs SET state='ready',error=NULL,error_detail=NULL
-                         WHERE target_id=? AND generation=? AND state='running'",
+                         WHERE target_id=$1 AND generation=$2 AND state='running'",
                         )
                         .bind(&id)
                         .bind(generation)
@@ -586,8 +586,8 @@ async fn worker(state: AppState, name: &'static str) {
                             (!blocked).then_some(next.clone()),
                         ));
                         sqlx::query(
-                            "UPDATE conflict_evidence_jobs SET state=?,attempts=attempts+1,
-                             next_attempt=?,error=?,error_detail=? WHERE target_id=? AND generation=? AND state='running'",
+                            "UPDATE conflict_evidence_jobs SET state=$1,attempts=attempts+1,
+                             next_attempt=$2,error=$3,error_detail=$4 WHERE target_id=$5 AND generation=$6 AND state='running'",
                         )
                         .bind(if blocked { "blocked" } else { "queued" })
                         .bind(next)
@@ -623,7 +623,7 @@ async fn worker(state: AppState, name: &'static str) {
                         tracing::error!(conflict_id=%id, %error, "could not record conflict evidence preparation");
                         loop {
                             match sqlx::query(
-                                "UPDATE conflict_evidence_jobs SET state='queued' WHERE target_id=? AND generation=? AND state='running'",
+                                "UPDATE conflict_evidence_jobs SET state='queued' WHERE target_id=$1 AND generation=$2 AND state='running'",
                             ).bind(&id).bind(generation).execute(&state.db).await {
                                 Ok(_) => break,
                                 Err(reset) => {
@@ -741,7 +741,7 @@ pub async fn get_bounded(state: &AppState, target: &RecoveryTarget) -> AppResult
             "SELECT s.view_json FROM recovery_version_snapshots s
              JOIN conflicts c ON c.id=s.target_id AND c.share_id=s.share_id AND c.peer_id=s.peer_id
              JOIN conflict_evidence_jobs j ON j.target_id=c.id
-             WHERE s.target_id=? AND c.status='open' AND j.state='ready'
+             WHERE s.target_id=$1 AND c.status='open' AND j.state='ready'
              ORDER BY s.created_at DESC, s.rowid DESC LIMIT 1",
         )
         .bind(&target.id)
@@ -752,7 +752,7 @@ pub async fn get_bounded(state: &AppState, target: &RecoveryTarget) -> AppResult
         }
         let job: Option<(String, Option<String>, Option<String>)> = sqlx::query_as(
             "SELECT j.state,j.error,j.error_detail FROM conflict_evidence_jobs j
-             JOIN conflicts c ON c.id=j.target_id WHERE c.id=? AND c.status='open'",
+             JOIN conflicts c ON c.id=j.target_id WHERE c.id=$1 AND c.status='open'",
         )
         .bind(&target.id)
         .fetch_optional(&state.db)
@@ -850,7 +850,7 @@ pub async fn get_local_batch(
                 (SELECT s.view_json FROM recovery_version_snapshots s
                  WHERE s.target_id=c.id AND s.share_id=c.share_id AND s.peer_id=c.peer_id
                  ORDER BY s.created_at DESC,s.rowid DESC LIMIT 1)
-         FROM json_each(?) d
+         FROM json_each($1) d
          LEFT JOIN conflicts c ON c.id=json_extract(d.value,'$.id')
          LEFT JOIN conflict_evidence_jobs j ON j.target_id=c.id
          ORDER BY CAST(d.key AS INTEGER)",
@@ -907,8 +907,8 @@ pub async fn get_peer_batch(
         ));
     }
     let allowed: std::collections::HashSet<String> = sqlx::query_scalar::<_, String>(
-        "SELECT c.id FROM json_each(?) d JOIN conflicts c ON c.id=json_extract(d.value,'$.id')
-         WHERE c.peer_id=?",
+        "SELECT c.id FROM json_each($1) d JOIN conflicts c ON c.id=json_extract(d.value,'$.id')
+         WHERE c.peer_id=$2",
     )
     .bind(serde_json::to_string(targets)?)
     .bind(&peer.id)
@@ -957,7 +957,7 @@ pub async fn get_batch(
         .any(|target| target.peer_id.is_some())
     {
         sqlx::query_as::<_, (String, String)>(
-            "SELECT json_extract(d.value,'$.peer_id'),json_extract(d.value,'$.id') FROM json_each(?) d
+            "SELECT json_extract(d.value,'$.peer_id'),json_extract(d.value,'$.id') FROM json_each($1) d
              WHERE json_extract(d.value,'$.peer_id') IS NOT NULL AND EXISTS(
                 SELECT 1 FROM outgoing_recovery r WHERE r.peer_id=json_extract(d.value,'$.peer_id')
                     AND r.kind='conflict' AND r.target_id=json_extract(d.value,'$.id')
@@ -1120,7 +1120,7 @@ pub async fn get(state: &AppState, target: &RecoveryTarget) -> AppResult<Recover
     }
     let generation: Option<i64> = sqlx::query_scalar(
         "SELECT j.generation FROM conflict_evidence_jobs j JOIN conflicts c ON c.id=j.target_id
-         WHERE j.target_id=? AND c.status='open'",
+         WHERE j.target_id=$1 AND c.status='open'",
     )
     .bind(&target.id)
     .fetch_optional(&state.db)
@@ -1598,7 +1598,7 @@ mod deadline_tests {
         .unwrap();
         sqlx::query("INSERT INTO shares(id,name,root_id,path,peer_ids_json,enabled) VALUES('share','Archive','missing','','[\"peer\"]',1)")
             .execute(&state.db).await.unwrap();
-        sqlx::query("INSERT INTO conflicts(id,share_id,rel_path,kind,detail,local_json,remote_json,remote_vv_json,peer_id,status,created_at) VALUES('conflict','share','photo.jpg','changed_on_both','synthetic','{}','{}','{}','peer','open',?)")
+        sqlx::query("INSERT INTO conflicts(id,share_id,rel_path,kind,detail,local_json,remote_json,remote_vv_json,peer_id,status,created_at) VALUES('conflict','share','photo.jpg','changed_on_both','synthetic','{}','{}','{}','peer','open',$1)")
             .bind(crate::db::now()).execute(&state.db).await.unwrap();
 
         let (output, subscriber) = crate::test_support::logs();
@@ -1648,7 +1648,7 @@ mod deadline_tests {
         )
         .await
         .unwrap();
-        sqlx::query("UPDATE conflict_evidence_jobs SET next_attempt=? WHERE target_id='conflict'")
+        sqlx::query("UPDATE conflict_evidence_jobs SET next_attempt=$1 WHERE target_id='conflict'")
             .bind(crate::db::ts(
                 chrono::Utc::now() - chrono::Duration::seconds(1),
             ))

@@ -139,7 +139,7 @@ pub(crate) async fn fake_server(state: &AppState) -> (MockServer, FakeImmich) {
     }
     let now = crate::db::now();
     sqlx::query(
-        "INSERT INTO immich_servers (id, name, url, version, compatible, maintenance_json, created_at) VALUES ('s1', 'Home', ?, '3.4.1', 1, ?, ?)",
+        "INSERT INTO immich_servers (id, name, url, version, compatible, maintenance_json, created_at) VALUES ('s1', 'Home', $1, '3.4.1', 1, $2, $3)",
     )
     .bind(server.uri())
     .bind(serde_json::to_string(&MaintenanceState::default()).unwrap())
@@ -153,7 +153,7 @@ pub(crate) async fn fake_server(state: &AppState) -> (MockServer, FakeImmich) {
         .unwrap();
     sqlx::query(
         "INSERT INTO immich_accounts (id, server_id, label, email, immich_user_id, is_admin, api_key_enc, status, created_at)
-         VALUES ('a1', 's1', 'Admin', 'admin@ism.example', 'u1', 1, ?, 'ok', ?)",
+         VALUES ('a1', 's1', 'Admin', 'admin@ism.example', 'u1', 1, $1, 'ok', $2)",
     )
     .bind(key)
     .bind(&now)
@@ -381,7 +381,7 @@ async fn restart_recovery_updates_operations_uploads_and_server_atomically() {
         ("running", "running", r#"["s1"]"#),
         ("waiting", "waiting_maintenance", "[]"),
     ] {
-        sqlx::query("INSERT INTO operations (id, idempotency_key, principal, source, request_json, status, admitted_server_ids_json, created_at) VALUES (?, ?, 'admin:test', 'admin', '{}', ?, ?, ?)")
+        sqlx::query("INSERT INTO operations (id, idempotency_key, principal, source, request_json, status, admitted_server_ids_json, created_at) VALUES ($1, $2, 'admin:test', 'admin', '{}', $3, $4, $5)")
             .bind(id)
             .bind(id)
             .bind(status)
@@ -395,7 +395,7 @@ async fn restart_recovery_updates_operations_uploads_and_server_atomically() {
         .execute(&state.db)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO uploads (id, principal, request_json, status, operation_id, created_at) VALUES ('upload', 'admin:test', '{}', 'committed', 'running', ?)")
+    sqlx::query("INSERT INTO uploads (id, principal, request_json, status, operation_id, created_at) VALUES ('upload', 'admin:test', '{}', 'committed', 'running', $1)")
         .bind(crate::db::now())
         .execute(&state.db)
         .await
@@ -439,7 +439,7 @@ async fn restart_requeues_an_untouched_peer_upload() {
     std::fs::create_dir_all(root.join("incoming")).unwrap();
     std::fs::write(root.join(crate::files::SENTINEL), "photos\n").unwrap();
     sqlx::query(
-        "INSERT INTO mappings (root_id,name,container_path,created_at) VALUES ('photos','Photos',?,?)",
+        "INSERT INTO mappings (root_id,name,container_path,created_at) VALUES ('photos','Photos',$1,$2)",
     )
     .bind(root.to_string_lossy().to_string())
     .bind(crate::db::now())
@@ -484,7 +484,7 @@ async fn restart_requeues_an_untouched_peer_upload() {
     };
     sqlx::query(
         "INSERT INTO operations (id,idempotency_key,principal,source,label,request_json,status,admitted_server_ids_json,created_at,started_at)
-         VALUES ('op','upload:upload','peer:test','peer','incoming/photo.jpg from peer',?,'running','[]',?,?)",
+         VALUES ('op','upload:upload','peer:test','peer','incoming/photo.jpg from peer',$1,'running','[]',$2,$3)",
     )
     .bind(serde_json::to_string(&request).unwrap())
     .bind(crate::db::now())
@@ -494,7 +494,7 @@ async fn restart_requeues_an_untouched_peer_upload() {
     .unwrap();
     sqlx::query(
         "INSERT INTO operation_items (operation_id,idx,kind,action_json,status)
-         VALUES ('op',0,'publish_upload',?,'running')",
+         VALUES ('op',0,'publish_upload',$1,'running')",
     )
     .bind(serde_json::to_string(&request.actions[0]).unwrap())
     .execute(&state.db)
@@ -502,7 +502,7 @@ async fn restart_requeues_an_untouched_peer_upload() {
     .unwrap();
     sqlx::query(
         "INSERT INTO uploads (id,operation_id,principal,request_json,status,created_at)
-         VALUES ('upload','op','peer:test',?,'publishing',?)",
+         VALUES ('upload','op','peer:test',$1,'publishing',$2)",
     )
     .bind(serde_json::to_string(&upload).unwrap())
     .bind(crate::db::now())
@@ -535,7 +535,7 @@ async fn restart_requeues_an_untouched_peer_upload() {
         "publishing"
     );
 
-    sqlx::query("UPDATE operations SET status = 'failed', finished_at = ? WHERE id = 'op'")
+    sqlx::query("UPDATE operations SET status = 'failed', finished_at = $1 WHERE id = 'op'")
         .bind(crate::db::now())
         .execute(&state.db)
         .await
@@ -582,7 +582,7 @@ async fn operation_recovery_resolution_is_atomic_and_idempotent() {
     })
     .await
     .unwrap();
-    sqlx::query("INSERT INTO operations (id, idempotency_key, principal, source, request_json, status, admitted_server_ids_json, created_at) VALUES ('op', 'key', 'admin:test', 'admin', '{}', 'recovery_required', '[\"s1\"]', ?)")
+    sqlx::query("INSERT INTO operations (id, idempotency_key, principal, source, request_json, status, admitted_server_ids_json, created_at) VALUES ('op', 'key', 'admin:test', 'admin', '{}', 'recovery_required', '[\"s1\"]', $1)")
         .bind(crate::db::now())
         .execute(&state.db)
         .await
@@ -633,12 +633,12 @@ async fn corrupt_maintenance_state_prevents_restart_recovery() {
 #[tokio::test]
 async fn restart_recovery_rolls_back_if_recording_fails() {
     let (_dir, state, _, _) = setup().await;
-    sqlx::query("INSERT INTO operations (id, idempotency_key, principal, source, request_json, status, admitted_server_ids_json, created_at) VALUES ('op', 'key', 'admin:test', 'admin', '{}', 'running', '[\"s1\"]', ?)")
+    sqlx::query("INSERT INTO operations (id, idempotency_key, principal, source, request_json, status, admitted_server_ids_json, created_at) VALUES ('op', 'key', 'admin:test', 'admin', '{}', 'running', '[\"s1\"]', $1)")
         .bind(crate::db::now())
         .execute(&state.db)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO uploads (id, principal, request_json, status, operation_id, created_at) VALUES ('up', 'admin:test', '{}', 'publishing', 'op', ?)")
+    sqlx::query("INSERT INTO uploads (id, principal, request_json, status, operation_id, created_at) VALUES ('up', 'admin:test', '{}', 'publishing', 'op', $1)")
         .bind(crate::db::now())
         .execute(&state.db)
         .await

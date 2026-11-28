@@ -48,7 +48,7 @@ async fn remote_attention_is_signed_scoped_minimal_and_authoritative_per_peer() 
         .unwrap();
     sqlx::query(
         "INSERT INTO immich_servers(id,name,url,compatible,maintenance_json,created_at)
-         VALUES ('private-server','Private server','https://private.example',0,'not-json',?)",
+         VALUES ('private-server','Private server','https://private.example',0,'not-json',$1)",
     )
     .bind(crate::db::now())
     .execute(&a.state.db)
@@ -56,7 +56,7 @@ async fn remote_attention_is_signed_scoped_minimal_and_authoritative_per_peer() 
     .unwrap();
     sqlx::query(
         "INSERT INTO mappings(root_id,name,container_path,server_id,created_at)
-         VALUES ('private-root','Private folder','/mnt/private-example','private-server',?)",
+         VALUES ('private-root','Private folder','/mnt/private-example','private-server',$1)",
     )
     .bind(crate::db::now())
     .execute(&a.state.db)
@@ -76,7 +76,7 @@ async fn remote_attention_is_signed_scoped_minimal_and_authoritative_per_peer() 
         sqlx::query(
             "INSERT INTO conflicts(id,share_id,rel_path,kind,detail,local_json,remote_json,
              remote_vv_json,peer_id,status,created_at)
-             VALUES (?,?,?,'edit','private diagnostic','{}','{}','{}',?,'open',?)",
+             VALUES ($1,$2,$3,'edit','private diagnostic','{}','{}','{}',$4,'open',$5)",
         )
         .bind(id)
         .bind(share_id)
@@ -170,7 +170,7 @@ async fn remote_attention_is_signed_scoped_minimal_and_authoritative_per_peer() 
             "UPDATE shares SET enabled=1 WHERE name='Family'",
         ),
     ] {
-        let original_secret: String = sqlx::query_scalar("SELECT secret_enc FROM peers WHERE id=?")
+        let original_secret: String = sqlx::query_scalar("SELECT secret_enc FROM peers WHERE id=$1")
             .bind(&peer.id)
             .fetch_one(&b.state.db)
             .await
@@ -197,13 +197,13 @@ async fn remote_attention_is_signed_scoped_minimal_and_authoritative_per_peer() 
         if !restore.is_empty() {
             sqlx::query(restore).execute(&b.state.db).await.unwrap();
         }
-        sqlx::query("UPDATE peers SET secret_enc=? WHERE id=?")
+        sqlx::query("UPDATE peers SET secret_enc=$1 WHERE id=$2")
             .bind(original_secret)
             .bind(&peer.id)
             .execute(&b.state.db)
             .await
             .unwrap();
-        sqlx::query("UPDATE shares SET root_id=? WHERE name='Family'")
+        sqlx::query("UPDATE shares SET root_id=$1 WHERE name='Family'")
             .bind(original_root)
             .execute(&b.state.db)
             .await
@@ -226,7 +226,7 @@ async fn remote_attention_is_signed_scoped_minimal_and_authoritative_per_peer() 
     sqlx::query(
         "INSERT INTO peers(id,name,url,instance_id,secret_enc,status,created_at)
          SELECT 'unavailable-peer','Unavailable','https://unavailable.example','other-instance',
-                secret_enc,'offline',created_at FROM peers WHERE id=?",
+                secret_enc,'offline',created_at FROM peers WHERE id=$1",
     )
     .bind(&peer.id)
     .execute(&b.state.db)
@@ -300,7 +300,7 @@ async fn remote_attention_operation_wait_counts_only_authorized_queued_work_for_
     drop(admitted);
     sqlx::query(
         "INSERT INTO operations(id,idempotency_key,principal,source,request_json,status,created_at)
-         VALUES('synthetic-operation','synthetic-operation','example','ui','{}','running',?)",
+         VALUES('synthetic-operation','synthetic-operation','example','ui','{}','running',$1)",
     )
     .bind(crate::db::now())
     .execute(&a.state.db)
@@ -317,7 +317,7 @@ async fn remote_attention_operation_wait_counts_only_authorized_queued_work_for_
     sqlx::query(
         "INSERT INTO shares(id,name,root_id,path,peer_ids_json,enabled)
          SELECT 'private-share','Private share',root_id,'private-example','[]',1
-         FROM shares WHERE id=?",
+         FROM shares WHERE id=$1",
     )
     .bind(&share)
     .execute(&a.state.db)
@@ -326,7 +326,7 @@ async fn remote_attention_operation_wait_counts_only_authorized_queued_work_for_
     sqlx::query(
         "INSERT INTO peers(id,name,url,instance_id,secret_enc,status,created_at)
          SELECT 'other-peer','Other peer','https://other.example','other-instance',
-                secret_enc,'online',created_at FROM peers WHERE id=?",
+                secret_enc,'online',created_at FROM peers WHERE id=$1",
     )
     .bind(&receiver_peer.id)
     .execute(&a.state.db)
@@ -340,7 +340,7 @@ async fn remote_attention_operation_wait_counts_only_authorized_queued_work_for_
     ] {
         sqlx::query(
             "INSERT INTO transfers(id,peer_id,share_id,rel_path,sha256,size,vv_json,status,queued_at,updated_at)
-             VALUES(?,?,?,'example.jpg','synthetic-hash',10,'{}','queued',?,?)",
+             VALUES($1,$2,$3,'example.jpg','synthetic-hash',10,'{}','queued',$4,$5)",
         )
         .bind(id)
         .bind(peer_id)
@@ -398,7 +398,7 @@ async fn remote_attention_selects_conflicts_before_grouping_without_changing_loc
             sqlx::query(
                 "INSERT INTO conflicts(id,share_id,rel_path,kind,detail,local_json,remote_json,
                  remote_vv_json,peer_id,status,created_at)
-                 VALUES (?,?,?,'edit','example','{}','{}','{}',?,'open',?)",
+                 VALUES ($1,$2,$3,'edit','example','{}','{}','{}',$4,'open',$5)",
             )
             .bind(format!("{peer_id}-{index}"))
             .bind(&share)
@@ -538,7 +538,7 @@ async fn remote_attention_rejects_old_invalid_oversized_and_changed_membership_e
     std::fs::write(a.shared.parent().unwrap().join(".ism-root"), "wrong-root").unwrap();
     let mut report: Value = net::get_json(&b.state, &peer, PATH).await.unwrap();
     let server = MockServer::start().await;
-    sqlx::query("UPDATE peers SET url=? WHERE id=?")
+    sqlx::query("UPDATE peers SET url=$1 WHERE id=$2")
         .bind(server.uri())
         .bind(&peer.id)
         .execute(&b.state.db)

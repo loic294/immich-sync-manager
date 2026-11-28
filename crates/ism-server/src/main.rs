@@ -47,7 +47,7 @@ async fn main() -> anyhow::Result<()> {
     let config = Config::from_env()?;
     std::fs::create_dir_all(&config.data_dir)
         .with_context(|| format!("cannot create {}", config.data_dir.display()))?;
-    let pool = db::connect(&config.data_dir).await?;
+    let pool = db::connect_url(&config.database_url).await?;
     let secrets =
         SecretBox::open_or_create(&config.data_dir).context("cannot open the key file")?;
     let listen = config.listen;
@@ -122,12 +122,6 @@ async fn main() -> anyhow::Result<()> {
         "Library scheduler",
         worker_evidence::Kind::Other,
         watch::scheduler::run(state.clone()),
-    );
-    activity::spawn(
-        &state,
-        "Database checkpointer",
-        worker_evidence::Kind::Other,
-        db::run_wal_checkpointer(state.db.clone()),
     );
     let janitor = state.clone();
     activity::spawn(

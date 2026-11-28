@@ -62,9 +62,9 @@ const UPLOAD_ASSET_QUERY: &str = "WITH matched AS NOT MATERIALIZED (
 SELECT matched.id,matched.operation_id,summary.count,summary.first_at
 FROM summary CROSS JOIN matched
 WHERE matched.upload_rowid >= summary.first_rowid
-LIMIT ?";
+LIMIT $1";
 
-async fn upload_asset_activity(pool: &sqlx::SqlitePool) -> AppResult<Option<BackgroundActivity>> {
+async fn upload_asset_activity(pool: &sqlx::PgPool) -> AppResult<Option<BackgroundActivity>> {
     let started = std::time::Instant::now();
     let examples = sqlx::query(UPLOAD_ASSET_QUERY)
         .bind(EXAMPLES as i64)
@@ -854,11 +854,11 @@ pub async fn get(state: &AppState) -> AppResult<(Vec<BackgroundActivity>, Vec<St
 mod tests {
     use super::*;
 
-    async fn upload(pool: &sqlx::SqlitePool, id: &str, at: &str, request: &str) {
+    async fn upload(pool: &sqlx::PgPool, id: &str, at: &str, request: &str) {
         sqlx::query(
             "INSERT INTO operations
              (id,idempotency_key,principal,source,request_json,status,created_at)
-             VALUES (?,?,'synthetic','client','{}','done',?)",
+             VALUES ($1,$2,'synthetic','client','{}','done',$3)",
         )
         .bind(id)
         .bind(id)
@@ -868,7 +868,7 @@ mod tests {
         .unwrap();
         sqlx::query(
             "INSERT INTO uploads (id,principal,request_json,status,operation_id,created_at)
-             VALUES (?,'synthetic',?,'receiving',?,?)",
+             VALUES ($1,'synthetic',$2,'receiving',$3,$4)",
         )
         .bind(id)
         .bind(request)
@@ -880,7 +880,7 @@ mod tests {
         sqlx::query(
             "INSERT INTO operation_items
              (operation_id,idx,kind,action_json,status,result_json)
-             VALUES (?,0,'publish_upload','{}','done','{}')",
+             VALUES ($1,0,'publish_upload','{}','done','{}')",
         )
         .bind(id)
         .execute(pool)
@@ -978,7 +978,7 @@ mod tests {
             .await
             .unwrap();
         assert!(upload_asset_activity(&pool).await.unwrap().is_none());
-        sqlx::query("UPDATE uploads SET request_json=?")
+        sqlx::query("UPDATE uploads SET request_json=$1")
             .bind(r#"{"files":[{"role":"sidecar"},{"role":"original"}]}"#)
             .execute(&pool)
             .await
@@ -1049,7 +1049,7 @@ mod tests {
             .await
             .unwrap();
         assert!(upload_asset_activity(&pool).await.is_err());
-        sqlx::query("UPDATE uploads SET request_json=? WHERE id='upload-7'")
+        sqlx::query("UPDATE uploads SET request_json=$1 WHERE id='upload-7'")
             .bind(r#"{"files":["not-an-object"]}"#)
             .execute(&pool)
             .await

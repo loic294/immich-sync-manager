@@ -163,8 +163,8 @@ pub async fn mark(state: &AppState, peer_id: &str, result: Result<(), String>) {
     let cutoff = crate::db::ts(time - chrono::Duration::seconds(20));
     let current: Result<Option<(String, bool, Option<String>)>, _> = sqlx::query_as(
         "SELECT status, last_seen_at IS NULL OR julianday(last_seen_at) IS NULL
-                OR julianday(last_seen_at) <= julianday(?), last_error
-         FROM peers WHERE id = ?",
+                OR julianday(last_seen_at) <= julianday($1), last_error
+         FROM peers WHERE id = $2",
     )
     .bind(&cutoff)
     .bind(peer_id)
@@ -187,7 +187,7 @@ pub async fn mark(state: &AppState, peer_id: &str, result: Result<(), String>) {
     let updated = match result {
         Ok(()) => {
             let changed = sqlx::query(
-                "UPDATE peers SET status = 'online', last_seen_at = ? WHERE id = ? AND status != 'online'",
+                "UPDATE peers SET status = 'online', last_seen_at = $1 WHERE id = $2 AND status != 'online'",
             )
             .bind(&now)
             .bind(peer_id)
@@ -197,9 +197,9 @@ pub async fn mark(state: &AppState, peer_id: &str, result: Result<(), String>) {
                 .as_ref()
                 .is_ok_and(|result| result.rows_affected() == 0)
                 && let Err(error) = sqlx::query(
-                    "UPDATE peers SET last_seen_at = ? WHERE id = ? AND status = 'online'
+                    "UPDATE peers SET last_seen_at = $1 WHERE id = $2 AND status = 'online'
                      AND (last_seen_at IS NULL OR julianday(last_seen_at) IS NULL
-                          OR julianday(last_seen_at) <= julianday(?))",
+                          OR julianday(last_seen_at) <= julianday($3))",
                 )
                 .bind(now)
                 .bind(peer_id)
@@ -213,8 +213,8 @@ pub async fn mark(state: &AppState, peer_id: &str, result: Result<(), String>) {
         }
         Err(e) => {
             sqlx::query(
-                "UPDATE peers SET status = 'offline', last_error = ?
-                 WHERE id = ? AND (status != 'offline' OR last_error IS NOT ?)",
+                "UPDATE peers SET status = 'offline', last_error = $1
+                 WHERE id = $2 AND (status != 'offline' OR last_error IS NOT $3)",
             )
             .bind(&e)
             .bind(peer_id)
@@ -242,7 +242,7 @@ pub async fn mark(state: &AppState, peer_id: &str, result: Result<(), String>) {
 
 pub async fn mark_processing_result(state: &AppState, peer_id: &str, error: Option<&str>) {
     let current: Result<Option<(Option<String>,)>, _> =
-        sqlx::query_as("SELECT last_error FROM peers WHERE id = ?")
+        sqlx::query_as("SELECT last_error FROM peers WHERE id = $1")
             .bind(peer_id)
             .fetch_optional(&state.db)
             .await;
@@ -255,7 +255,7 @@ pub async fn mark_processing_result(state: &AppState, peer_id: &str, error: Opti
         }
     }
     let updated =
-        sqlx::query("UPDATE peers SET last_error = ? WHERE id = ? AND last_error IS NOT ?")
+        sqlx::query("UPDATE peers SET last_error = $1 WHERE id = $2 AND last_error IS NOT $3")
             .bind(error)
             .bind(peer_id)
             .bind(error)

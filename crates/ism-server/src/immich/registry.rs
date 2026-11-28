@@ -35,7 +35,7 @@ pub struct Server {
     pub maintenance: MaintenanceState,
 }
 
-fn server_from_row(row: &sqlx::sqlite::SqliteRow) -> AppResult<Server> {
+fn server_from_row(row: &sqlx::postgres::PgRow) -> AppResult<Server> {
     let maintenance: String = row.try_get("maintenance_json")?;
     let move_mode: String = row.try_get("external_library_move_mode")?;
     let move_mode = ImmichMoveMode::parse(&move_mode).ok_or_else(|| {
@@ -73,7 +73,7 @@ pub async fn servers(state: &AppState) -> AppResult<Vec<Server>> {
 }
 
 pub async fn server(state: &AppState, id: &str) -> AppResult<Server> {
-    let sql = format!("SELECT {SERVER_COLUMNS} FROM immich_servers WHERE id = ?");
+    let sql = format!("SELECT {SERVER_COLUMNS} FROM immich_servers WHERE id = $1");
     let row = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(id)
         .fetch_optional(&state.db)
@@ -87,7 +87,7 @@ pub async fn save_maintenance(
     server_id: &str,
     m: &MaintenanceState,
 ) -> AppResult<()> {
-    sqlx::query("UPDATE immich_servers SET maintenance_json = ? WHERE id = ?")
+    sqlx::query("UPDATE immich_servers SET maintenance_json = $1 WHERE id = $2")
         .bind(serde_json::to_string(m)?)
         .bind(server_id)
         .execute(&state.db)
@@ -111,7 +111,7 @@ pub fn maintenance_view(m: &MaintenanceState) -> MaintenanceView {
 
 pub async fn server_view(state: &AppState, s: &Server) -> AppResult<ImmichServerView> {
     let admin: Option<String> = sqlx::query_scalar(
-        "SELECT id FROM immich_accounts WHERE server_id = ? AND is_admin = 1 AND status = 'ok' ORDER BY created_at LIMIT 1",
+        "SELECT id FROM immich_accounts WHERE server_id = $1 AND is_admin = 1 AND status = 'ok' ORDER BY created_at LIMIT 1",
     )
     .bind(&s.id)
     .fetch_optional(&state.db)
@@ -195,7 +195,7 @@ pub async fn admin_api_candidates(
 ) -> AppResult<Vec<AdminApiCandidate>> {
     let rows: Vec<(String, String, String, String)> = sqlx::query_as(
         "SELECT id, label, immich_user_id, api_key_enc FROM immich_accounts
-         WHERE server_id = ? AND is_admin = 1 AND status = 'ok' ORDER BY created_at",
+         WHERE server_id = $1 AND is_admin = 1 AND status = 'ok' ORDER BY created_at",
     )
     .bind(&server.id)
     .fetch_all(&state.db)
@@ -229,7 +229,7 @@ pub async fn admin_api(state: &AppState, server: &Server) -> AppResult<Api> {
 /// The account of the Immich user `user_id`. Changes to an asset are always made as its owner.
 pub async fn api_as_user(state: &AppState, server: &Server, user_id: &str) -> AppResult<Api> {
     let row: Option<(String, String)> = sqlx::query_as(
-        "SELECT id, api_key_enc FROM immich_accounts WHERE server_id = ? AND immich_user_id = ? AND status = 'ok'",
+        "SELECT id, api_key_enc FROM immich_accounts WHERE server_id = $1 AND immich_user_id = $2 AND status = 'ok'",
     )
     .bind(&server.id)
     .bind(user_id)
@@ -246,7 +246,7 @@ pub async fn api_as_user(state: &AppState, server: &Server, user_id: &str) -> Ap
 
 pub async fn account_label(state: &AppState, server_id: &str, user_id: &str) -> String {
     sqlx::query_scalar(
-        "SELECT label FROM immich_accounts WHERE server_id = ? AND immich_user_id = ?",
+        "SELECT label FROM immich_accounts WHERE server_id = $1 AND immich_user_id = $2",
     )
     .bind(server_id)
     .bind(user_id)
@@ -259,7 +259,7 @@ pub async fn account_label(state: &AppState, server_id: &str, user_id: &str) -> 
 
 pub async fn library_owner(state: &AppState, library_id: &str) -> AppResult<Option<String>> {
     Ok(
-        sqlx::query_scalar("SELECT owner_user_id FROM immich_libraries WHERE id = ?")
+        sqlx::query_scalar("SELECT owner_user_id FROM immich_libraries WHERE id = $1")
             .bind(library_id)
             .fetch_optional(&state.db)
             .await?,
@@ -360,8 +360,8 @@ async fn check_compatibility_inner(state: &AppState, server_id: &str) -> AppResu
         Err(_) => None,
     };
     sqlx::query(
-        "UPDATE immich_servers SET version = ?, compatible = ?, compatibility_detail = ?, \
-         external_library_api_capable = ? WHERE id = ?",
+        "UPDATE immich_servers SET version = $1, compatible = $2, compatibility_detail = $3, \
+         external_library_api_capable = $4 WHERE id = $5",
     )
     .bind(&version)
     .bind(compatible as i64)
@@ -402,7 +402,7 @@ async fn refresh_libraries_inner(
     let now = crate::db::now();
     let wanted = exclusion_patterns();
     let mut tx = state.db.begin().await?;
-    sqlx::query("DELETE FROM immich_libraries WHERE server_id = ?")
+    sqlx::query("DELETE FROM immich_libraries WHERE server_id = $1")
         .bind(&server.id)
         .execute(&mut *tx)
         .await?;
@@ -427,7 +427,7 @@ async fn refresh_libraries_inner(
         }
         sqlx::query(
             "INSERT INTO immich_libraries (id, server_id, name, owner_user_id, import_paths_json, exclusion_patterns_json, asset_count, refreshed_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
         )
         .bind(&lib.id)
         .bind(&server.id)

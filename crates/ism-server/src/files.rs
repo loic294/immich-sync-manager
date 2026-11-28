@@ -9,7 +9,7 @@ use ism_core::dto::{FileEntry, Location};
 use ism_core::mapping::{PathSide, RootMapping, resolve};
 use ism_core::paths::RelPath;
 use sha2::{Digest, Sha256};
-use sqlx::SqlitePool;
+use sqlx::PgPool;
 
 use crate::db;
 use crate::error::{AppError, AppResult};
@@ -108,7 +108,7 @@ type RootRow = (
     Option<String>,
 );
 
-pub async fn load_roots(pool: &SqlitePool) -> AppResult<Vec<Root>> {
+pub async fn load_roots(pool: &PgPool) -> AppResult<Vec<Root>> {
     let rows: Vec<RootRow> = sqlx::query_as(
         "SELECT root_id, name, container_path, server_id, library_id, immich_import_path, opm_prefix
          FROM mappings ORDER BY root_id",
@@ -133,7 +133,7 @@ pub async fn load_roots(pool: &SqlitePool) -> AppResult<Vec<Root>> {
         .collect())
 }
 
-pub async fn root(pool: &SqlitePool, root_id: &str) -> AppResult<Root> {
+pub async fn root(pool: &PgPool, root_id: &str) -> AppResult<Root> {
     load_roots(pool)
         .await?
         .into_iter()
@@ -152,7 +152,7 @@ pub fn parse_rel(raw: &str) -> AppResult<RelPath> {
 }
 
 /// Resolves a location to its root, relative path and absolute path.
-pub async fn locate(pool: &SqlitePool, loc: &Location) -> AppResult<(Root, RelPath, PathBuf)> {
+pub async fn locate(pool: &PgPool, loc: &Location) -> AppResult<(Root, RelPath, PathBuf)> {
     let root = root(pool, &loc.root_id).await?;
     root.ensure_available()?;
     let rel = parse_rel(&loc.path)?;

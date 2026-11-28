@@ -249,8 +249,8 @@ pub(crate) async fn selected_snapshot(
                         PARTITION BY c.share_id,c.peer_id ORDER BY c.created_at,c.id
                     ) AS position
              FROM conflicts c JOIN shares s ON s.id=c.share_id WHERE c.status='open'
-                 AND (? IS NULL OR c.share_id IN (SELECT value FROM json_each(?)))
-                 AND (? IS NULL OR c.peer_id=?)
+                 AND ($1 IS NULL OR c.share_id IN (SELECT value FROM json_each($2)))
+                 AND ($3 IS NULL OR c.peer_id=$4)
          )
          SELECT share_id,share_name,peer_id,rel_path,count FROM decisions
          WHERE position<=5 ORDER BY share_id,peer_id,position",
@@ -338,7 +338,7 @@ pub(crate) async fn selected_snapshot(
         "SELECT m.root_id,m.name,w.last_pass_at FROM watch_status w
          JOIN mappings m ON m.root_id=w.root_id WHERE w.paused=1 AND
          (m.library_id IS NOT NULL OR EXISTS(SELECT 1 FROM shares s WHERE s.root_id=m.root_id))
-         AND (? IS NULL OR m.root_id IN (SELECT value FROM json_each(?)))
+         AND ($1 IS NULL OR m.root_id IN (SELECT value FROM json_each($2)))
          ORDER BY m.root_id",
     )
     .bind(&root_ids)
@@ -363,7 +363,7 @@ pub(crate) async fn selected_snapshot(
                  WHERE w.library_id=s.library_id AND w.id>s.acked_through) AS pending
          FROM scan_schedule s LEFT JOIN immich_libraries l ON l.id=s.library_id
          WHERE s.running=0 AND s.last_error IS NOT NULL
-             AND (? IS NULL OR s.library_id IN (SELECT value FROM json_each(?)))
+             AND ($1 IS NULL OR s.library_id IN (SELECT value FROM json_each($2)))
          ORDER BY s.library_id",
     )
     .bind(&library_ids)

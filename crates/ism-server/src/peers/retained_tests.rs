@@ -40,7 +40,7 @@ impl Instance {
         let root = dir.path().join("photos");
         std::fs::create_dir_all(root.join("shared")).unwrap();
         std::fs::write(root.join(".ism-root"), "photos\n").unwrap();
-        sqlx::query("INSERT INTO mappings(root_id,name,container_path,created_at) VALUES('photos','Photos',?,?)")
+        sqlx::query("INSERT INTO mappings(root_id,name,container_path,created_at) VALUES('photos','Photos',$1,$2)")
             .bind(root.to_string_lossy().as_ref()).bind(crate::db::now()).execute(&state.db).await.unwrap();
         let mut instance = Self {
             dir,
@@ -144,7 +144,7 @@ async fn transfer(instance: &Instance, id: &str, path: &str, wanted: &Wanted) ->
         .unwrap()
         .remove(0);
     sqlx::query("INSERT INTO transfers(id,peer_id,share_id,rel_path,sha256,size,vv_json,status,queued_at,updated_at,error)
-        VALUES(?,?,?,?,?,?,'{}','failed',?,?,'live source gone')")
+        VALUES($1,$2,$3,$4,$5,$6,'{}','failed',$7,$8,'live source gone')")
         .bind(id).bind(&peer.id).bind(&share.id).bind(path).bind(&wanted.sha256).bind(wanted.size as i64)
         .bind(crate::db::now()).bind(crate::db::now()).execute(&instance.state.db).await.unwrap();
     peer
@@ -152,7 +152,7 @@ async fn transfer(instance: &Instance, id: &str, path: &str, wanted: &Wanted) ->
 
 async fn finished(instance: &Instance, id: &str) {
     for _ in 0..300 {
-        let status: Option<String> = sqlx::query_scalar("SELECT o.status FROM transfer_history h JOIN operations o ON o.id=h.operation_id WHERE h.id=?")
+        let status: Option<String> = sqlx::query_scalar("SELECT o.status FROM transfer_history h JOIN operations o ON o.id=h.operation_id WHERE h.id=$1")
             .bind(id).fetch_optional(&instance.state.db).await.unwrap();
         if status.as_deref() == Some("completed") {
             return;
@@ -180,7 +180,7 @@ async fn retain_stage(instance: &Instance, id: &str, wanted: &Wanted, bytes: &[u
         .remove(0);
     let peer = net::peers(&instance.state).await.unwrap().remove(0);
     sqlx::query("INSERT INTO transfer_history(id,peer_id,share_id,rel_path,sha256,size,queued_at,finished_at)
-        VALUES(?,?,?,?,?,?,?,?)")
+        VALUES($1,$2,$3,$4,$5,$6,$7,$8)")
         .bind(id).bind(peer.id).bind(share.id).bind(&wanted.path).bind(&wanted.sha256).bind(wanted.size as i64)
         .bind(crate::db::now()).bind(crate::db::now()).execute(&instance.state.db).await.unwrap();
     let live = instance.root.join("shared").join(&wanted.path);
@@ -223,7 +223,7 @@ async fn paired_trash_exact_file_download_uses_managed_publication_without_folde
     .await
     .unwrap();
     for _ in 0..200 {
-        let status: String = sqlx::query_scalar("SELECT status FROM operations WHERE id=?")
+        let status: String = sqlx::query_scalar("SELECT status FROM operations WHERE id=$1")
             .bind(&accepted.operation_id)
             .fetch_one(&a.state.db)
             .await
@@ -256,7 +256,7 @@ async fn paired_trash_exact_file_download_uses_managed_publication_without_folde
         Some("not-json"),
         Some(r#"[{"name":"unrelated.jpg","sha256":null}]"#),
     ] {
-        sqlx::query("UPDATE trash SET file_inventory_json=? WHERE id=?")
+        sqlx::query("UPDATE trash SET file_inventory_json=$1 WHERE id=$2")
             .bind(bad)
             .bind(&trash_id)
             .execute(&a.state.db)
@@ -266,13 +266,13 @@ async fn paired_trash_exact_file_download_uses_managed_publication_without_folde
         assert!(!rejected.complete);
         assert!(rejected.sources.is_empty());
     }
-    sqlx::query("UPDATE trash SET file_inventory_json=? WHERE id=?")
+    sqlx::query("UPDATE trash SET file_inventory_json=$1 WHERE id=$2")
         .bind(&inventory)
         .bind(&trash_id)
         .execute(&a.state.db)
         .await
         .unwrap();
-    sqlx::query("UPDATE trash SET quarantine_rel='.ism-trash/foreign' WHERE id=?")
+    sqlx::query("UPDATE trash SET quarantine_rel='.ism-trash/foreign' WHERE id=$1")
         .bind(&trash_id)
         .execute(&a.state.db)
         .await
@@ -283,7 +283,7 @@ async fn paired_trash_exact_file_download_uses_managed_publication_without_folde
             .unwrap()
             .complete
     );
-    sqlx::query("UPDATE trash SET quarantine_rel=? WHERE id=?")
+    sqlx::query("UPDATE trash SET quarantine_rel=$1 WHERE id=$2")
         .bind(format!(".ism-trash/{trash_id}"))
         .bind(&trash_id)
         .execute(&a.state.db)
@@ -362,7 +362,7 @@ async fn paired_retained_orphan_xmp_survives_restart_offline_and_allowed_hours_w
     }
     a.restart().await;
     b.restart().await;
-    sqlx::query("UPDATE peers SET url=?,status='offline' WHERE id=?")
+    sqlx::query("UPDATE peers SET url=$1,status='offline' WHERE id=$2")
         .bind(&a.url)
         .bind(&peer.id)
         .execute(&b.state.db)
@@ -371,7 +371,7 @@ async fn paired_retained_orphan_xmp_survives_restart_offline_and_allowed_hours_w
     b.workers();
     tokio::time::sleep(Duration::from_millis(150)).await;
     assert!(!b.root.join("shared/orphan.xmp").exists());
-    sqlx::query("UPDATE peers SET status='online' WHERE id=?")
+    sqlx::query("UPDATE peers SET status='online' WHERE id=$1")
         .bind(&peer.id)
         .execute(&b.state.db)
         .await
@@ -535,12 +535,12 @@ async fn local_retained_upload_is_copied_without_consuming_original_or_redundant
         .await
         .unwrap();
     // Reproduce a completed upload whose cleanup retained the stage; no library repair is used.
-    sqlx::query("UPDATE operations SET status='completed' WHERE id=?")
+    sqlx::query("UPDATE operations SET status='completed' WHERE id=$1")
         .bind(&accepted.operation_id)
         .execute(&a.state.db)
         .await
         .unwrap();
-    sqlx::query("UPDATE uploads SET status='committed' WHERE id=?")
+    sqlx::query("UPDATE uploads SET status='committed' WHERE id=$1")
         .bind(&upload.upload_id)
         .execute(&a.state.db)
         .await

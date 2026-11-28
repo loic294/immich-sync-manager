@@ -224,13 +224,13 @@ async fn setup(
             "this instance is already set up",
         ));
     }
-    let id: i64 = sqlx::query_scalar("INSERT INTO admin_users (username, password_hash, created_at) VALUES (?, ?, ?) RETURNING id")
+    let id: i64 = sqlx::query_scalar("INSERT INTO admin_users (username, password_hash, created_at) VALUES ($1, $2, $3) RETURNING id")
         .bind(&username)
         .bind(&hash)
         .bind(db::now())
         .fetch_one(&mut *tx)
         .await?;
-    sqlx::query("INSERT INTO settings (key, value) VALUES ('instance_name', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
+    sqlx::query("INSERT INTO settings (key, value) VALUES ('instance_name', $1) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
         .bind(instance_name)
         .execute(&mut *tx)
         .await?;
@@ -258,7 +258,7 @@ async fn login(
 ) -> AppResult<Response> {
     require_csrf(&headers)?;
     let row: Option<(i64, String)> =
-        sqlx::query_as("SELECT id, password_hash FROM admin_users WHERE username = ?")
+        sqlx::query_as("SELECT id, password_hash FROM admin_users WHERE username = $1")
             .bind(req.username.trim())
             .fetch_optional(&state.db)
             .await?;
@@ -290,7 +290,7 @@ async fn login(
 async fn logout(State(state): State<AppState>, headers: HeaderMap) -> AppResult<Response> {
     require_csrf(&headers)?;
     if let Some(token) = auth::cookie(&headers, SESSION_COOKIE) {
-        sqlx::query("DELETE FROM sessions WHERE token_hash = ?")
+        sqlx::query("DELETE FROM sessions WHERE token_hash = $1")
             .bind(sha256_hex(token.as_bytes()))
             .execute(&state.db)
             .await?;
@@ -447,7 +447,7 @@ async fn create_server(
     };
     sqlx::query(
         "INSERT INTO immich_servers (id, name, url, database_url_enc, direct_writes_enabled, \
-         external_library_move_mode, maintenance_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+         external_library_move_mode, maintenance_json, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
     )
     .bind(&id)
     .bind(&name)
@@ -501,8 +501,8 @@ async fn update_server(
         ),
     };
     sqlx::query(
-        "UPDATE immich_servers SET name = ?, url = ?, database_url_enc = ?, direct_writes_enabled = ?, \
-         external_library_move_mode = ? WHERE id = ?",
+        "UPDATE immich_servers SET name = $1, url = $2, database_url_enc = $3, direct_writes_enabled = $4, \
+         external_library_move_mode = $5 WHERE id = $6",
     )
         .bind(&name)
         .bind(&url)
@@ -535,7 +535,7 @@ async fn delete_server(
         ));
     }
     registry::forget_pool(&state, &id).await;
-    sqlx::query("DELETE FROM immich_servers WHERE id = ?")
+    sqlx::query("DELETE FROM immich_servers WHERE id = $1")
         .bind(&id)
         .execute(&state.db)
         .await?;
@@ -672,7 +672,7 @@ async fn create_account(
     let id = new_id("acc");
     sqlx::query(
         "INSERT INTO immich_accounts (id, server_id, label, email, immich_user_id, is_admin, api_key_enc, api_key_id, status, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'ok', ?)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'ok', $9)
          ON CONFLICT(server_id, immich_user_id) DO UPDATE SET label = excluded.label, email = excluded.email,
            is_admin = excluded.is_admin, api_key_enc = excluded.api_key_enc, api_key_id = excluded.api_key_id,
            status = 'ok', last_error = NULL",
@@ -701,7 +701,7 @@ async fn create_account(
         }
     }
     let sql = format!(
-        "SELECT {ACCOUNT_COLUMNS} FROM immich_accounts WHERE server_id = ? AND immich_user_id = ?"
+        "SELECT {ACCOUNT_COLUMNS} FROM immich_accounts WHERE server_id = $1 AND immich_user_id = $2"
     );
     let row: AccountRow = sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(&server.id)
@@ -717,12 +717,12 @@ async fn delete_account(
     Path(id): Path<String>,
 ) -> AppResult<Response> {
     let label: Option<String> =
-        sqlx::query_scalar("SELECT label FROM immich_accounts WHERE id = ?")
+        sqlx::query_scalar("SELECT label FROM immich_accounts WHERE id = $1")
             .bind(&id)
             .fetch_optional(&state.db)
             .await?;
     let label = label.ok_or_else(|| AppError::not_found("account not found"))?;
-    sqlx::query("DELETE FROM immich_accounts WHERE id = ?")
+    sqlx::query("DELETE FROM immich_accounts WHERE id = $1")
         .bind(&id)
         .execute(&state.db)
         .await?;
@@ -928,7 +928,7 @@ async fn validate_mapping(
             };
             if let Some(library_id) = library_id {
                 let paths: Option<String> = sqlx::query_scalar(
-                    "SELECT import_paths_json FROM immich_libraries WHERE id = ? AND server_id = ?",
+                    "SELECT import_paths_json FROM immich_libraries WHERE id = $1 AND server_id = $2",
                 )
                 .bind(library_id)
                 .bind(server_id)
@@ -1032,7 +1032,7 @@ async fn create_mapping(
     let m = validate_mapping(&state, &input, None).await?;
     sqlx::query(
         "INSERT INTO mappings (root_id, name, container_path, server_id, library_id, immich_import_path, opm_prefix, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
     )
     .bind(&m.root_id)
     .bind(input.name.trim())
@@ -1070,7 +1070,7 @@ async fn update_mapping(
     busy_root(&state).await?;
     let m = validate_mapping(&state, &input, Some(&root_id)).await?;
     if m.container_path != current.mapping.container_path {
-        let shares: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM shares WHERE root_id = ?")
+        let shares: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM shares WHERE root_id = $1")
             .bind(&root_id)
             .fetch_one(&state.db)
             .await?;
@@ -1082,8 +1082,8 @@ async fn update_mapping(
         }
     }
     sqlx::query(
-        "UPDATE mappings SET name = ?, container_path = ?, server_id = ?, library_id = ?, immich_import_path = ?, opm_prefix = ?
-         WHERE root_id = ?",
+        "UPDATE mappings SET name = $1, container_path = $2, server_id = $3, library_id = $4, immich_import_path = $5, opm_prefix = $6
+         WHERE root_id = $7",
     )
     .bind(input.name.trim())
     .bind(&m.container_path)
@@ -1094,7 +1094,7 @@ async fn update_mapping(
     .bind(&root_id)
     .execute(&state.db)
     .await?;
-    sqlx::query("DELETE FROM file_hashes WHERE root_id = ?")
+    sqlx::query("DELETE FROM file_hashes WHERE root_id = $1")
         .bind(&root_id)
         .execute(&state.db)
         .await?;
@@ -1111,7 +1111,7 @@ async fn delete_mapping(
     let _guard = state.replication_operation_lock.lock().await;
     let root = files::root(&state.db, &root_id).await?;
     busy_root(&state).await?;
-    let shares: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM shares WHERE root_id = ?")
+    let shares: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM shares WHERE root_id = $1")
         .bind(&root_id)
         .fetch_one(&state.db)
         .await?;
@@ -1121,11 +1121,11 @@ async fn delete_mapping(
             "remove the sync shares of this root first",
         ));
     }
-    sqlx::query("DELETE FROM mappings WHERE root_id = ?")
+    sqlx::query("DELETE FROM mappings WHERE root_id = $1")
         .bind(&root_id)
         .execute(&state.db)
         .await?;
-    sqlx::query("DELETE FROM file_hashes WHERE root_id = ?")
+    sqlx::query("DELETE FROM file_hashes WHERE root_id = $1")
         .bind(&root_id)
         .execute(&state.db)
         .await?;
@@ -1213,7 +1213,7 @@ async fn create_token(
     actions.dedup();
     let created = db::now();
     sqlx::query(
-        "INSERT INTO client_tokens (id, name, kind, secret_hash, roots_json, actions_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO client_tokens (id, name, kind, secret_hash, roots_json, actions_json, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7)",
     )
     .bind(&id)
     .bind(name)
@@ -1249,7 +1249,7 @@ async fn revoke_token(
     Path(id): Path<String>,
 ) -> AppResult<Response> {
     let n =
-        sqlx::query("UPDATE client_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL")
+        sqlx::query("UPDATE client_tokens SET revoked_at = $1 WHERE id = $2 AND revoked_at IS NULL")
             .bind(db::now())
             .bind(&id)
             .execute(&state.db)
@@ -1610,7 +1610,7 @@ async fn audit(
     Query(q): Query<AuditQuery>,
 ) -> AppResult<Json<Vec<AuditEntry>>> {
     let rows: Vec<(i64, String, String, String, String)> = sqlx::query_as(
-        "SELECT id, at, actor, action, detail FROM audit WHERE id < ? ORDER BY id DESC LIMIT ?",
+        "SELECT id, at, actor, action, detail FROM audit WHERE id < $1 ORDER BY id DESC LIMIT $2",
     )
     .bind(q.before.unwrap_or(i64::MAX))
     .bind(q.limit.unwrap_or(100).clamp(1, 500))

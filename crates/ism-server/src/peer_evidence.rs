@@ -109,7 +109,7 @@ pub(crate) async fn snapshot(state: &AppState) -> AppResult<Snapshot> {
         } else {
             let changes: Vec<(String, String, String)> = match cache.revision {
             Some(previous) => sqlx::query_as(
-                "SELECT peer_id,id,activity_json FROM outgoing_sync WHERE evidence_revision > ?",
+                "SELECT peer_id,id,activity_json FROM outgoing_sync WHERE evidence_revision > $1",
             )
             .bind(previous)
             .fetch_all(&mut *tx)
@@ -293,7 +293,7 @@ mod tests {
         .unwrap();
         sqlx::query(
             "INSERT INTO peers(id,name,url,secret_enc,status,created_at)
-             VALUES('peer','Example peer','https://peer.example','unused','offline',?)",
+             VALUES('peer','Example peer','https://peer.example','unused','offline',$1)",
         )
         .bind(db::now())
         .execute(&state.db)
@@ -389,7 +389,7 @@ mod tests {
         .unwrap();
         sqlx::query(
             "INSERT INTO peers(id,name,url,secret_enc,status,created_at)
-             VALUES('peer','Example peer','https://peer.example','unused','offline',?)",
+             VALUES('peer','Example peer','https://peer.example','unused','offline',$1)",
         )
         .bind(db::now())
         .execute(&state.db)

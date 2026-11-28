@@ -98,7 +98,7 @@ pub async fn session_user(state: &AppState, headers: &HeaderMap) -> AppResult<Op
     };
     let row: Option<(String, String)> = sqlx::query_as(
         "SELECT u.username, s.expires_at FROM sessions s JOIN admin_users u ON u.id = s.user_id
-         WHERE s.token_hash = ?",
+         WHERE s.token_hash = $1",
     )
     .bind(sha256_hex(token.as_bytes()))
     .fetch_optional(&state.db)
@@ -111,7 +111,7 @@ pub async fn session_user(state: &AppState, headers: &HeaderMap) -> AppResult<Op
 pub async fn create_session(state: &AppState, user_id: i64) -> AppResult<String> {
     let token = crate::crypto::random_secret(32);
     sqlx::query(
-        "INSERT INTO sessions (token_hash, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)",
+        "INSERT INTO sessions (token_hash, user_id, created_at, expires_at) VALUES ($1, $2, $3, $4)",
     )
     .bind(sha256_hex(token.as_bytes()))
     .bind(user_id)
@@ -184,7 +184,7 @@ impl FromRequestParts<AppState> for Client {
             split_token(raw.trim()).ok_or_else(|| AppError::unauthorized("malformed token"))?;
         let row: Option<(String, String, String, String, String, Option<String>)> = sqlx::query_as(
             "SELECT kind, secret_hash, roots_json, actions_json, id, last_used_at FROM client_tokens
-             WHERE id = ? AND revoked_at IS NULL",
+             WHERE id = $1 AND revoked_at IS NULL",
         )
         .bind(id)
         .fetch_optional(&state.db)
@@ -202,8 +202,8 @@ impl FromRequestParts<AppState> for Client {
             .is_none_or(|last| last > now || now - last >= TOKEN_USAGE_INTERVAL);
         if refresh_usage
             && let Err(error) = sqlx::query(
-                "UPDATE client_tokens SET last_used_at = ?
-                 WHERE id = ? AND revoked_at IS NULL AND last_used_at IS ?",
+                "UPDATE client_tokens SET last_used_at = $1
+                 WHERE id = $2 AND revoked_at IS NULL AND last_used_at IS $3",
             )
             .bind(db::ts(now))
             .bind(&token_id)

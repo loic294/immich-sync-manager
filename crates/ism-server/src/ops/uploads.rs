@@ -66,7 +66,7 @@ async fn load(
     id: &str,
 ) -> AppResult<(CreateUpload, String)> {
     let row: Option<(String, String, String)> =
-        sqlx::query_as("SELECT principal, request_json, status FROM uploads WHERE id = ?")
+        sqlx::query_as("SELECT principal, request_json, status FROM uploads WHERE id = $1")
             .bind(id)
             .fetch_optional(&state.db)
             .await?;
@@ -230,7 +230,7 @@ async fn create_locked(
     let request_json = serde_json::to_string(&req)?;
     if let Some(key) = &req.idempotency_key {
         let existing: Option<(String, String)> = sqlx::query_as(
-            "SELECT id, request_json FROM uploads WHERE principal = ? AND idempotency_key = ?",
+            "SELECT id, request_json FROM uploads WHERE principal = $1 AND idempotency_key = $2",
         )
         .bind(principal.key())
         .bind(key)
@@ -270,7 +270,7 @@ async fn create_locked(
             return Err(AppError::internal(error));
         }
     }
-    sqlx::query("INSERT INTO uploads (id, principal, request_json, status, created_at, idempotency_key) VALUES (?, ?, ?, 'receiving', ?, ?)")
+    sqlx::query("INSERT INTO uploads (id, principal, request_json, status, created_at, idempotency_key) VALUES ($1, $2, $3, 'receiving', $4, $5)")
         .bind(&id)
         .bind(principal.key())
         .bind(request_json)
@@ -472,7 +472,7 @@ async fn commit_locked(
     let (req, status) = load(state, principal, id).await?;
     if status != "receiving" {
         let op: Option<String> =
-            sqlx::query_scalar("SELECT operation_id FROM uploads WHERE id = ?")
+            sqlx::query_scalar("SELECT operation_id FROM uploads WHERE id = $1")
                 .bind(id)
                 .fetch_one(&state.db)
                 .await?;
@@ -558,7 +558,7 @@ async fn commit_locked(
         .lock_operation_submission(&principal.key(), &request.idempotency_key)
         .await;
     let exists: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM operations WHERE principal = ? AND idempotency_key = ?)",
+        "SELECT EXISTS(SELECT 1 FROM operations WHERE principal = $1 AND idempotency_key = $2)",
     )
     .bind(principal.key())
     .bind(&request.idempotency_key)
@@ -593,7 +593,7 @@ pub async fn cleanup(state: &AppState, id: &str) {
         Some("/operations"),
         |task| async move {
             task.phase("Removing staging for a published or abandoned upload");
-            let req: String = sqlx::query_scalar("SELECT request_json FROM uploads WHERE id = ?")
+            let req: String = sqlx::query_scalar("SELECT request_json FROM uploads WHERE id = $1")
                 .bind(id)
                 .fetch_one(&state.db)
                 .await?;
@@ -618,7 +618,7 @@ pub async fn cancel(state: &AppState, principal: &Principal, id: &str) -> AppRes
         match status.as_str() {
             "receiving" => {
                 let updated = sqlx::query(
-                    "UPDATE uploads SET status = 'cancelled' WHERE id = ? AND status = 'receiving'",
+                    "UPDATE uploads SET status = 'cancelled' WHERE id = $1 AND status = 'receiving'",
                 )
                 .bind(&id)
                 .execute(&state.db)
@@ -648,7 +648,7 @@ pub async fn cancel(state: &AppState, principal: &Principal, id: &str) -> AppRes
 pub async fn expire(state: &AppState) {
     let cutoff = db::ts(chrono::Utc::now() - chrono::Duration::days(7));
     let ids: Vec<String> = match sqlx::query_scalar(
-        "SELECT id FROM uploads WHERE status = 'receiving' AND created_at < ?",
+        "SELECT id FROM uploads WHERE status = 'receiving' AND created_at < $1",
     )
     .bind(&cutoff)
     .fetch_all(&state.db)
@@ -679,7 +679,7 @@ pub async fn expire(state: &AppState) {
         task.waiting("Waiting for the upload lock");
         let _guard = state.lock_upload(&id).await;
         task.phase("Checking expired upload and clearing abandoned staging");
-        let result = sqlx::query("UPDATE uploads SET status = 'failed' WHERE id = ? AND status = 'receiving' AND created_at < ?")
+        let result = sqlx::query("UPDATE uploads SET status = 'failed' WHERE id = $1 AND status = 'receiving' AND created_at < $2")
             .bind(&id)
             .bind(&cutoff)
             .execute(&state.db)
@@ -727,7 +727,7 @@ async fn fill_asset_ids_reporting(
         "SELECT u.request_json, i.operation_id, i.idx FROM uploads u
          JOIN operation_items i ON i.operation_id = u.operation_id
          WHERE i.kind = 'publish_upload' AND i.status = 'done' AND i.result_json IS NOT NULL
-           AND json_extract(i.result_json, '$.asset_id') IS NULL AND u.created_at >= ?
+           AND json_extract(i.result_json, '$.asset_id') IS NULL AND u.created_at >= $1
            AND (json_extract(u.request_json, '$.existing_original.name') IS NOT NULL
                 OR EXISTS (SELECT 1 FROM json_each(u.request_json, '$.files') f
                            WHERE json_extract(f.value, '$.role') = 'original'))
@@ -772,8 +772,8 @@ async fn fill_asset_ids_reporting(
             continue;
         };
         let updated = sqlx::query(
-            "UPDATE operation_items SET result_json = json_set(result_json, '$.asset_id', ?)
-             WHERE operation_id = ? AND idx = ? AND json_extract(result_json, '$.asset_id') IS NULL",
+            "UPDATE operation_items SET result_json = json_set(result_json, '$.asset_id', $1)
+             WHERE operation_id = $2 AND idx = $3 AND json_extract(result_json, '$.asset_id') IS NULL",
         )
         .bind(&asset_id)
         .bind(&operation_id)

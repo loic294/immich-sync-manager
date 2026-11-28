@@ -5,8 +5,7 @@ use std::sync::{Arc, Weak};
 
 use ism_core::dto::OperationCommitted;
 use serde::Serialize;
-use sqlx::SqlitePool;
-use sqlx::postgres::PgPool;
+use sqlx::PgPool;
 use tokio::sync::{Mutex, Notify, Semaphore, broadcast, watch};
 
 use crate::config::Config;
@@ -47,7 +46,7 @@ pub(crate) enum PeerEvent {
 pub struct Inner {
     pub activity: crate::activity::Registry,
     pub config: Config,
-    pub db: SqlitePool,
+    pub db: PgPool,
     pub secrets: SecretBox,
     pub instance_id: String,
     pub http: reqwest::Client,
@@ -111,7 +110,7 @@ impl std::ops::Deref for AppState {
 }
 
 impl AppState {
-    pub async fn new(config: Config, db: SqlitePool, secrets: SecretBox) -> anyhow::Result<Self> {
+    pub async fn new(config: Config, db: PgPool, secrets: SecretBox) -> anyhow::Result<Self> {
         let instance_id = match crate::db::get_setting(&db, "instance_id").await? {
             Some(id) => id,
             None => {

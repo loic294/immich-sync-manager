@@ -116,7 +116,7 @@ async fn stable(state: &AppState, share: &Share, wanted: &Wanted) -> AppResult<R
         for action in request["actions"].as_array().ok_or_else(unverified)? {
             if let Some(id) = action["upload_id"].as_str() {
                 let raw: Option<String> =
-                    sqlx::query_scalar("SELECT request_json FROM uploads WHERE id=?")
+                    sqlx::query_scalar("SELECT request_json FROM uploads WHERE id=$1")
                         .bind(id)
                         .fetch_optional(&state.db)
                         .await?;
@@ -134,7 +134,7 @@ async fn stable(state: &AppState, share: &Share, wanted: &Wanted) -> AppResult<R
             }
             if let Some(id) = action["trash_id"].as_str() {
                 let location: Option<(String, String)> =
-                    sqlx::query_as("SELECT root_id,path FROM trash WHERE id=?")
+                    sqlx::query_as("SELECT root_id,path FROM trash WHERE id=$1")
                         .bind(id)
                         .fetch_optional(&state.db)
                         .await?;
@@ -206,7 +206,7 @@ pub(crate) fn preserve_staging(root: &Root, id: &str) -> AppResult<()> {
 async fn operation_done(state: &AppState, id: Option<&str>) -> AppResult<bool> {
     let Some(id) = id else { return Ok(false) };
     Ok(
-        sqlx::query_scalar::<_, String>("SELECT status FROM operations WHERE id=?")
+        sqlx::query_scalar::<_, String>("SELECT status FROM operations WHERE id=$1")
             .bind(id)
             .fetch_optional(&state.db)
             .await?
@@ -220,7 +220,7 @@ async fn upload_done(state: &AppState, id: &str, operation: Option<&str>) -> App
         return Ok(false);
     };
     let row: Option<(String, String)> =
-        sqlx::query_as("SELECT status,request_json FROM operations WHERE id=?")
+        sqlx::query_as("SELECT status,request_json FROM operations WHERE id=$1")
             .bind(operation)
             .fetch_optional(&state.db)
             .await?;
@@ -249,7 +249,7 @@ async fn locate(
             type Trash = (String, String, String, i64, Option<String>, Option<String>);
             let row: Option<Trash> = sqlx::query_as(
                 "SELECT path,quarantine_rel,root_id,is_folder,file_inventory_json,operation_id FROM trash
-                 WHERE id=? AND purged_at IS NULL AND restored_at IS NULL")
+                 WHERE id=$1 AND purged_at IS NULL AND restored_at IS NULL")
                 .bind(id).fetch_optional(&state.db).await?;
             let Some((original, quarantine, root_id, folder, saved, operation)) = row else {
                 return Err(unverified());
@@ -313,8 +313,8 @@ async fn locate(
         }
         Locator::Stage { transfer, name } => {
             let applicable: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM transfers WHERE id=?1 AND share_id=?2 AND rel_path=?3
-                 UNION ALL SELECT 1 FROM transfer_history WHERE id=?1 AND share_id=?2 AND rel_path=?3)")
+                "SELECT EXISTS(SELECT 1 FROM transfers WHERE id=$1 AND share_id=$2 AND rel_path=$3
+                 UNION ALL SELECT 1 FROM transfer_history WHERE id=$1 AND share_id=$2 AND rel_path=$3)")
                 .bind(transfer).bind(&share.id).bind(&wanted.path).fetch_one(&state.db).await?;
             if !applicable
                 || !(name == transfer || name.starts_with(&format!("{transfer}.")))
@@ -326,7 +326,7 @@ async fn locate(
         }
         Locator::Upload { id, index, request } => {
             let saved: Option<(String, String, Option<String>)> =
-                sqlx::query_as("SELECT request_json,status,operation_id FROM uploads WHERE id=?")
+                sqlx::query_as("SELECT request_json,status,operation_id FROM uploads WHERE id=$1")
                     .bind(id)
                     .fetch_optional(&state.db)
                     .await?;
@@ -376,7 +376,7 @@ pub async fn discover(
     let mut complete = true;
     type Trash = (String, String, i64, Option<String>);
     let trash: Vec<Trash> = sqlx::query_as(
-        "SELECT id,path,is_folder,file_inventory_json FROM trash WHERE root_id=? AND purged_at IS NULL AND restored_at IS NULL")
+        "SELECT id,path,is_folder,file_inventory_json FROM trash WHERE root_id=$1 AND purged_at IS NULL AND restored_at IS NULL")
         .bind(&share.root_id).fetch_all(&state.db).await?;
     for (id, path, folder, inventory) in trash {
         let path = files::parse_rel(&path)?;
@@ -427,8 +427,8 @@ pub async fn discover(
         locators.push(Locator::Trash { id, inventory });
     }
     let transfers: Vec<String> = sqlx::query_scalar(
-        "SELECT id FROM transfers WHERE share_id=?1 AND rel_path=?2
-         UNION SELECT id FROM transfer_history WHERE share_id=?1 AND rel_path=?2",
+        "SELECT id FROM transfers WHERE share_id=$1 AND rel_path=$2
+         UNION SELECT id FROM transfer_history WHERE share_id=$1 AND rel_path=$2",
     )
     .bind(&share.id)
     .bind(&wanted.path)
@@ -454,7 +454,7 @@ pub async fn discover(
         }
     }
     let uploads: Vec<(String, String, String, Option<String>)> =
-        sqlx::query_as("SELECT id,request_json,status,operation_id FROM uploads WHERE json_extract(request_json,'$.target.root_id')=?")
+        sqlx::query_as("SELECT id,request_json,status,operation_id FROM uploads WHERE json_extract(request_json,'$.target.root_id')=$1")
             .bind(&share.root_id).fetch_all(&state.db).await?;
     for (id, request, status, operation) in uploads {
         let req: CreateUpload = serde_json::from_str(&request)?;
@@ -512,7 +512,7 @@ pub async fn discover(
             )
             .as_bytes(),
         );
-        sqlx::query("INSERT OR IGNORE INTO retained_sources(token,peer_id,share_id,wanted_json,locator_json) VALUES(?,?,?,?,?)")
+        sqlx::query("INSERT OR IGNORE INTO retained_sources(token,peer_id,share_id,wanted_json,locator_json) VALUES($1,$2,$3,$4,$5)")
             .bind(&token).bind(peer).bind(&share.id).bind(wanted_json).bind(locator_json).execute(&state.db).await?;
         sources.push(Source {
             token,
@@ -530,7 +530,7 @@ pub async fn resolve(
     token: &str,
 ) -> AppResult<(PathBuf, Wanted)> {
     let row: Option<(String, String, String)> = sqlx::query_as(
-        "SELECT share_id,wanted_json,locator_json FROM retained_sources WHERE token=? AND peer_id IS ?")
+        "SELECT share_id,wanted_json,locator_json FROM retained_sources WHERE token=$1 AND peer_id IS $2")
         .bind(token).bind(peer).fetch_optional(&state.db).await?;
     let Some((share_id, wanted, locator)) = row else {
         return Err(AppError::not_found("retained source not found"));
@@ -620,9 +620,9 @@ pub async fn queue_remote(
     // deadlock. The ordinary worker re-authenticates and rechecks before any content request.
     let share = share(state, Some(&peer.id), &source.wanted).await?;
     let changed = sqlx::query(
-        "UPDATE transfers SET peer_id=?,source_rel_path=?,source_vv_json=NULL,source_retained_token=?,
-            status='queued',error=NULL,attempts=0,updated_at=?
-         WHERE id=? AND share_id=? AND sha256=? AND size=? AND status='failed'")
+        "UPDATE transfers SET peer_id=$1,source_rel_path=$2,source_vv_json=NULL,source_retained_token=$3,
+            status='queued',error=NULL,attempts=0,updated_at=$4
+         WHERE id=$5 AND share_id=$6 AND sha256=$7 AND size=$8 AND status='failed'")
         .bind(&peer.id).bind(&source.wanted.path).bind(&source.token).bind(crate::db::now())
         .bind(id).bind(&share.id).bind(&source.wanted.sha256).bind(source.wanted.size as i64)
         .execute(&state.db).await?.rows_affected() == 1;
@@ -641,7 +641,7 @@ pub async fn stage_local(state: &AppState, id: &str, source: &Source) -> AppResu
     }
     let share = share(state, None, &wanted).await?;
     let applicable: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM transfers WHERE id=? AND share_id=? AND sha256=? AND size=? AND status='failed')")
+        "SELECT EXISTS(SELECT 1 FROM transfers WHERE id=$1 AND share_id=$2 AND sha256=$3 AND size=$4 AND status='failed')")
         .bind(id).bind(&share.id).bind(&wanted.sha256).bind(wanted.size as i64).fetch_one(&state.db).await?;
     if !applicable {
         return Ok(false);
@@ -666,7 +666,7 @@ pub async fn stage_local(state: &AppState, id: &str, source: &Source) -> AppResu
     }
     let changed = sqlx::query(
         "UPDATE transfers SET source_rel_path=NULL,source_vv_json=NULL,source_retained_token=NULL,
-            status='queued',error=NULL,attempts=0,updated_at=? WHERE id=? AND status='failed'",
+            status='queued',error=NULL,attempts=0,updated_at=$1 WHERE id=$2 AND status='failed'",
     )
     .bind(crate::db::now())
     .bind(id)
