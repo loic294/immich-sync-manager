@@ -338,7 +338,7 @@ async fn put_row_in(
     .bind(r.size)
     .bind(r.mtime_ns)
     .bind(&r.sha256)
-    .bind(r.deleted as i64)
+    .bind(r.deleted)
     .bind(serde_json::to_string(&r.vv)?)
     .execute(conn)
     .await?;
@@ -382,9 +382,9 @@ async fn rename_rows_in(
     to: &str,
     vv: Option<&VersionVector>,
 ) -> AppResult<()> {
-    let rows: Vec<(String, i64, i64, Option<String>, i64, String)> = sqlx::query_as(
+    let rows: Vec<(String, i64, i64, Option<String>, bool, String)> = sqlx::query_as(
         "SELECT rel_path, size, mtime_ns, sha256, deleted, vv_json FROM replica_files
-         WHERE share_id = $1 AND (rel_path = $2 OR substr(rel_path, 1, $3) = $4)",
+         WHERE share_id = $1 AND (rel_path = $2 OR substr(rel_path, 1, $3::int) = $4)",
     )
     .bind(share_id)
     .bind(from)
@@ -411,7 +411,7 @@ async fn rename_rows_in(
                 size,
                 mtime_ns,
                 sha256,
-                deleted: deleted != 0,
+                deleted,
                 vv: v,
             },
         )
@@ -1125,9 +1125,10 @@ pub async fn operation_finished(
     let mut tx = crate::db::begin_write(&state.db, "global").await?;
     inbox::finish_operation_in(&mut tx, operation_id).await?;
     sqlx::query(
-        "UPDATE operations SET status='completed',recovery_resolved=1,finished_at=COALESCE(finished_at,$1)
+        "UPDATE operations SET status='completed',recovery_resolved=TRUE,finished_at=COALESCE(finished_at,$1)
          WHERE id=$2 AND status='failed'
-         AND EXISTS(SELECT 1 FROM operation_items WHERE operation_id=$3 AND status='done' AND json_extract(result_json,'$.recovery_verified')=1)
+         AND EXISTS(SELECT 1 FROM operation_items WHERE operation_id=$3 AND status='done'
+                    AND CASE WHEN result_json IS JSON OBJECT THEN (result_json::jsonb)->>'recovery_verified' END = 'true')
          AND NOT EXISTS(SELECT 1 FROM operation_items WHERE operation_id=$4 AND status!='done')",
     ).bind(db::now()).bind(operation_id).bind(operation_id).bind(operation_id).execute(&mut *tx).await?;
     tx.commit().await?;
@@ -2550,11 +2551,11 @@ async fn finish_pending(state: &AppState, operation_id: &str) -> AppResult<bool>
                 let move_choice: bool = sqlx::query_scalar(
                     "SELECT EXISTS(SELECT 1 FROM pending_peer_ops WHERE kind='move_decision_wait'
                      AND share_id=$1 AND peer_id=$2 AND
-                     EXISTS(SELECT 1 FROM json_each(vv_json,'$.files') WHERE json_extract(value,'$.path')=$3))",
+                     EXISTS(SELECT 1 FROM jsonb_array_elements(CASE WHEN vv_json IS JSON OBJECT THEN (vv_json::jsonb)->'files' END) f WHERE f->>'path'=$3))",
                 ).bind(&share.id).bind(&_peer_id).bind(&to).fetch_one(&mut *tx).await?;
                 if move_choice {
                     sqlx::query(
-                        "INSERT OR IGNORE INTO completed_peer_bookkeeping(operation_id) VALUES ($1)",
+                        "INSERT INTO completed_peer_bookkeeping(operation_id) VALUES ($1) ON CONFLICT DO NOTHING",
                     )
                     .bind(operation_id)
                     .execute(&mut *tx)

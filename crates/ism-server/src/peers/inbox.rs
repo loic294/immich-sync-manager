@@ -915,7 +915,7 @@ pub(super) async fn finish_operation_in(
     let verified: bool = sqlx::query_scalar(
         "SELECT NOT EXISTS(SELECT 1 FROM operation_items i JOIN operations o ON o.id = i.operation_id
              WHERE i.operation_id = $1 AND i.status != 'done'
-               AND NOT (i.status = 'recovery_required' AND o.recovery_resolved != 0))",
+               AND NOT (i.status = 'recovery_required' AND o.recovery_resolved))",
     ).bind(operation_id).fetch_one(&mut *tx).await?;
     if !verified {
         return Ok(());
