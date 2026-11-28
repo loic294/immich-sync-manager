@@ -468,7 +468,7 @@ async fn retained_sources_reject_tampering_foreign_peer_disabled_share_and_missi
             .is_err()
     );
     std::fs::write(&held, b"standalone xmp").unwrap();
-    sqlx::query("UPDATE shares SET enabled=0")
+    sqlx::query("UPDATE shares SET enabled=false")
         .execute(&a.state.db)
         .await
         .unwrap();
@@ -477,7 +477,7 @@ async fn retained_sources_reject_tampering_foreign_peer_disabled_share_and_missi
             .await
             .is_err()
     );
-    sqlx::query("UPDATE shares SET enabled=1")
+    sqlx::query("UPDATE shares SET enabled=true")
         .execute(&a.state.db)
         .await
         .unwrap();

@@ -26,18 +26,20 @@ async fn remember(
     peer_id: &str,
     view: &RecoveryVersions,
 ) -> AppResult<()> {
-    let mut tx = crate::db::begin_write(&state.db, "global").await?;
-    let valid: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM conflicts c JOIN conflict_evidence_jobs j ON j.target_id=c.id
-         WHERE c.id=$1 AND c.status='open' AND c.share_id=$2 AND c.peer_id=$3 AND j.generation=$4)",
+    let mut tx = state.db.begin().await?;
+    // Row locks make a concurrent generation bump or resolution wait for this snapshot.
+    let valid: Option<i32> = sqlx::query_scalar(
+        "SELECT 1 FROM conflicts c JOIN conflict_evidence_jobs j ON j.target_id=c.id
+         WHERE c.id=$1 AND c.status='open' AND c.share_id=$2 AND c.peer_id=$3 AND j.generation=$4
+         FOR SHARE OF c, j",
     )
     .bind(target)
     .bind(share_id)
     .bind(peer_id)
     .bind(generation)
-    .fetch_one(&mut *tx)
+    .fetch_optional(&mut *tx)
     .await?;
-    if !valid {
+    if valid.is_none() {
         return Err(AppError::conflict(
             "version_conflict",
             "the conflict changed while its versions were being prepared",
@@ -356,9 +358,9 @@ pub(crate) async fn evidence_groups(state: &AppState) -> AppResult<Vec<EvidenceG
     let rows: Vec<Group> = sqlx::query_as(
         "SELECT j.state,j.error,MIN(j.error_detail) AS example_error,COUNT(*) AS count,
                 MIN(c.created_at) AS first_at,MIN(NULLIF(j.next_attempt,'')) AS next_at,
-                SUM(CASE WHEN j.next_attempt='' OR
-                    strftime('%Y-%m-%dT%H:%M:%fZ',j.next_attempt) IS NOT j.next_attempt
-                    THEN 1 ELSE 0 END) AS unclassified_retry
+                SUM(CASE WHEN j.next_attempt='' OR j.next_attempt !~
+                    '^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9][.][0-9]{3}Z$'
+                    THEN 1 ELSE 0 END)::bigint AS unclassified_retry
          FROM conflict_evidence_jobs j JOIN conflicts c ON c.id=j.target_id
          WHERE c.status='open' AND j.state NOT IN ('ready','running')
          GROUP BY j.state,j.error ORDER BY j.state,j.error",
@@ -507,7 +509,7 @@ pub(super) async fn report_retained_waits(state: &AppState) -> AppResult<()> {
     loop {
         let rows: Vec<EvidenceRow> = sqlx::query_as(
             "SELECT j.rowid,j.target_id,j.state,j.error,j.error_detail,j.next_attempt
-             FROM conflict_evidence_jobs j NOT INDEXED JOIN conflicts c ON c.id=j.target_id
+             FROM conflict_evidence_jobs j JOIN conflicts c ON c.id=j.target_id
              WHERE j.rowid>$1 AND c.status='open' AND j.state IN ('queued','blocked')
                  AND (j.error IS NOT NULL OR j.state='blocked')
              ORDER BY j.rowid LIMIT 256",
@@ -543,7 +545,7 @@ async fn worker(state: AppState, name: &'static str) {
              WHERE target_id=(SELECT j.target_id FROM conflict_evidence_jobs j
                  JOIN conflicts c ON c.id=j.target_id
                  WHERE j.state='queued' AND j.next_attempt<=$1 AND c.status='open'
-                 ORDER BY j.next_attempt,j.target_id LIMIT 1)
+                 ORDER BY j.next_attempt,j.target_id LIMIT 1 FOR UPDATE OF j SKIP LOCKED)
              AND state='queued' RETURNING target_id,generation,attempts",
         )
         .bind(crate::db::now())
@@ -850,12 +852,12 @@ pub async fn get_local_batch(
                 (SELECT s.view_json FROM recovery_version_snapshots s
                  WHERE s.target_id=c.id AND s.share_id=c.share_id AND s.peer_id=c.peer_id
                  ORDER BY s.created_at DESC,s.rowid DESC LIMIT 1)
-         FROM json_each($1) d
-         LEFT JOIN conflicts c ON c.id=json_extract(d.value,'$.id')
+         FROM unnest($1::text[]) WITH ORDINALITY AS d(id,n)
+         LEFT JOIN conflicts c ON c.id=d.id
          LEFT JOIN conflict_evidence_jobs j ON j.target_id=c.id
-         ORDER BY CAST(d.key AS INTEGER)",
+         ORDER BY d.n",
     )
-    .bind(serde_json::to_string(targets)?)
+    .bind(targets.iter().map(|target| target.id.clone()).collect::<Vec<_>>())
     .fetch_all(&state.db)
     .await?;
     let items = targets
@@ -907,10 +909,10 @@ pub async fn get_peer_batch(
         ));
     }
     let allowed: std::collections::HashSet<String> = sqlx::query_scalar::<_, String>(
-        "SELECT c.id FROM json_each($1) d JOIN conflicts c ON c.id=json_extract(d.value,'$.id')
+        "SELECT c.id FROM unnest($1::text[]) d(id) JOIN conflicts c ON c.id=d.id
          WHERE c.peer_id=$2",
     )
-    .bind(serde_json::to_string(targets)?)
+    .bind(targets.iter().map(|target| target.id.clone()).collect::<Vec<_>>())
     .bind(&peer.id)
     .fetch_all(&state.db)
     .await?
@@ -956,14 +958,20 @@ pub async fn get_batch(
         .iter()
         .any(|target| target.peer_id.is_some())
     {
+        let peers: Vec<_> = targets.iter().filter_map(|target| target.peer_id.clone()).collect();
+        let ids: Vec<_> = targets
+            .iter()
+            .filter(|target| target.peer_id.is_some())
+            .map(|target| target.id.clone())
+            .collect();
         sqlx::query_as::<_, (String, String)>(
-            "SELECT json_extract(d.value,'$.peer_id'),json_extract(d.value,'$.id') FROM json_each($1) d
-             WHERE json_extract(d.value,'$.peer_id') IS NOT NULL AND EXISTS(
-                SELECT 1 FROM outgoing_recovery r WHERE r.peer_id=json_extract(d.value,'$.peer_id')
-                    AND r.kind='conflict' AND r.target_id=json_extract(d.value,'$.id')
-                UNION ALL SELECT 1 FROM outgoing_recovery_requests q WHERE q.peer_id=json_extract(d.value,'$.peer_id')
-                    AND q.kind='conflict' AND q.target_id=json_extract(d.value,'$.id'))",
-        ).bind(serde_json::to_string(targets)?).fetch_all(&state.db).await?.into_iter().collect()
+            "SELECT d.peer_id,d.id FROM unnest($1::text[],$2::text[]) AS d(peer_id,id)
+             WHERE EXISTS(
+                SELECT 1 FROM outgoing_recovery r WHERE r.peer_id=d.peer_id
+                    AND r.kind='conflict' AND r.target_id=d.id
+                UNION ALL SELECT 1 FROM outgoing_recovery_requests q WHERE q.peer_id=d.peer_id
+                    AND q.kind='conflict' AND q.target_id=d.id)",
+        ).bind(peers).bind(ids).fetch_all(&state.db).await?.into_iter().collect()
     } else {
         std::collections::HashSet::new()
     };
@@ -1596,7 +1604,7 @@ mod deadline_tests {
         )
         .await
         .unwrap();
-        sqlx::query("INSERT INTO shares(id,name,root_id,path,peer_ids_json,enabled) VALUES('share','Archive','missing','','[\"peer\"]',1)")
+        sqlx::query("INSERT INTO shares(id,name,root_id,path,peer_ids_json,enabled) VALUES('share','Archive','missing','','[\"peer\"]',true)")
             .execute(&state.db).await.unwrap();
         sqlx::query("INSERT INTO conflicts(id,share_id,rel_path,kind,detail,local_json,remote_json,remote_vv_json,peer_id,status,created_at) VALUES('conflict','share','photo.jpg','changed_on_both','synthetic','{}','{}','{}','peer','open',$1)")
             .bind(crate::db::now()).execute(&state.db).await.unwrap();

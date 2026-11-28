@@ -230,10 +230,25 @@ async fn notification_client_attention_only_traffic_keeps_snapshots_fresh_withou
 }
 
 async fn audit_writes(a: &Instance) {
-    sqlx::query("CREATE TABLE write_audit (table_name TEXT NOT NULL, action TEXT NOT NULL)")
-        .execute(&a.state.db)
-        .await
-        .unwrap();
+    sqlx::query(
+        "CREATE TABLE write_audit (
+             seq BIGINT GENERATED ALWAYS AS IDENTITY,
+             table_name TEXT NOT NULL,
+             action TEXT NOT NULL)",
+    )
+    .execute(&a.state.db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "CREATE FUNCTION audit_write() RETURNS trigger LANGUAGE plpgsql AS
+         $$ BEGIN
+             INSERT INTO write_audit(table_name,action) VALUES (TG_TABLE_NAME,TG_OP);
+             RETURN NULL;
+         END $$",
+    )
+    .execute(&a.state.db)
+    .await
+    .unwrap();
     for table in [
         "peer_sync_state",
         "peer_recovery_state",
@@ -243,7 +258,7 @@ async fn audit_writes(a: &Instance) {
         for action in ["INSERT", "UPDATE", "DELETE"] {
             let statement = format!(
                 "CREATE TRIGGER audit_{table}_{action} AFTER {action} ON {table} \
-                 BEGIN INSERT INTO write_audit VALUES ('{table}','{action}'); END"
+                 FOR EACH ROW EXECUTE FUNCTION audit_write()"
             );
             sqlx::query(sqlx::AssertSqlSafe(statement))
                 .execute(&a.state.db)
@@ -254,7 +269,7 @@ async fn audit_writes(a: &Instance) {
 }
 
 async fn take_writes(a: &Instance) -> Vec<(String, String)> {
-    let writes = sqlx::query_as("SELECT table_name,action FROM write_audit ORDER BY rowid")
+    let writes = sqlx::query_as("SELECT table_name,action FROM write_audit ORDER BY seq")
         .fetch_all(&a.state.db)
         .await
         .unwrap();
@@ -1092,7 +1107,7 @@ async fn receiver_activity_does_not_wait_for_unrelated_recovery_discovery() {
     activity::record_progress(&b.state, &transfer, &remote_peer, 100, 100)
         .await
         .unwrap();
-    // Undiscovered recovery unrelated to the activity rows, then an unrelated SQLite writer.
+    // Undiscovered recovery unrelated to the activity rows, then an unrelated writer.
     sqlx::query(
         "INSERT INTO operations(id,idempotency_key,principal,source,request_json,status,created_at)
          VALUES('unrelated-example','unrelated',$1,'peer','{}','failed',$2)",
@@ -1108,7 +1123,7 @@ async fn receiver_activity_does_not_wait_for_unrelated_recovery_discovery() {
         .execute(&b.state.db)
         .await
         .unwrap();
-    let mut writer = crate::db::begin_write(&b.state.db, "global").await.unwrap();
+    let mut writer = b.state.db.begin().await.unwrap();
     sqlx::query("UPDATE peers SET last_error='held' WHERE id=$1")
         .bind(&remote_peer)
         .execute(&mut *writer)
@@ -1135,26 +1150,27 @@ async fn receiver_activity_does_not_wait_for_unrelated_recovery_discovery() {
     );
     writer.rollback().await.unwrap();
 
-    // A selected row that needs discovery waits for the writer instead of omitting recovery.
+    // A selected row that needs discovery is discovered without waiting for the held writer.
     sqlx::query("UPDATE transfers SET status='failed',error='synthetic' WHERE id=$1")
         .bind(&transfer)
         .execute(&b.state.db)
         .await
         .unwrap();
-    let mut writer = crate::db::begin_write(&b.state.db, "global").await.unwrap();
+    let mut writer = b.state.db.begin().await.unwrap();
     sqlx::query("UPDATE peers SET last_error='held again' WHERE id=$1")
         .bind(&remote_peer)
         .execute(&mut *writer)
         .await
         .unwrap();
-    let pending = tokio::spawn({
-        let state = b.state.clone();
-        async move { activity::changes(&state, &remote_peer, 0).await }
-    });
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    assert!(!pending.is_finished(), "required recovery is not omitted");
+    let changes = tokio::time::timeout(
+        Duration::from_secs(3),
+        activity::changes(&b.state, &remote_peer, 0),
+    )
+    .await
+    .expect("required recovery discovery must not wait for an unrelated writer")
+    .unwrap();
     writer.rollback().await.unwrap();
-    let changes = serde_json::to_value(pending.await.unwrap().unwrap()).unwrap();
+    let changes = serde_json::to_value(changes).unwrap();
     let row = changes["changes"]
         .as_array()
         .unwrap()
@@ -1297,7 +1313,7 @@ async fn measure_activity_page_discovery() {
             after - before
         );
     }
-    // Held writer: a page whose rows are all discovered needs no writer; fresh failures wait.
+    // Held writer: no page waits for an unrelated writer, discovered or not.
     for scenario in [
         "discovered page, held writer",
         "newly failed page, held writer",
@@ -1308,7 +1324,7 @@ async fn measure_activity_page_discovery() {
                 .await
                 .unwrap();
         }
-        let mut writer = crate::db::begin_write(&b.state.db, "global").await.unwrap();
+        let mut writer = b.state.db.begin().await.unwrap();
         sqlx::query("UPDATE peers SET last_error='held' WHERE id=$1")
             .bind(&remote_peer.id)
             .execute(&mut *writer)
@@ -1358,7 +1374,7 @@ async fn measure_recovery_refresh_contention() {
     sqlx::query(
         "WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i < 4999)
          INSERT INTO operations(id,idempotency_key,principal,source,request_json,status,created_at)
-         SELECT printf('measure-%04d',i),'measure-' || i,$1,'peer','{}','failed',$2 FROM n",
+         SELECT 'measure-' || lpad(i::text,4,'0'),'measure-' || i,$1,'peer','{}','failed',$2 FROM n",
     )
     .bind(format!("peer:{}", remote_peer.id))
     .bind(crate::db::now())
@@ -1377,7 +1393,7 @@ async fn measure_recovery_refresh_contention() {
     assert_eq!(page.rows.len(), ROWS, "receiver snapshot is at the limit");
     assert!(
         get < Duration::from_secs(10),
-        "GET took {get:?}; refresh would time out before reaching SQLite"
+        "GET took {get:?}; refresh would time out before reaching the database"
     );
     let mut expected: Vec<(String, String)> = page
         .rows
@@ -1442,7 +1458,7 @@ async fn measure_recovery_refresh_contention() {
                     }
                     "5,000 changed" => {
                         sqlx::query(
-                            "UPDATE outgoing_recovery SET view_json=json_object('stale',rowid)
+                            "UPDATE outgoing_recovery SET view_json=json_build_object('stale',rowid)::text
                              WHERE peer_id=$1",
                         )
                         .bind(&peer.id)
@@ -1534,7 +1550,7 @@ async fn measure_recovery_refresh_contention() {
     // Semantic write counts, measured after timing so audit triggers do not inflate it.
     audit_writes(&a).await;
     sqlx::query(
-        "UPDATE outgoing_recovery SET view_json=json_object('stale',rowid) WHERE peer_id=$1",
+        "UPDATE outgoing_recovery SET view_json=json_build_object('stale',rowid)::text WHERE peer_id=$1",
     )
     .bind(&peer.id)
     .execute(&a.state.db)
@@ -1644,13 +1660,10 @@ async fn unchanged_recent_refresh_skips_the_writer_lock_and_changes_still_persis
         .await
         .unwrap();
     activity::refresh(&a.state, &peer).await.unwrap();
-    let mode: String = sqlx::query_scalar("PRAGMA journal_mode")
-        .fetch_one(&a.state.db)
+
+    let writer = crate::db::begin_write(&a.state.db, &format!("peer-recovery:{}", peer.id))
         .await
         .unwrap();
-    assert_eq!(mode, "wal");
-
-    let writer = crate::db::begin_write(&a.state.db, "global").await.unwrap();
     tokio::time::timeout(Duration::from_secs(3), async {
         crate::peers::recovery::refresh(&a.state, &peer)
             .await
@@ -1678,7 +1691,9 @@ async fn unchanged_recent_refresh_skips_the_writer_lock_and_changes_still_persis
             .fetch_one(&a.state.db)
             .await
             .unwrap();
-    let writer = crate::db::begin_write(&a.state.db, "global").await.unwrap();
+    let writer = crate::db::begin_write(&a.state.db, &format!("peer-recovery:{}", peer.id))
+        .await
+        .unwrap();
     let changed = tokio::spawn({
         let state = a.state.clone();
         let peer = peer.clone();
@@ -1750,24 +1765,7 @@ async fn recovery_snapshot_started_before_acceptance_keeps_it_until_a_later_snap
     )
     .await
     .unwrap();
-    // Recreate the pre-upgrade schema, seed a legacy acceptance, then reopen normally.
-    let migration: i64 = sqlx::query_scalar(
-        "SELECT version FROM _sqlx_migrations WHERE description='recovery acceptance generation'",
-    )
-    .fetch_one(&a.state.db)
-    .await
-    .unwrap();
-    for statement in [
-        "ALTER TABLE outgoing_recovery_requests DROP COLUMN accepted_generation",
-        "ALTER TABLE peer_recovery_state DROP COLUMN acceptance_generation",
-    ] {
-        sqlx::query(statement).execute(&a.state.db).await.unwrap();
-    }
-    sqlx::query("DELETE FROM _sqlx_migrations WHERE version=$1")
-        .bind(migration)
-        .execute(&a.state.db)
-        .await
-        .unwrap();
+    // Seed a legacy acceptance (generation 0) for a peer that has no recovery counter yet.
     sqlx::query(
         "INSERT INTO outgoing_recovery_requests
          (peer_id,kind,target_id,state,view_json,updated_at)
@@ -1782,15 +1780,6 @@ async fn recovery_snapshot_started_before_acceptance_keeps_it_until_a_later_snap
         .execute(&a.state.db)
         .await
         .unwrap();
-    a.state.db.close().await;
-    let db = crate::db::connect(a._dir.path()).await.unwrap();
-    a.state = AppState::new(
-        Config::for_tests(a._dir.path()),
-        db,
-        SecretBox::open_or_create(a._dir.path()).unwrap(),
-    )
-    .await
-    .unwrap();
     let legacy: (String, i64) = sqlx::query_as(
         "SELECT state,accepted_generation FROM outgoing_recovery_requests
          WHERE peer_id=$1 AND target_id='legacy-accept'",
@@ -1904,15 +1893,14 @@ async fn recovery_acceptance_counter_exhaustion_fails_closed() {
         .await
         .unwrap_err();
     assert_eq!(error.code(), "peer_recovery_generation_exhausted");
-    let counter: (i64, String) = sqlx::query_as(
-        "SELECT acceptance_generation,typeof(acceptance_generation)
-         FROM peer_recovery_state WHERE peer_id=$1",
+    let counter: i64 = sqlx::query_scalar(
+        "SELECT acceptance_generation FROM peer_recovery_state WHERE peer_id=$1",
     )
     .bind(&peer.id)
     .fetch_one(&a.state.db)
     .await
     .unwrap();
-    assert_eq!(counter, (i64::MAX, "integer".to_owned()));
+    assert_eq!(counter, i64::MAX);
     let accepted: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM outgoing_recovery_requests WHERE peer_id=$1 AND state='accepted'",
     )

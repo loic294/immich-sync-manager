@@ -300,8 +300,15 @@ async fn share_scan_failure_survives_restart_and_share_lifecycle() {
 async fn share_scan_failure_reports_persistence_failure_and_retries_saving() {
     let (local, share) = fixture().await;
     sqlx::query(
+        "CREATE FUNCTION reject_scan_failure() RETURNS trigger LANGUAGE plpgsql AS
+         $$ BEGIN RAISE EXCEPTION 'synthetic evidence write failure'; END $$",
+    )
+    .execute(&local.state.db)
+    .await
+    .unwrap();
+    sqlx::query(
         "CREATE TRIGGER reject_scan_failure BEFORE INSERT ON share_scan_failures
-         BEGIN SELECT RAISE(ABORT, 'synthetic evidence write failure'); END",
+         FOR EACH ROW EXECUTE FUNCTION reject_scan_failure()",
     )
     .execute(&local.state.db)
     .await
@@ -318,7 +325,7 @@ async fn share_scan_failure_reports_persistence_failure_and_retries_saving() {
                 .as_deref()
                 .is_some_and(|error| error.contains("could not be saved"))
     }));
-    sqlx::query("DROP TRIGGER reject_scan_failure")
+    sqlx::query("DROP TRIGGER reject_scan_failure ON share_scan_failures")
         .execute(&local.state.db)
         .await
         .unwrap();
@@ -334,8 +341,15 @@ async fn share_scan_failure_reports_persistence_failure_and_retries_saving() {
 async fn share_scan_failure_reports_database_failure_without_folder_diagnosis() {
     let (local, share) = fixture().await;
     sqlx::query(
+        "CREATE FUNCTION reject_scan_publish() RETURNS trigger LANGUAGE plpgsql AS
+         $$ BEGIN RAISE EXCEPTION 'synthetic database failure'; END $$",
+    )
+    .execute(&local.state.db)
+    .await
+    .unwrap();
+    sqlx::query(
         "CREATE TRIGGER reject_scan_publish BEFORE UPDATE OF last_scan_at ON shares
-         BEGIN SELECT RAISE(ABORT, 'synthetic database failure'); END",
+         FOR EACH ROW EXECUTE FUNCTION reject_scan_publish()",
     )
     .execute(&local.state.db)
     .await
@@ -358,7 +372,7 @@ async fn share_scan_failure_reports_database_failure_without_folder_diagnosis() 
             .await
             .unwrap();
     assert_eq!(reason, "system");
-    sqlx::query("DROP TRIGGER reject_scan_publish")
+    sqlx::query("DROP TRIGGER reject_scan_publish ON shares")
         .execute(&local.state.db)
         .await
         .unwrap();
@@ -388,7 +402,7 @@ async fn share_scan_failure_does_not_publish_or_clear_after_disable_while_waitin
         () = tokio::task::yield_now() => {}
     }
     // This write represents the configuration transaction already holding the admission gate.
-    sqlx::query("UPDATE shares SET enabled=0 WHERE id=$1")
+    sqlx::query("UPDATE shares SET enabled=false WHERE id=$1")
         .bind(&share.id)
         .execute(&local.state.db)
         .await
@@ -401,7 +415,7 @@ async fn share_scan_failure_does_not_publish_or_clear_after_disable_while_waitin
             .unwrap()
             .is_none()
     );
-    sqlx::query("UPDATE shares SET enabled=1 WHERE id=$1")
+    sqlx::query("UPDATE shares SET enabled=true WHERE id=$1")
         .bind(&share.id)
         .execute(&local.state.db)
         .await
@@ -459,7 +473,9 @@ async fn share_scan_failure_healthy_clear_performs_no_writes() {
     let read_only = sqlx::postgres::PgPoolOptions::new()
         .max_connections(1)
         .connect_with(
-            sqlx::postgres::PgConnectOptions::new().options([("default_transaction_read_only", "on")]),
+            (*local.state.db.connect_options())
+                .clone()
+                .options([("default_transaction_read_only", "on")]),
         )
         .await
         .unwrap();
@@ -470,11 +486,6 @@ async fn share_scan_failure_healthy_clear_performs_no_writes() {
             .unwrap(),
         0
     );
-    let writes: i64 = sqlx::query_scalar("SELECT total_changes()")
-        .fetch_one(&read_only)
-        .await
-        .unwrap();
-    assert_eq!(writes, 0);
     assert!(
         sqlx::query("DELETE FROM share_scan_failures WHERE share_id=$1")
             .bind(&share.id)
