@@ -35,7 +35,7 @@ const ADMIT_CHUNK: usize = 500;
 /// beyond the window as unknown rather than reading them; a run still reads them in pages.
 const ADMIT_WINDOW: i64 = 8;
 const COLLECT_CHUNK: i64 = 1_000;
-// Lets writers queued behind SQLite's busy handler in between acknowledged-row deletions.
+// Lets other writers in between acknowledged-row deletions.
 const COLLECT_PAUSE: Duration = Duration::from_millis(25);
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) enum WorkKind {
@@ -269,7 +269,7 @@ pub(crate) async fn request_work_at(
     // rows between `acked_through` and it only inform the exactness check.
     let (acked_through, pending_after): (i64, i64) = sqlx::query_as(
         "SELECT acked_through,
-                CASE WHEN running = 1 THEN COALESCE(running_through, acked_through) ELSE acked_through END
+                CASE WHEN running THEN COALESCE(running_through, acked_through) ELSE acked_through END
          FROM scan_schedule WHERE library_id = $1",
     )
     .bind(library_id)
@@ -290,13 +290,13 @@ pub(crate) async fn request_work_at(
         // hold and memory of this read stay bounded by the chunk even for a path with a huge
         // pre-migration backlog; those older rows are kept, not rewritten.
         let existing: Vec<(String, i64, String)> = sqlx::query_as(
-            "SELECT k.value, w.id, w.work_json FROM json_each($1) k
-             JOIN scan_work w ON w.id IN (
-               SELECT id FROM scan_work INDEXED BY scan_work_key
-               WHERE library_id = $2 AND work_key = k.value AND id > $3
-               ORDER BY id DESC LIMIT $4)",
+            "SELECT k.key, w.id, w.work_json FROM unnest($1::text[]) AS k(key)
+             CROSS JOIN LATERAL (
+               SELECT id, work_json FROM scan_work
+               WHERE library_id = $2 AND work_key = k.key AND id > $3
+               ORDER BY id DESC LIMIT $4) w",
         )
-        .bind(serde_json::to_string(&keys)?)
+        .bind(&keys)
         .bind(library_id)
         .bind(acked_through)
         .bind(ADMIT_WINDOW + 1)
@@ -352,14 +352,14 @@ pub(crate) async fn request_work_at(
         }
         written += (updates.len() + inserts.len()) as u64;
         if !updates.is_empty() {
-            let updates = serde_json::to_string(&updates)?;
+            let (ids, jsons): (Vec<i64>, Vec<String>) = updates.into_iter().unzip();
             sqlx::query(
                 "UPDATE scan_work SET work_json = u.work_json
-                 FROM (SELECT json_extract(value, '$[0]') AS id,
-                              json_extract(value, '$[1]') AS work_json FROM json_each($1)) u
+                 FROM unnest($1::bigint[], $2::text[]) AS u(id, work_json)
                  WHERE scan_work.id = u.id",
             )
-            .bind(&updates)
+            .bind(&ids)
+            .bind(&jsons)
             .execute(&mut *tx)
             .await?;
         }
@@ -367,10 +367,11 @@ pub(crate) async fn request_work_at(
             // Ids follow array order, which keeps each key's appended rows in arrival order.
             sqlx::query(
                 "INSERT INTO scan_work (library_id, work_json)
-                 SELECT $1, value FROM json_each($2) ORDER BY key",
+                 SELECT $1, u.work_json FROM unnest($2::text[]) WITH ORDINALITY AS u(work_json, n)
+                 ORDER BY u.n",
             )
             .bind(library_id)
-            .bind(serde_json::to_string(&inserts)?)
+            .bind(&inserts)
             .execute(&mut *tx)
             .await?;
         }
@@ -413,15 +414,15 @@ pub async fn run(state: AppState) {
 
 pub(crate) async fn recover(state: &AppState) -> AppResult<()> {
     sqlx::query(
-        "UPDATE scan_schedule SET running = 0, running_through = NULL,
-         due_at = COALESCE(due_at, $1) WHERE running = 1",
+        "UPDATE scan_schedule SET running = FALSE, running_through = NULL,
+         due_at = COALESCE(due_at, $1) WHERE running",
     )
     .bind(now_ms())
     .execute(&state.db)
     .await?;
     let restored = sqlx::query(
         "UPDATE scan_schedule SET due_at = $1
-         WHERE running = 0 AND due_at IS NULL AND last_error IN ($2, $3)
+         WHERE NOT running AND due_at IS NULL AND last_error IN ($2, $3)
            AND EXISTS (SELECT 1 FROM scan_work WHERE scan_work.library_id = scan_schedule.library_id
                        AND scan_work.id > scan_schedule.acked_through)",
     )
@@ -601,7 +602,7 @@ async fn verify_recreated_files(
 /// Starts every due synchronization whose server allows it.
 pub(crate) async fn step(state: &AppState, now_ms: i64) -> AppResult<Option<i64>> {
     let due: Vec<(String, String, i64)> = sqlx::query_as(
-        "SELECT library_id, server_id, due_at FROM scan_schedule WHERE due_at IS NOT NULL AND running = 0",
+        "SELECT library_id, server_id, due_at FROM scan_schedule WHERE due_at IS NOT NULL AND NOT running",
     )
     .fetch_all(&state.db)
     .await?;
@@ -617,9 +618,9 @@ pub(crate) async fn step(state: &AppState, now_ms: i64) -> AppResult<Option<i64>
             continue;
         }
         let started = sqlx::query(
-            "UPDATE scan_schedule SET due_at = NULL, running = 1, last_started_at = $1, last_error = NULL,
+            "UPDATE scan_schedule SET due_at = NULL, running = TRUE, last_started_at = $1, last_error = NULL,
              running_through = (SELECT MAX(id) FROM scan_work WHERE library_id = $2 AND id > scan_schedule.acked_through)
-             WHERE library_id = $3 AND due_at = $4 AND running = 0",
+             WHERE library_id = $3 AND due_at = $4 AND NOT running",
         )
         .bind(crate::db::now())
         .bind(&library_id)
@@ -676,7 +677,7 @@ async fn unreadable_scan_work(
     let mut unreadable = 0i64;
     loop {
         let page: Vec<(i64, Option<String>, String)> = sqlx::query_as(
-            "SELECT id, work_key, work_json FROM scan_work INDEXED BY scan_work_library
+            "SELECT id, work_key, work_json FROM scan_work
              WHERE library_id = $1 AND id > $2 AND id <= $3 ORDER BY id LIMIT $4",
         )
         .bind(library_id)
@@ -764,8 +765,8 @@ async fn scan_reporting(
     // rows would evaluate every row's generated key and sort them in a temporary B-tree.
     let (total,): (i64,) = sqlx::query_as(
         "SELECT COUNT(*) FROM (
-           SELECT DISTINCT work_key FROM scan_work INDEXED BY scan_work_key
-           WHERE library_id = $1 AND work_key < 'folder:' AND id > $2 AND id <= $3)",
+           SELECT DISTINCT work_key FROM scan_work
+           WHERE library_id = $1 AND work_key < 'folder:' AND id > $2 AND id <= $3) distinct_keys",
     )
     .bind(library_id)
     .bind(after)
@@ -1008,7 +1009,7 @@ async fn finish(
 ) -> AppResult<()> {
     if matches!(result, Ok(false)) {
         sqlx::query(
-            "UPDATE scan_schedule SET running = 0, running_through = NULL, due_at = COALESCE(due_at, $1)
+            "UPDATE scan_schedule SET running = FALSE, running_through = NULL, due_at = COALESCE(due_at, $1)
              WHERE library_id = $2",
         )
         .bind(now_ms())
@@ -1033,9 +1034,9 @@ async fn finish(
     // One row update acknowledges the whole batch. Work that arrived during the run but was
     // never claimed is made due again if no request already did so.
     let scheduled: Option<Option<i64>> = sqlx::query_scalar(
-        "UPDATE scan_schedule SET running = 0, last_finished_at = $1, last_error = $2,
+        "UPDATE scan_schedule SET running = FALSE, last_finished_at = $1, last_error = $2,
            acked_through = CASE WHEN $3 IS NULL
-             THEN MAX(acked_through, COALESCE(running_through, acked_through)) ELSE acked_through END,
+             THEN GREATEST(acked_through, COALESCE(running_through, acked_through)) ELSE acked_through END,
            due_at = CASE WHEN $4 IS NULL AND due_at IS NULL AND EXISTS (
                SELECT 1 FROM scan_work w WHERE w.library_id = scan_schedule.library_id
                  AND w.id > COALESCE(scan_schedule.running_through, scan_schedule.acked_through))
@@ -1180,7 +1181,7 @@ mod tests {
             .bind(crate::db::now()).execute(&state.db).await.unwrap();
         let due = 1_893_456_000_000_i64;
         for (library, scheduled) in [("scheduled", Some(due)), ("unscheduled", None)] {
-            sqlx::query("INSERT INTO scan_schedule(library_id,server_id,running,due_at) VALUES($1,'server',1,$2)")
+            sqlx::query("INSERT INTO scan_schedule(library_id,server_id,running,due_at) VALUES($1,'server',TRUE,$2)")
                 .bind(library).bind(scheduled).execute(&state.db).await.unwrap();
             let (output, subscriber) = crate::test_support::logs();
             finish(

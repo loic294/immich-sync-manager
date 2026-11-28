@@ -84,7 +84,7 @@ pub async fn expect_writes(state: &AppState, items: &[Expected]) -> AppResult<()
                     .max(super::DEFAULT_POLL_SECS),
         );
     let expires = now_ms().saturating_add(ttl_ms);
-    let mut tx = crate::db::begin_write(&state.db, "global").await?;
+    let mut tx = state.db.begin().await?;
     for item in items {
         sqlx::query(
             "INSERT INTO self_writes (path, is_tree, size, mtime_ns, expires_at) VALUES ($1, $2, $3, $4, $5)",

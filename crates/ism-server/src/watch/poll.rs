@@ -193,7 +193,7 @@ pub async fn store(
     new: &Tree,
     changes: &[Change],
 ) -> AppResult<()> {
-    let mut tx = crate::db::begin_write(&state.db, "global").await?;
+    let mut tx = crate::db::begin_write(&state.db, &format!("watch-root:{root_id}")).await?;
     for c in changes {
         match new.get(&c.rel) {
             Some(e) => {
