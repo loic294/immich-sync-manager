@@ -210,20 +210,20 @@ including after a restart; unrelated events from the same peer and share can pro
   or inbox footprints from hashing and deletion inference, while independent paths remain eligible.
   Unavailable roots never imply deletion. An unreadable subtree is excluded and the incomplete
   scan is reported explicitly. To avoid recording half-completed managed operations, a scan
-  never runs while a managed operation is changing files within this instance (or while an
-  operation is left active by a restart). Scans do run while an operation waits for its
-  maintenance barrier, since it has changed nothing yet; it then waits for any scan in progress
-  before its first change, which can lengthen the Immich job pause. Other bookkeeping, including
-  application of incoming events, still waits for every active operation. A long scan
-  can therefore delay managed operations and application of incoming events, even though polling
-  and scanning run separately. Peer connections are polled independently, so a slow peer does not
+  skips the paths an active operation may change and keeps working on everything else; an
+  operation left active by a restart is settled at startup. Operations whose files do not
+  overlap run at the same time, on separate lanes for the OPM (which is never held back by
+  synchronization work) and for synchronization. An operation that runs for over ten minutes is
+  logged and stops using up a lane slot, so one hung operation cannot stop the rest; it keeps
+  holding only its own files. A few recovery steps (finishing interrupted moves and verifying
+  conflict evidence) still wait briefly until no operation is in the middle of changing files.
+  Peer connections are polled independently, so a slow peer does not
   prevent the others from being contacted. Each peer has at most one synchronization worker and
   one activity-refresh worker; admitted workers keep progressing while their schedulers query
   the peer list. Worker failures are logged and release the peer's admission slot for retry.
   Stopping a scheduler cancels its admitted workers rather than leaving them detached.
-  While a managed operation is running or waiting for maintenance, peer bookkeeping currently
-  waits globally, even for unrelated paths. After it stops, recovery and failed peer operations
-  protect their uncertain footprints rather than stopping all scans or peer bookkeeping. Managed file trash
+  Recovery and failed peer operations
+  protect only their uncertain footprints rather than stopping all scans or peer bookkeeping. Managed file trash
   records deletion events for the original and moved companions
   immediately, without waiting for the next scan.
   This coordination does not stop external

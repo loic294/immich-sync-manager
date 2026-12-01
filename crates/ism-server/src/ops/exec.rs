@@ -28,6 +28,11 @@ use crate::state::{AppState, ServerEvent};
 const OPM_LANE: usize = 4;
 const SYNC_LANE: usize = 4;
 
+/// An operation running this long is reported and stops using up a lane slot, so one hung
+/// operation (an unreachable network share, say) cannot stop the others from starting. It keeps
+/// holding its own files; nothing else is touched.
+const STUCK_AFTER: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
 /// The library locations an operation may change. Operations whose footprints do not overlap
 /// run at the same time; everything else about them is independent.
 #[derive(Clone)]
@@ -70,12 +75,14 @@ async fn footprint(state: &AppState, id: &str) -> Footprint {
 
 #[derive(Default)]
 struct Running {
-    started: std::sync::Mutex<BTreeMap<String, (bool, Footprint)>>,
+    started: std::sync::Mutex<BTreeMap<String, (bool, Footprint, std::time::Instant)>>,
     finished: tokio::sync::Notify,
 }
 
 impl Running {
-    fn started(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, (bool, Footprint)>> {
+    fn started(
+        &self,
+    ) -> std::sync::MutexGuard<'_, BTreeMap<String, (bool, Footprint, std::time::Instant)>> {
         self.started
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -138,7 +145,10 @@ async fn dispatch(state: &AppState, running: &std::sync::Arc<Running>) {
                 continue;
             }
             (
-                started.values().filter(|(lane, _)| *lane == opm).count(),
+                started
+                    .values()
+                    .filter(|(lane, _, since)| *lane == opm && since.elapsed() < STUCK_AFTER)
+                    .count(),
                 if opm { OPM_LANE } else { SYNC_LANE },
             )
         };
@@ -150,11 +160,11 @@ async fn dispatch(state: &AppState, running: &std::sync::Arc<Running>) {
             let mut started = running.started();
             if started
                 .values()
-                .any(|(_, other)| footprint.conflicts(other))
+                .any(|(_, other, _)| footprint.conflicts(other))
             {
                 continue;
             }
-            started.insert(id.clone(), (opm, footprint));
+            started.insert(id.clone(), (opm, footprint, std::time::Instant::now()));
         }
         let state = state.clone();
         let slot = Slot {
@@ -162,7 +172,21 @@ async fn dispatch(state: &AppState, running: &std::sync::Arc<Running>) {
             id,
         };
         tokio::spawn(async move {
-            run_and_record(&state, &slot.id).await;
+            {
+                let work = run_and_record(&state, &slot.id);
+                tokio::pin!(work);
+                tokio::select! {
+                    () = &mut work => {}
+                    () = tokio::time::sleep(STUCK_AFTER) => {
+                        tracing::warn!(
+                            operation = %slot.id,
+                            "operation has been running for over {} minutes; other operations no longer wait for its lane slot",
+                            STUCK_AFTER.as_secs() / 60
+                        );
+                        work.await;
+                    }
+                }
+            }
             drop(slot);
         });
     }
@@ -4554,6 +4578,7 @@ mod tests {
                     root_id: "root".to_owned(),
                     path: "album".to_owned(),
                 }]),
+                std::time::Instant::now(),
             ),
         );
         dispatch(&state, &running).await;
@@ -4591,6 +4616,7 @@ mod tests {
                         root_id: "root".to_owned(),
                         path: format!("busy-{index}"),
                     }]),
+                    std::time::Instant::now(),
                 ),
             );
         }
@@ -4598,6 +4624,39 @@ mod tests {
         let started = running.started();
         assert!(started.contains_key("opm"));
         assert!(!started.contains_key("sync"));
+    }
+
+    #[tokio::test]
+    async fn a_stuck_operation_does_not_use_up_the_lane() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::new(
+            crate::config::Config::for_tests(dir.path()),
+            db::connect(dir.path()).await.unwrap(),
+            crate::crypto::SecretBox::open_or_create(dir.path()).unwrap(),
+        )
+        .await
+        .unwrap();
+        let request = serde_json::json!({"root_id": "root", "path": "next"}).to_string();
+        sqlx::query("INSERT INTO operations(id,idempotency_key,principal,source,request_json,status,created_at) VALUES('next','next','admin','peer',$1,'queued',$2)")
+            .bind(request).bind(db::now())
+            .execute(&state.db).await.unwrap();
+        let running = std::sync::Arc::new(Running::default());
+        let long_ago = std::time::Instant::now() - STUCK_AFTER - std::time::Duration::from_secs(1);
+        for index in 0..SYNC_LANE {
+            running.started().insert(
+                format!("hung-{index}"),
+                (
+                    false,
+                    Footprint::Paths(vec![Location {
+                        root_id: "root".to_owned(),
+                        path: format!("hung-{index}"),
+                    }]),
+                    long_ago,
+                ),
+            );
+        }
+        dispatch(&state, &running).await;
+        assert!(running.started().contains_key("next"));
     }
 
     #[tokio::test]
