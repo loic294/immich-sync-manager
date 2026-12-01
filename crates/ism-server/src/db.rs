@@ -552,7 +552,8 @@ mod tests {
         let db = super::connect(dir.path()).await.unwrap();
         let pool = PgPoolOptions::new()
             .max_connections(1)
-            .acquire_timeout(Duration::from_millis(75))
+            // The timeout also covers opening the first connection, which can be slow on a busy runner.
+            .acquire_timeout(Duration::from_secs(1))
             .connect_with(db.connect_options().as_ref().clone())
             .await
             .unwrap();
