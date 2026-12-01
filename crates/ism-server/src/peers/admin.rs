@@ -1492,15 +1492,14 @@ async fn submit_pending(
     to: &str,
     vv: &VersionVector,
 ) -> AppResult<()> {
-    let req = OperationRequest {
-        idempotency_key: crate::crypto::new_id(&format!("conflict-{kind}")),
-        label: Some(format!("Resolve conflict on {}", c.rel)),
-        actions: vec![action],
-        allow_owner_transfer: false,
-        allow_partial: false,
-    };
-    let principal = Principal::Admin {
-        username: actor.to_owned(),
+    let principal = if kind == "keep_both" {
+        Principal::Peer {
+            peer_id: c.peer_id.clone(),
+        }
+    } else {
+        Principal::Admin {
+            username: actor.to_owned(),
+        }
     };
     let mut tx = crate::db::begin_write(&state.db, &format!("conflict:{}", c.id)).await?;
     let marked = sqlx::query(
@@ -1516,7 +1515,32 @@ async fn submit_pending(
             "this conflict is already resolved",
         ));
     }
-    let accepted = crate::ops::insert_in(&mut tx, &principal, &req, None).await?;
+    let accepted = insert_pending_in(&mut tx, &principal, c, action, kind, from, to, vv).await?;
+    tx.commit().await?;
+    crate::ops::announce_queued(state, &accepted);
+    state.emit(ServerEvent::ConflictsChanged);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn insert_pending_in(
+    conn: &mut sqlx::PgConnection,
+    principal: &Principal,
+    c: &Conflict,
+    action: OperationAction,
+    kind: &str,
+    from: Option<&str>,
+    to: &str,
+    vv: &VersionVector,
+) -> AppResult<ism_core::dto::OperationAccepted> {
+    let req = OperationRequest {
+        idempotency_key: crate::crypto::new_id(&format!("conflict-{kind}")),
+        label: Some(format!("Resolve conflict on {}", c.rel)),
+        actions: vec![action],
+        allow_owner_transfer: false,
+        allow_partial: false,
+    };
+    let accepted = crate::ops::insert_in(conn, principal, &req, None).await?;
     sqlx::query(
         "INSERT INTO pending_peer_ops (operation_id, idx, share_id, kind, from_path, to_path, vv_json, peer_id, conflict_id)
          VALUES ($1, 0, $2, $3, $4, $5, $6, $7, $8)",
@@ -1529,12 +1553,9 @@ async fn submit_pending(
     .bind(serde_json::to_string(vv)?)
     .bind(&c.peer_id)
     .bind(&c.id)
-    .execute(&mut *tx)
+    .execute(conn)
     .await?;
-    tx.commit().await?;
-    crate::ops::announce_queued(state, &accepted);
-    state.emit(ServerEvent::ConflictsChanged);
-    Ok(())
+    Ok(accepted)
 }
 
 fn conflict_name(rel: &str, date: &str, n: u32) -> String {
@@ -1563,7 +1584,7 @@ fn merged(local: Option<&Row>, remote: &VersionVector) -> VersionVector {
 }
 
 /// A later, causally conclusive file announcement can carry the other peer's explicit choice.
-/// It cannot settle concurrent histories or overwrite an unregistered local edit.
+/// Concurrent histories can settle only when the verified local content already matches.
 pub(super) async fn accept_dominating_decision(
     state: &AppState,
     peer: &net::Peer,
@@ -1571,8 +1592,17 @@ pub(super) async fn accept_dominating_decision(
     event: &super::PeerEvent,
 ) -> AppResult<()> {
     // Ignored names are never replicated, so an old conflict on one cannot be decided here.
-    if event.kind != "file_changed" || super::excluded_path(&event.data.path, &share.junk) {
+    let deleted = event.kind == "file_deleted";
+    if !matches!(event.kind.as_str(), "file_changed" | "file_deleted")
+        || super::excluded_path(&event.data.path, &share.junk)
+    {
         return Ok(());
+    }
+    if deleted {
+        super::management_event_valid(&event.kind, &event.data)
+            .map_err(|error| AppError::bad_request("invalid_peer_path", error))?;
+    } else {
+        super::file_event_metadata(&event.data)?;
     }
     let conflicts: Vec<(String, String)> = sqlx::query_as(
         "SELECT id,remote_vv_json FROM conflicts WHERE share_id=$1 AND rel_path=$2 AND status='open'
@@ -1601,19 +1631,35 @@ pub(super) async fn accept_dominating_decision(
     }
     for (id, raw) in conflicts {
         let remote: VersionVector = serde_json::from_str(&raw)?;
-        if event.data.vv.compare(&remote) != ism_core::version::Causality::Dominates
-            || local.as_ref().is_some_and(|row| {
-                event.data.vv.compare(&row.vv) != ism_core::version::Causality::Dominates
-            })
+        let content_matches = local.as_ref().is_some_and(|row| {
+            if deleted {
+                row.deleted && !present
+            } else {
+                !row.deleted
+                    && row.sha256 == event.data.sha256
+                    && u64::try_from(row.size).ok() == event.data.size
+            }
+        });
+        let remote_order = event.data.vv.compare(&remote);
+        let dominates = remote_order == ism_core::version::Causality::Dominates
+            && local.as_ref().is_none_or(|row| {
+                event.data.vv.compare(&row.vv) == ism_core::version::Causality::Dominates
+            });
+        if !(dominates
+            || content_matches
+                && matches!(
+                    remote_order,
+                    ism_core::version::Causality::Equal | ism_core::version::Causality::Dominates
+                ))
         {
+            tracing::debug!(
+                conflict = %id, peer = %peer.id, event_seq = event.seq,
+                remote_version = ?remote, local_version = ?local.as_ref().map(|row| &row.vv),
+                incoming_version = ?event.data.vv, content_matches,
+                "peer announcement does not settle conflict"
+            );
             continue;
         }
-        let Some(hash) = &event.data.sha256 else {
-            continue;
-        };
-        let Some(size) = event.data.size else {
-            continue;
-        };
         let mut tx =
             crate::db::begin_write(&state.db, &format!("file:{}:{}", share.id, event.data.path))
                 .await?;
@@ -1621,7 +1667,7 @@ pub(super) async fn accept_dominating_decision(
             "UPDATE conflicts SET status='resolving',resolution='keep_remote',
              remote_vv_json=$1,remote_json=$2,peer_id=$3 WHERE id=$4 AND status='open' AND remote_vv_json=$5",
         ).bind(serde_json::to_string(&event.data.vv)?)
-            .bind(serde_json::to_string(&super::remote_side(&peer.name, &event.data, false))?)
+            .bind(serde_json::to_string(&super::remote_side(&peer.name, &event.data, deleted))?)
             .bind(&peer.id).bind(&id).bind(&raw).execute(&mut *tx).await?;
         if changed.rows_affected() != 1 {
             continue;
@@ -1635,21 +1681,55 @@ pub(super) async fn accept_dominating_decision(
         .await?;
         for raw in receipts {
             let old: super::PeerEvent = serde_json::from_str(&raw)?;
-            if old.kind == "file_changed"
+            if matches!(old.kind.as_str(), "file_changed" | "file_deleted")
                 && old.data.path == event.data.path
                 && old.data.vv.compare(&event.data.vv) == ism_core::version::Causality::DominatedBy
             {
                 super::inbox::done_in(&mut tx, &peer.id, &old, false).await?;
             }
         }
-        if let Some(local) = local.as_ref().filter(|row| {
-            !row.deleted && row.sha256.as_ref() == Some(hash) && row.size as u64 == size
-        }) {
+        if let Some(local) = local.as_ref().filter(|_| content_matches) {
             let mut row = local.clone();
             row.vv.merge(&event.data.vv);
             super::put_row_in(&mut tx, &share.id, &event.data.path, &row).await?;
             resolved_in(&mut tx, &id, "keep_remote").await?;
+            if row.vv != event.data.vv {
+                let mut data = event.data.clone();
+                data.vv = row.vv;
+                super::append_local_in(
+                    &mut tx,
+                    &state.instance_id,
+                    &share.name,
+                    &event.kind,
+                    &data,
+                )
+                .await?;
+            }
+            tx.commit().await?;
+        } else if deleted {
+            let mut c = load_conflict(state, &id).await?;
+            c.peer_id.clone_from(&peer.id);
+            let vv = merged(local.as_ref(), &event.data.vv);
+            let accepted = insert_pending_in(
+                &mut tx,
+                &Principal::Peer {
+                    peer_id: peer.id.clone(),
+                },
+                &c,
+                OperationAction::Trash {
+                    source: share.location(&event.data.path)?,
+                    expected_revision: None,
+                },
+                "delete",
+                None,
+                &event.data.path,
+                &vv,
+            )
+            .await?;
+            tx.commit().await?;
+            crate::ops::announce_queued(state, &accepted);
         } else {
+            let (hash, size) = super::file_event_metadata(&event.data)?;
             super::queue_transfer_in(
                 &mut tx,
                 &peer.id,
@@ -1660,10 +1740,16 @@ pub(super) async fn accept_dominating_decision(
                 &event.data.vv,
             )
             .await?;
+            tx.commit().await?;
         }
-        tx.commit().await?;
+        tracing::info!(
+            conflict = %id, peer = %peer.id, event_seq = event.seq,
+            share = %share.id, path = %crate::error::redact(&event.data.path),
+            deleted, version = ?event.data.vv,
+            "accepted peer conflict resolution"
+        );
         state.emit(ServerEvent::ConflictsChanged);
-        state.sync_wake.notify_one();
+        state.announce_replication();
     }
     Ok(())
 }
@@ -1855,6 +1941,11 @@ async fn resolve_reviewed_inner(
         &format!("{} {label}", c.rel),
     )
     .await;
+    tracing::info!(
+        conflict = %id, peer = %c.peer_id, share = %c.share.id,
+        path = %crate::error::redact(&c.rel), resolution = label,
+        remote_version = ?c.remote_vv, "applying conflict resolution"
+    );
 
     if resolution == ConflictResolution::Skip {
         return Err(AppError::conflict(
@@ -1957,6 +2048,7 @@ async fn resolve_reviewed_inner(
             super::put_row_in(&mut tx, &c.share.id, &c.rel, &r).await?;
             super::append_local_in(&mut tx, &state.instance_id, &c.share.name, kind, &data).await?;
             tx.commit().await?;
+            state.announce_replication();
             state.emit(ServerEvent::SyncChanged);
             state.emit(ServerEvent::ConflictsChanged);
             Ok(())
@@ -2073,6 +2165,7 @@ pub async fn take_remote(state: &AppState, id: &str) -> AppResult<()> {
         )
         .await?;
         tx.commit().await?;
+        state.announce_replication();
     } else if let Some(sha) = &c.remote.sha256 {
         // The download replaces the local copy through a managed upload (old version to the
         // ISM trash) once transfers are allowed.

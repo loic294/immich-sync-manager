@@ -41,6 +41,7 @@ pub enum ServerEvent {
 pub(crate) enum PeerEvent {
     Changed,
     Attention,
+    Replication,
 }
 
 pub struct Inner {
@@ -69,6 +70,8 @@ pub struct Inner {
     pub maintenance_wake: Notify,
     /// Wakes the replication workers.
     pub sync_wake: Notify,
+    /// Dedicated replication wake-ups cannot be consumed by the transfer dispatcher.
+    pub(crate) replication_wake: Notify,
     /// Wakes the library scan scheduler (a scan was requested or a barrier released).
     pub scan_wake: Notify,
     /// Single-flight state for deleting acknowledged scan work.
@@ -150,6 +153,7 @@ impl AppState {
             ops_wake: Notify::new(),
             maintenance_wake: Notify::new(),
             sync_wake: Notify::new(),
+            replication_wake: Notify::new(),
             scan_wake: Notify::new(),
             scan_collector: std::sync::Mutex::default(),
             watch_wake: Notify::new(),
@@ -218,6 +222,11 @@ impl AppState {
     /// Mirrored remote status must never wake the peer that supplied it.
     pub fn emit_ui(&self, event: ServerEvent) {
         let _ = self.events.send(event);
+    }
+
+    pub(crate) fn announce_replication(&self) {
+        let _ = self.peer_events.send(PeerEvent::Replication);
+        self.replication_wake.notify_one();
     }
 
     /// Call immediately after committing peer credentials or share configuration changes.

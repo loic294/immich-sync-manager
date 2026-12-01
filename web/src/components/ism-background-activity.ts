@@ -33,6 +33,27 @@ function needsAttention(task: BackgroundActivity) {
   return task.status === 'failed' || task.status === 'blocked' || task.status === 'interrupted';
 }
 
+function requirement(task: BackgroundActivity) {
+  if (task.status === 'completed') return 'Completed';
+  if (task.status === 'running') return 'In progress';
+  if (task.status === 'interrupted') return 'Interrupted run';
+  if (needsAttention(task)) {
+    if (
+      task.page === '/conflicts' ||
+      task.phase === 'Waiting for an administrator to choose a version'
+    )
+      return 'Manual resolution';
+    return task.operation_id ? 'Operation needs review' : 'Review required';
+  }
+  if (task.operation_id) return 'Waiting on operation';
+  if (task.task_key.startsWith('conflict-decisions:') && task.task_key.endsWith(':waiting'))
+    return 'Choices saved';
+  if (task.phase === 'Waiting for conflict resolutions to finish') return 'Waiting on conflicts';
+  if (task.next_at) return /retry|backoff/i.test(task.phase) ? 'Automatic retry' : 'Scheduled';
+  if (task.phase.includes('overlapping change')) return 'Waiting on earlier change';
+  return 'Waiting';
+}
+
 function activityTitle(task: BackgroundActivity) {
   if (task.task_key.startsWith('recovery:conflict:')) return 'Files with different versions';
   const titles: Record<string, string> = {
@@ -480,6 +501,14 @@ export class IsmBackgroundActivity extends IsmPage {
     </div>`;
   }
 
+  private openOperation(event: Event, id: string) {
+    event.preventDefault();
+    event.stopPropagation();
+    this.dispatchEvent(
+      new CustomEvent('operation-open', { detail: id, bubbles: true, composed: true }),
+    );
+  }
+
   private rows(rows: BackgroundActivity[], now: number, current = false) {
     const key = rowKeys(this.current);
     return html`<ul class="divide-y divide-base-300">
@@ -491,9 +520,12 @@ export class IsmBackgroundActivity extends IsmPage {
             <summary class="grid cursor-pointer list-none grid-cols-[1.25rem_minmax(0,1fr)_auto] items-center gap-x-3 rounded-field px-3 py-3 hover:bg-base-200 focus-visible:outline-2 focus-visible:outline-primary [&::-webkit-details-marker]:hidden">
               <span class="flex justify-center">${this.icon(task)}</span>
               <span class="min-w-0">
-                <span class="flex min-w-0 items-baseline gap-2">
+                <span class="flex min-w-0 flex-wrap items-baseline gap-2">
                   <span class="min-w-0 font-medium">${activityTitle(task)}</span>
                   ${task.task_key.startsWith('recovery:conflict:') && task.resource === 'conflict' ? nothing : html`<span class="truncate text-sm text-base-content/70" title=${task.resource}>${task.resource}</span>`}
+                  <span class=${needsAttention(task) ? 'badge badge-warning badge-sm' : 'badge badge-ghost badge-sm'}>${requirement(task)}</span>
+                  ${task.operation_id ? html`<button type="button" class="btn btn-link btn-xs px-0" @click=${(event: Event) => this.openOperation(event, task.operation_id ?? '')}>Open operation</button>` : nothing}
+                  ${requirement(task) === 'Manual resolution' ? html`<a class="link text-xs" href="/conflicts" @click=${(event: Event) => event.stopPropagation()}>Open conflicts</a>` : nothing}
                 </span>
                 <span class="block text-sm ${needsAttention(task) ? 'text-error' : 'text-base-content/80'}" title=${explain(task.phase)}>${explain(task.phase)}</span>
               </span>

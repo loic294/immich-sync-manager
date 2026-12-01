@@ -10,6 +10,15 @@ or version decisions; related operation links open existing recovery details. In
 run records are diagnostic history, not permission to bypass a barrier or automatically retry a
 file operation.
 
+Conflict activity is grouped by shared folder and peer, with file counts and examples rather
+than a failed task for every file. After a version choice is saved, its group moves to
+**Waiting / Choices saved** and stops asking for a decision. If verification invalidates the
+choice, **Manual resolution** returns. Background activity badges distinguish manual review,
+operation dependencies, scheduled work, and automatic retries. **Open operation** opens the
+specific dependency; unrelated files continue syncing. Expected peer-event dependency waits
+are not failures. Unexpected application errors show the reported cause and explain that ISM
+retries automatically; persistent errors require checking the peer connection and server logs.
+
 Recovery retries retain separate background activity outcomes, including repeated equivalent
 failures and changed errors. A later finished run moves earlier failures into history; persistence
 does not rewrite already-resolved failures. History still follows the normal retention limits.

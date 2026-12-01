@@ -550,6 +550,7 @@ pub async fn page(state: &AppState, limit: i64, offset: i64) -> AppResult<Backgr
         .collect();
     current.retain(|a| a.status != BackgroundStatus::Completed || !keys.contains(&a.task_key));
     current.extend(blockers.into_iter().filter(|a| !keys.contains(&a.task_key)));
+    group_conflict_runs(state, &mut current).await?;
     group_transfer_batches(state, &mut current).await?;
     current.sort_by(|a, b| a.started_at.cmp(&b.started_at).then(a.id.cmp(&b.id)));
     Ok(BackgroundActivityPage {
@@ -559,6 +560,31 @@ pub async fn page(state: &AppState, limit: i64, offset: i64) -> AppResult<Backgr
         observed_at: db::now(),
         warnings,
     })
+}
+
+async fn group_conflict_runs(
+    state: &AppState,
+    current: &mut Vec<BackgroundActivity>,
+) -> AppResult<()> {
+    let targets: Vec<_> = current
+        .iter()
+        .filter_map(|row| row.task_key.strip_prefix("recovery:conflict:"))
+        .collect();
+    let conflicts: HashSet<String> =
+        sqlx::query_scalar("SELECT id FROM conflicts WHERE id=ANY($1)")
+            .bind(&targets)
+            .fetch_all(&state.db)
+            .await?
+            .into_iter()
+            .collect();
+    // Current conflict state is represented by share-scoped rows from local_evidence.
+    // Keep diagnostic attempts stored, but do not turn each old attempt into a new task.
+    current.retain(|row| {
+        row.task_key
+            .strip_prefix("recovery:conflict:")
+            .is_none_or(|id| !conflicts.contains(id))
+    });
+    Ok(())
 }
 
 async fn group_transfer_batches(

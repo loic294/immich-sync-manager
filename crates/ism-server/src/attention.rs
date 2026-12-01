@@ -342,24 +342,24 @@ pub async fn snapshot(state: &AppState) -> AppResult<AttentionSnapshot> {
             (
                 AttentionCode::PeerEvidenceUnavailable,
                 "Saved peer work could not be verified",
-                "The saved event or inventory entry is unreadable; check Operations for its scope.",
+                "The saved event or inventory entry is unreadable; review server logs for its scope.",
             )
         } else {
             match group.kind {
                 Kind::FolderRemoval => (
                     AttentionCode::FolderRemovalFailed,
                     "A peer folder removal needs support",
-                    "This folder change remains pending. Other folders can still sync.",
+                    "This folder change remains pending and needs ISM support. Review server logs. Other folders can still sync.",
                 ),
                 Kind::Inventory => (
                     AttentionCode::PeerInventoryFailed,
                     "Peer inventory needs review",
-                    "The last attempt failed for these pending inventory entries. Check Operations for details.",
+                    "ISM retries these inventory entries automatically. Review their reported errors in Background activity; check the peer connection and server logs if failures persist.",
                 ),
                 Kind::Event => (
                     AttentionCode::PeerInboxFailed,
                     "Peer changes need review",
-                    "The last attempt failed for these pending changes. Check Operations for details.",
+                    "ISM retries these changes automatically. Review their reported errors in Background activity; check the peer connection and server logs if failures persist.",
                 ),
             }
         };

@@ -7461,6 +7461,175 @@ async fn conflict_resolutions_skip_or_apply_the_peer_side() {
     assert_eq!(trash_count(&b), trashed + 1);
 }
 
+#[tokio::test]
+async fn file_choice_settles_both_instances_without_returning_conflicts() {
+    file_choice_settles_both(ConflictResolution::KeepRemote, false).await;
+    file_choice_settles_both(ConflictResolution::KeepLocal, false).await;
+    file_choice_settles_both(ConflictResolution::KeepBoth, false).await;
+    file_choice_settles_both(ConflictResolution::KeepRemote, true).await;
+}
+
+#[tokio::test]
+async fn identical_sidecars_clear_stale_conflicts_on_both_instances() {
+    let (a, b) = pair().await;
+    for me in [&a, &b] {
+        me.tasks[2].abort();
+        me.tasks[4].abort();
+    }
+    write_old(&a.shared.join("same.xmp"), b"alpha metadata");
+    write_old(&b.shared.join("same.xmp"), b"beta metadata");
+    for me in [&a, &b] {
+        scan(me).await;
+    }
+    for me in [&a, &b] {
+        let peer = super::net::peers(&me.state).await.unwrap().remove(0);
+        let _ = super::pull(&me.state, &peer).await;
+        assert_eq!(
+            admin::list_conflicts(&me.state, false).await.unwrap().len(),
+            1
+        );
+    }
+    // The files have converged, but the retained conflicting announcements are still pending.
+    write_old(&a.shared.join("same.xmp"), b"beta metadata");
+    scan(&a).await;
+    for _ in 0..3 {
+        for me in [&a, &b] {
+            let peer = super::net::peers(&me.state).await.unwrap().remove(0);
+            let _ = super::pull(&me.state, &peer).await;
+        }
+    }
+    for me in [&a, &b] {
+        assert!(
+            admin::list_conflicts(&me.state, false)
+                .await
+                .unwrap()
+                .is_empty(),
+            "verified identical sidecars must not remain conflicts"
+        );
+    }
+}
+
+#[tokio::test]
+async fn peer_choice_preserves_a_new_unregistered_local_edit() {
+    let (a, b) = pair().await;
+    for me in [&a, &b] {
+        me.tasks[2].abort();
+        me.tasks[4].abort();
+    }
+    write_old(&a.shared.join("edit.xmp"), b"alpha metadata");
+    write_old(&b.shared.join("edit.xmp"), b"beta metadata");
+    scan(&a).await;
+    scan(&b).await;
+    for me in [&a, &b] {
+        let peer = super::net::peers(&me.state).await.unwrap().remove(0);
+        let _ = super::pull(&me.state, &peer).await;
+    }
+    let conflict = admin::list_conflicts(&b.state, false)
+        .await
+        .unwrap()
+        .remove(0);
+    admin::resolve(
+        &b.state,
+        "test",
+        &conflict.id,
+        ConflictResolution::KeepLocal,
+    )
+    .await
+    .unwrap();
+    write_old(&a.shared.join("edit.xmp"), b"new unregistered metadata");
+    let peer = super::net::peers(&a.state).await.unwrap().remove(0);
+    let _ = super::pull(&a.state, &peer).await;
+    assert_eq!(
+        std::fs::read(a.shared.join("edit.xmp")).unwrap(),
+        b"new unregistered metadata"
+    );
+    assert_eq!(
+        admin::list_conflicts(&a.state, false).await.unwrap().len(),
+        1
+    );
+}
+
+async fn file_choice_settles_both(choice: ConflictResolution, deleted: bool) {
+    let (a, b) = pair().await;
+    a.tasks[2].abort();
+    b.tasks[2].abort();
+    a.tasks[4].abort();
+    b.tasks[4].abort();
+    write_old(&a.shared.join("choice.xmp"), b"alpha metadata");
+    write_old(&b.shared.join("choice.xmp"), b"beta metadata");
+    scan(&a).await;
+    scan(&b).await;
+    if deleted {
+        std::fs::remove_file(a.shared.join("choice.xmp")).unwrap();
+        scan(&a).await;
+    }
+    for (me, _) in [(&a, &b), (&b, &a)] {
+        let peer = super::net::peers(&me.state).await.unwrap().remove(0);
+        let _ = super::pull(&me.state, &peer).await;
+        assert_eq!(
+            admin::list_conflicts(&me.state, false).await.unwrap().len(),
+            1
+        );
+    }
+    let conflict = admin::list_conflicts(&b.state, false)
+        .await
+        .unwrap()
+        .remove(0);
+    admin::resolve(&b.state, "test", &conflict.id, choice)
+        .await
+        .unwrap();
+    eventually(
+        &format!("chosen bytes applied ({choice:?}, deleted={deleted})"),
+        &[&a, &b],
+        || {
+            if deleted {
+                !b.shared.join("choice.xmp").exists()
+            } else {
+                let expected = if choice == ConflictResolution::KeepLocal {
+                    b"beta metadata".as_slice()
+                } else {
+                    b"alpha metadata".as_slice()
+                };
+                std::fs::read(b.shared.join("choice.xmp")).is_ok_and(|bytes| bytes == expected)
+            }
+        },
+    )
+    .await;
+    for _ in 0..10 {
+        for me in [&a, &b] {
+            scan(me).await;
+            let peer = super::net::peers(&me.state).await.unwrap().remove(0);
+            let _ = super::pull(&me.state, &peer).await;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    for me in [&a, &b] {
+        assert!(
+            admin::list_conflicts(&me.state, false)
+                .await
+                .unwrap()
+                .is_empty(),
+            "a {choice:?} choice (deleted={deleted}) must settle the conflict on both instances, including after rescanning"
+        );
+    }
+    if choice == ConflictResolution::KeepBoth {
+        eventually(
+            "both versions preserved on both instances",
+            &[&a, &b],
+            || {
+                [&a, &b].into_iter().all(|me| {
+                    std::fs::read_dir(&me.shared).unwrap().any(|entry| {
+                        let path = entry.unwrap().path();
+                        path.file_name().unwrap() != "choice.xmp"
+                            && std::fs::read(path).is_ok_and(|bytes| bytes == b"beta metadata")
+                    })
+                })
+            },
+        )
+        .await;
+    }
+}
+
 /// A local edit landing between a peer publication's file write and its replica bookkeeping
 /// must stay a local change: absorbing it under the peer's version would let a later peer move
 /// or edit overwrite it without a conflict.

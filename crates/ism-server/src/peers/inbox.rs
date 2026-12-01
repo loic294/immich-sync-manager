@@ -1662,6 +1662,28 @@ async fn operation_footprints_for(
     recovery_parents: &[String],
     staging_parent: Option<&str>,
 ) -> AppResult<Vec<String>> {
+    Ok(
+        operation_dependencies_for(state, share, recovery_parents, staging_parent)
+            .await?
+            .into_iter()
+            .map(|(_, path)| path)
+            .collect(),
+    )
+}
+
+pub(crate) async fn operation_dependencies(
+    state: &AppState,
+    share: &Share,
+) -> AppResult<Vec<(String, String)>> {
+    operation_dependencies_for(state, share, &[], None).await
+}
+
+async fn operation_dependencies_for(
+    state: &AppState,
+    share: &Share,
+    recovery_parents: &[String],
+    staging_parent: Option<&str>,
+) -> AppResult<Vec<(String, String)>> {
     let server: Option<String> =
         sqlx::query_scalar("SELECT server_id FROM mappings WHERE root_id = $1")
             .bind(&share.root_id)
@@ -1719,7 +1741,11 @@ async fn operation_footprints_for(
                 continue;
             }
         };
-        blocked.extend(locations.iter().filter_map(|loc| share_path(share, loc)));
+        blocked.extend(
+            locations
+                .iter()
+                .filter_map(|loc| share_path(share, loc).map(|path| (id.clone(), path))),
+        );
     }
     Ok(blocked)
 }

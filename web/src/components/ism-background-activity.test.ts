@@ -42,6 +42,49 @@ describe('background activity', () => {
     vi.useRealTimers();
   });
 
+  it('shows the required action and blocking operation without expanding the row', async () => {
+    vi.spyOn(api, 'get').mockResolvedValue(
+      snapshot([
+        {
+          ...task,
+          status: 'waiting',
+          phase: 'Waiting for the related managed operation to finish',
+          operation_id: 'operation-example',
+        },
+      ]),
+    );
+    const page = await mount('ism-background-activity');
+    await vi.waitFor(() =>
+      expect(page.textContent).toContain('Waiting for the related file operation'),
+    );
+    const summary = page.querySelector('#activity-panel summary');
+    expect(summary?.querySelector('.badge')?.textContent).toBe('Waiting on operation');
+    const open = summary?.querySelector<HTMLButtonElement>('button');
+    expect(open?.textContent).toContain('Open operation');
+    const listener = vi.fn();
+    page.addEventListener('operation-open', listener);
+    open?.click();
+    expect(listener).toHaveBeenCalledWith(expect.objectContaining({ detail: 'operation-example' }));
+  });
+
+  it.each([
+    ['conflict-decisions:share:peer', 'blocked', 'Manual resolution'],
+    ['conflict-decisions:share:peer:waiting', 'waiting', 'Choices saved'],
+  ] as const)('labels a conflict group %s as %s / %s', async (task_key, status, badge) => {
+    vi.spyOn(api, 'get').mockResolvedValue(
+      snapshot([{ ...task, task_key, status, page: '/conflicts', count: 222, unit: 'conflicts' }]),
+    );
+    const page = await mount('ism-background-activity');
+    await vi.waitFor(() =>
+      expect(page.querySelector('#activity-panel summary .badge')?.textContent).toBe(badge),
+    );
+    expect(page.querySelectorAll('#activity-panel li > details')).toHaveLength(1);
+    expect(page.textContent).toContain('222 conflicts');
+    expect(page.querySelector('#activity-panel summary a[href="/conflicts"]') !== null).toBe(
+      status === 'blocked',
+    );
+  });
+
   it('keeps the selected status tab when running work gives way to waiting work', async () => {
     vi.spyOn(api, 'get').mockResolvedValue(snapshot());
     const page = await mount('ism-background-activity');

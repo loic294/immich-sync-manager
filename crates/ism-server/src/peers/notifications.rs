@@ -382,6 +382,9 @@ async fn subscribe(
             .map_err(|e| net::net_error(&e))?
             .ok_or_else(|| "peer notification connection closed".to_owned())?;
         let (changed, attention, heartbeat) = parser.push(&chunk)?;
+        if std::mem::take(&mut parser.replication) {
+            state.replication_wake.notify_one();
+        }
         if changed || attention {
             attention_changed(state, peer, owner, None, attention_hints)
                 .map_err(|error| error.message().to_owned())?;
@@ -400,6 +403,8 @@ struct Frames {
     event: String,
     size: usize,
     keepalive: bool,
+    replication: bool,
+    replication_hint: bool,
 }
 
 impl Frames {
@@ -421,15 +426,24 @@ impl Frames {
                 .trim_end_matches('\r');
             if line.is_empty() {
                 changed |= matches!(self.event.as_str(), "changed" | "catch_up");
+                self.replication |=
+                    self.event == "catch_up" || self.event == "changed" && self.replication_hint;
                 attention |= self.event == "attention_changed";
                 heartbeat |= self.keepalive;
                 self.event.clear();
                 self.keepalive = false;
+                self.replication_hint = false;
                 self.size = 0;
             } else if line == ": keepalive" {
                 self.keepalive = true;
             } else if let Some(value) = line.strip_prefix("event:") {
                 self.event = value.strip_prefix(' ').unwrap_or(value).to_owned();
+            } else if let Some(value) = line.strip_prefix("data:") {
+                self.replication_hint |= serde_json::from_str::<serde_json::Value>(value)
+                    .ok()
+                    .is_some_and(|data| {
+                        data.get("replication").and_then(|v| v.as_bool()) == Some(true)
+                    });
             }
             self.line.clear();
         }
