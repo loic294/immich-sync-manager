@@ -88,6 +88,7 @@ async fn remote_attention_is_signed_scoped_minimal_and_authoritative_per_peer() 
         .unwrap();
     }
     std::fs::write(a.shared.parent().unwrap().join(".ism-root"), "wrong-root").unwrap();
+    crate::queue_evidence::confirm_missing_for_test(&a.state).await;
     let report: Value = net::get_json(&b.state, &peer, PATH).await.unwrap();
     let json = report.to_string();
     for private in [
@@ -537,6 +538,7 @@ async fn remote_attention_rejects_old_invalid_oversized_and_changed_membership_e
         .change(&peer.id, owner, Some(true))
         .unwrap();
     std::fs::write(a.shared.parent().unwrap().join(".ism-root"), "wrong-root").unwrap();
+    crate::queue_evidence::confirm_missing_for_test(&a.state).await;
     let mut report: Value = net::get_json(&b.state, &peer, PATH).await.unwrap();
     let server = MockServer::start().await;
     sqlx::query("UPDATE peers SET url=$1 WHERE id=$2")
@@ -627,6 +629,7 @@ async fn remote_attention_membership_aba_fences_held_response() {
         .change(&peer.id, owner, Some(true))
         .unwrap();
     std::fs::write(a.shared.parent().unwrap().join(".ism-root"), "wrong-root").unwrap();
+    crate::queue_evidence::confirm_missing_for_test(&a.state).await;
     attention::refresh(&b.state, &peer, owner).await.unwrap();
     assert!(
         attention::snapshot(&b.state)
@@ -678,6 +681,7 @@ async fn remote_attention_membership_aba_fences_held_response() {
     );
 
     std::fs::write(a.shared.parent().unwrap().join(".ism-root"), "wrong-root").unwrap();
+    crate::queue_evidence::confirm_missing_for_test(&a.state).await;
     let owner = b.state.peer_attention.begin(&peer.id).unwrap();
     b.state
         .peer_attention

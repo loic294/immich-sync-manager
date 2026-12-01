@@ -11,6 +11,15 @@ enumeration, checksum verification, and reconciliation progress. It also shows p
 file-settling delays, and library batches waiting for maintenance or Immich queue completion.
 An unknown scan total stays unknown until enumeration provides one.
 
+Folder availability reporting retains the last verified marker result for up to 30 seconds if a
+new check is slow or all check workers are busy. Concurrent requests share an in-flight check;
+finishing after the reporting deadline still updates its result. A missing or invalid marker must
+remain unavailable for **15 seconds** before the UI reports the folder as disconnected.
+A successful check resets this confirmation period immediately. During confirmation ISM shows a
+quiet connection check rather than a disconnection warning. Without a recent result, availability
+remains explicitly unknown.
+This reporting cache never authorizes file operations, which still verify the folder directly.
+
 Set per mapping on the Mappings page (eye button):
 
 | Mode | Behavior |

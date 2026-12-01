@@ -2242,6 +2242,7 @@ mod tests {
             .await
             .unwrap();
         std::fs::remove_file(root.join(".ism-root")).unwrap();
+        crate::queue_evidence::confirm_missing_for_test(&state).await;
         let p = page(&state, 25, 0).await.unwrap();
         assert!(
             p.current

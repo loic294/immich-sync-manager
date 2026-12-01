@@ -116,6 +116,7 @@ async fn notification_client_attention_hold_does_not_block_updates_or_publish_st
     let (a, b, peer) = fixture(0).await;
     wait("connected", || ready(&a, &peer)).await;
     std::fs::write(b.shared.parent().unwrap().join(".ism-root"), "wrong-root").unwrap();
+    crate::queue_evidence::confirm_missing_for_test(&b.state).await;
     b.state.emit(crate::state::ServerEvent::WatchChanged);
     wait("remote blocker", || async {
         remote_mapping(&a, &peer).await == (true, true)
@@ -129,6 +130,7 @@ async fn notification_client_attention_hold_does_not_block_updates_or_publish_st
         .await
         .expect("first attention response is held");
     std::fs::write(b.shared.parent().unwrap().join(".ism-root"), "wrong-root").unwrap();
+    crate::queue_evidence::confirm_missing_for_test(&b.state).await;
     let progress = count(&b, PROGRESS);
     let recovery = count(&b, RECOVERY);
     b.state.emit(crate::state::ServerEvent::WatchChanged);

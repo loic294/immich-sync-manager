@@ -361,9 +361,12 @@ export class IsmMappingsPage extends IsmPage {
                               <td class="font-mono text-xs">${m.opm_prefix ?? '—'}</td>
                               <td>
                                 ${
-                                  m.available
-                                    ? html`<span class="badge badge-success badge-soft">Available</span>`
-                                    : html`<span class="badge badge-error badge-soft">Unavailable</span>
+                                  m.available === null
+                                    ? html`<span class="badge badge-ghost">Checking</span>
+                                        <div class="text-xs text-base-content/60">${m.availability_detail ?? ''}</div>`
+                                    : m.available
+                                      ? html`<span class="badge badge-success badge-soft">Available</span>`
+                                      : html`<span class="badge badge-error badge-soft">Unavailable</span>
                                         <div class="text-xs text-error">${m.availability_detail ?? ''}</div>`
                                 }
                               </td>

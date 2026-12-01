@@ -38,6 +38,27 @@ describe('ism-mappings-page', () => {
     vi.restoreAllMocks();
   });
 
+  it('does not label a pending folder check as disconnected', async () => {
+    vi.spyOn(api, 'get').mockImplementation(async (path) => {
+      if (path === '/api/admin/mappings') {
+        return [
+          {
+            ...MAPPING,
+            available: null,
+            availability_detail: 'Confirming the folder connection for 15 seconds.',
+          },
+        ] as never;
+      }
+      return [] as never;
+    });
+    const page = await mount('ism-mappings-page');
+    await vi.waitFor(() => {
+      expect(page.textContent).toContain('Checking');
+      expect(page.textContent).toContain('Confirming the folder connection for 15 seconds.');
+    });
+    expect(page.textContent).not.toContain('Unavailable');
+  });
+
   it('browses deeply nested folders, lists immediate children, and maps the chosen folder', async () => {
     const folders = [
       '/mnt/homes',

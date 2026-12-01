@@ -323,8 +323,12 @@ pub(crate) async fn selected_snapshot(
     )
     .await;
     for root in roots {
-        let availability = available.get(&root.mapping.root_id).copied().flatten();
-        if availability == Some(true) {
+        use crate::queue_evidence::RootAvailability;
+        let availability = available
+            .get(&root.mapping.root_id)
+            .copied()
+            .unwrap_or(RootAvailability::Unknown);
+        if availability == RootAvailability::Known(true) {
             continue;
         }
         let mut item = template.clone();
@@ -332,9 +336,19 @@ pub(crate) async fn selected_snapshot(
         item.code = AttentionCode::MappingUnavailable;
         item.href = "/mappings".into();
         item.recheck_at = Some(db::ts(chrono::Utc::now() + chrono::Duration::seconds(30)));
-        if availability == Some(false) {
+        if availability == RootAvailability::Known(false) {
             item.title = format!("Restore mapped folder: {}", root.name);
             item.message = "The mapped folder's marker is missing or invalid. Restore the folder and its matching marker in Mappings; ISM will not treat unavailable files as deleted.".into();
+        } else if let RootAvailability::Confirming { remaining, .. } = availability {
+            item.state = AttentionState::Waiting;
+            item.attention = AttentionLevel::None;
+            item.blocks_work = false;
+            item.unresolved = None;
+            item.recheck_at = Some(db::ts(
+                chrono::Utc::now() + chrono::Duration::milliseconds(remaining.as_millis() as i64),
+            ));
+            item.title = format!("Checking mapped folder: {}", root.name);
+            item.message = "ISM is confirming the folder connection. A folder is only shown as disconnected after 15 seconds of failed checks.".into();
         } else {
             item.state = AttentionState::Unavailable;
             item.attention = AttentionLevel::None;
