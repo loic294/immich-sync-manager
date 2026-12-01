@@ -307,6 +307,19 @@ async fn overview(State(state): State<AppState>, Admin(_): Admin) -> AppResult<J
         servers.push(registry::server_view(&state, &s).await?);
     }
     let roots = files::load_roots(&state.db).await?;
+    let availability = crate::queue_evidence::root_availability(
+        &state,
+        roots
+            .iter()
+            .map(|root| {
+                (
+                    root.mapping.root_id.clone(),
+                    Some(root.mapping.container_path.clone()),
+                )
+            })
+            .collect(),
+    )
+    .await;
     let count = |sql: &'static str| {
         let db = state.db.clone();
         async move { sqlx::query_scalar::<_, i64>(sql).fetch_one(&db).await }
@@ -315,7 +328,9 @@ async fn overview(State(state): State<AppState>, Admin(_): Admin) -> AppResult<J
         instance_name: state.instance_name().await,
         servers,
         roots_total: roots.len() as i64,
-        roots_unavailable: roots.iter().filter(|r| !r.available()).count() as i64,
+        roots_unavailable: availability.values().filter(|status| {
+            **status == crate::queue_evidence::RootAvailability::Known(false)
+        }).count() as i64,
         operations_running: count(
             "SELECT COUNT(*) FROM operations WHERE status IN ('queued','waiting_maintenance','running')",
         )
@@ -822,8 +837,13 @@ async fn list_mounts(
     Ok(Json(dirs))
 }
 
-fn mapping_view(r: &files::Root, watch: WatchStatusView) -> MappingView {
-    let available = r.available();
+fn mapping_view(
+    r: &files::Root,
+    watch: WatchStatusView,
+    status: crate::queue_evidence::RootAvailability,
+) -> MappingView {
+    use crate::queue_evidence::RootAvailability;
+    let available = status.available();
     MappingView {
         root_id: r.mapping.root_id.clone(),
         name: r.name.clone(),
@@ -833,8 +853,16 @@ fn mapping_view(r: &files::Root, watch: WatchStatusView) -> MappingView {
         immich_import_path: r.mapping.immich_import_path.clone(),
         opm_prefix: r.mapping.opm_prefix.clone(),
         available,
-        availability_detail: (!available)
-            .then(|| format!("{SENTINEL} is missing or invalid; check the mounted volume")),
+        availability_detail: match status {
+            RootAvailability::Known(true) => None,
+            RootAvailability::Known(false) => Some(format!(
+                "{SENTINEL} is missing or invalid; check the mounted volume"
+            )),
+            RootAvailability::Confirming { .. } => {
+                Some("Confirming the folder connection for 15 seconds.".into())
+            }
+            RootAvailability::Unknown => Some("Folder availability could not be verified.".into()),
+        },
         watch,
     }
 }
@@ -845,7 +873,16 @@ async fn mapping_view_of(state: &AppState, root_id: &str) -> AppResult<MappingVi
     let view = watch
         .remove(root_id)
         .ok_or_else(|| AppError::not_found("unknown mapping"))?;
-    Ok(mapping_view(&root, view))
+    let status = crate::queue_evidence::root_availability(
+        state,
+        [(
+            root.mapping.root_id.clone(),
+            Some(root.mapping.container_path.clone()),
+        )]
+        .into(),
+    )
+    .await;
+    Ok(mapping_view(&root, view, status[&root.mapping.root_id]))
 }
 
 async fn put_mapping_watch(
@@ -874,11 +911,28 @@ async fn list_mappings(
     Admin(_): Admin,
 ) -> AppResult<Json<Vec<MappingView>>> {
     let mut watch = crate::watch::status_views(&state).await?;
-    Ok(Json(
-        files::load_roots(&state.db)
-            .await?
+    let roots = files::load_roots(&state.db).await?;
+    let status = crate::queue_evidence::root_availability(
+        &state,
+        roots
             .iter()
-            .filter_map(|r| watch.remove(&r.mapping.root_id).map(|w| mapping_view(r, w)))
+            .map(|root| {
+                (
+                    root.mapping.root_id.clone(),
+                    Some(root.mapping.container_path.clone()),
+                )
+            })
+            .collect(),
+    )
+    .await;
+    Ok(Json(
+        roots
+            .iter()
+            .filter_map(|r| {
+                watch
+                    .remove(&r.mapping.root_id)
+                    .map(|w| mapping_view(r, w, status[&r.mapping.root_id]))
+            })
             .collect(),
     ))
 }

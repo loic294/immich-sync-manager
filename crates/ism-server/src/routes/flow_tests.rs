@@ -425,6 +425,7 @@ async fn attention_covers_standalone_local_conditions_and_clears_resolved_source
     }
     tx.commit().await.unwrap();
     std::fs::write(h.root.join(".ism-root"), "wrong-root").unwrap();
+    crate::queue_evidence::confirm_missing_for_test(&h.state).await;
 
     let reply = send(&h.app, get("/api/admin/attention", &auth)).await;
     assert_eq!(reply.status, StatusCode::OK, "{}", reply.json());
@@ -658,18 +659,87 @@ async fn attention_covers_standalone_local_conditions_and_clears_resolved_source
 }
 
 #[tokio::test]
+async fn attention_keeps_recent_folder_status_when_probes_are_busy() {
+    let h = harness().await;
+    h.map_root().await;
+    let auth = [("cookie", h.cookie.as_str())];
+    let connected = send(&h.app, get("/api/admin/attention", &auth))
+        .await
+        .json();
+    assert!(connected["warnings"].as_array().unwrap().is_empty());
+
+    let permits = h
+        .state
+        .queue_root_probes
+        .clone()
+        .acquire_many_owned(crate::queue_evidence::ROOT_PROBE_LIMIT as u32)
+        .await
+        .unwrap();
+    let busy = tokio::time::timeout(
+        Duration::from_secs(1),
+        send(&h.app, get("/api/admin/attention", &auth)),
+    )
+    .await
+    .unwrap()
+    .json();
+    assert_eq!(busy["warnings"], connected["warnings"]);
+    assert_eq!(busy["items"], connected["items"]);
+    drop(permits);
+
+    std::fs::remove_file(h.root.join(".ism-root")).unwrap();
+    let confirming = send(&h.app, get("/api/admin/attention", &auth))
+        .await
+        .json();
+    assert_eq!(confirming["items"][0]["id"], "mapping:photos");
+    assert_eq!(confirming["items"][0]["state"], "waiting");
+    assert_eq!(confirming["items"][0]["blocks_work"], false);
+    assert_eq!(confirming["items"][0]["attention"], "none");
+    assert!(confirming["warnings"].as_array().unwrap().is_empty());
+    let mappings = send(&h.app, get("/api/admin/mappings", &auth)).await.json();
+    assert_eq!(mappings[0]["available"], true);
+    assert!(
+        crate::files::root(&h.state.db, "photos")
+            .await
+            .unwrap()
+            .ensure_available()
+            .is_err()
+    );
+    crate::queue_evidence::confirm_missing_for_test(&h.state).await;
+    let disconnected = send(&h.app, get("/api/admin/attention", &auth))
+        .await
+        .json();
+    assert_eq!(disconnected["items"][0]["id"], "mapping:photos");
+    assert_eq!(disconnected["items"][0]["blocks_work"], true);
+    let mappings = send(&h.app, get("/api/admin/mappings", &auth)).await.json();
+    assert_eq!(mappings[0]["available"], false);
+
+    std::fs::write(h.root.join(".ism-root"), "photos").unwrap();
+    let mappings = send(&h.app, get("/api/admin/mappings", &auth)).await.json();
+    assert_eq!(mappings[0]["available"], true);
+    sqlx::query("UPDATE mappings SET container_path=$1 WHERE root_id='photos'")
+        .bind(h.root.join("different-mount").to_string_lossy().as_ref())
+        .execute(&h.state.db)
+        .await
+        .unwrap();
+    let permits = h
+        .state
+        .queue_root_probes
+        .clone()
+        .acquire_many_owned(crate::queue_evidence::ROOT_PROBE_LIMIT as u32)
+        .await
+        .unwrap();
+    let mappings = send(&h.app, get("/api/admin/mappings", &auth)).await.json();
+    assert!(mappings[0]["available"].is_null());
+    drop(permits);
+}
+
+#[tokio::test]
 async fn attention_keeps_timed_out_mapping_checks_unknown_and_bounded() {
     let h = harness().await;
     h.map_root().await;
+    h.state.root_probe_results.clear().await;
     std::fs::write(h.root.join(".ism-root"), "wrong-root").unwrap();
     let auth = [("cookie", h.cookie.as_str())];
-    let blocked = send(&h.app, get("/api/admin/attention", &auth))
-        .await
-        .json();
-    assert_eq!(blocked["items"][0]["id"], "mapping:photos");
-    assert_eq!(blocked["items"][0]["blocks_work"], true);
-    assert!(blocked["items"][0]["recheck_at"].is_string());
-
     let permits = h
         .state
         .queue_root_probes
@@ -700,6 +770,21 @@ async fn attention_keeps_timed_out_mapping_checks_unknown_and_bounded() {
         "partial"
     );
     drop(permits);
+    let mappings = send(&h.app, get("/api/admin/mappings", &auth)).await.json();
+    assert!(mappings[0]["available"].is_null());
+    assert!(
+        mappings[0]["availability_detail"]
+            .as_str()
+            .unwrap()
+            .contains("15 seconds")
+    );
+    crate::queue_evidence::confirm_missing_for_test(&h.state).await;
+    let blocked = send(&h.app, get("/api/admin/attention", &auth))
+        .await
+        .json();
+    assert_eq!(blocked["items"][0]["id"], "mapping:photos");
+    assert_eq!(blocked["items"][0]["blocks_work"], true);
+    assert!(blocked["items"][0]["recheck_at"].is_string());
     std::fs::write(h.root.join(".ism-root"), "photos").unwrap();
     let cleared = send(&h.app, get("/api/admin/attention", &auth))
         .await
@@ -1138,21 +1223,10 @@ async fn attention_reports_queue_scope_and_invalid_schedule_without_guessing_sta
     .await
     .unwrap()
     .json();
-    let root = snapshot["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|item| item["id"] == "transfer-root-evidence:ordinary-peer:share")
-        .unwrap();
-    assert_eq!(root["completeness"], "partial");
-    assert_eq!(root["blocks_work"], false);
-    assert!(
-        !snapshot["items"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|item| item["id"] == "transfer-root:ordinary-peer:share")
-    );
+    assert!(!snapshot["items"].as_array().unwrap().iter().any(|item| {
+        item["id"] == "transfer-root:ordinary-peer:share"
+            || item["id"] == "transfer-root-evidence:ordinary-peer:share"
+    }));
     drop(permits);
 
     sqlx::query(

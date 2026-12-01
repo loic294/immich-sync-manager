@@ -282,7 +282,7 @@ pub struct MappingView {
     pub library_id: Option<String>,
     pub immich_import_path: Option<String>,
     pub opm_prefix: Option<String>,
-    pub available: bool,
+    pub available: Option<bool>,
     pub availability_detail: Option<String>,
     pub watch: WatchStatusView,
 }

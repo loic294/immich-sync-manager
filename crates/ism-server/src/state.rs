@@ -62,6 +62,7 @@ pub struct Inner {
     pub(crate) wait_logs: Arc<crate::wait_log::WaitLogs>,
     /// Bounds background root probes when a network mount stops responding.
     pub queue_root_probes: Arc<Semaphore>,
+    pub(crate) root_probe_results: crate::queue_evidence::RootProbes,
     /// Wakes the operation executor.
     pub ops_wake: Notify,
     /// Wakes the maintenance controller.
@@ -145,6 +146,7 @@ impl AppState {
             worker_evidence: crate::worker_evidence::Registry::default(),
             wait_logs: Arc::new(crate::wait_log::WaitLogs::default()),
             queue_root_probes: Arc::new(Semaphore::new(crate::queue_evidence::ROOT_PROBE_LIMIT)),
+            root_probe_results: crate::queue_evidence::RootProbes::default(),
             ops_wake: Notify::new(),
             maintenance_wake: Notify::new(),
             sync_wake: Notify::new(),

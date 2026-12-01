@@ -10,10 +10,125 @@ use sqlx::FromRow;
 
 use crate::db;
 use crate::error::{AppError, AppResult};
-use crate::state::AppState;
+use crate::state::{AppState, ServerEvent};
 
 pub(crate) const ROOT_PROBE_LIMIT: usize = 4;
 const ROOT_PROBE_TIMEOUT: Duration = Duration::from_millis(250);
+const ROOT_OBSERVATION_MAX_AGE: Duration = Duration::from_secs(30);
+const ROOT_DISCONNECT_GRACE: Duration = Duration::from_secs(15);
+
+#[derive(Clone, Copy)]
+struct RootObservation {
+    at: tokio::time::Instant,
+    available: bool,
+    missing_since: Option<tokio::time::Instant>,
+    was_available: bool,
+}
+
+impl RootObservation {
+    fn record(previous: Option<Self>, available: bool, at: tokio::time::Instant) -> Self {
+        let previous = previous.filter(|previous| at - previous.at < ROOT_OBSERVATION_MAX_AGE);
+        Self {
+            at,
+            available,
+            missing_since: if available {
+                None
+            } else {
+                Some(
+                    previous
+                        .and_then(|previous| previous.missing_since)
+                        .unwrap_or(at),
+                )
+            },
+            was_available: available || previous.is_some_and(|previous| previous.was_available),
+        }
+    }
+
+    fn status(self, now: tokio::time::Instant) -> RootAvailability {
+        if now - self.at >= ROOT_OBSERVATION_MAX_AGE {
+            return RootAvailability::Unknown;
+        }
+        if let Some(since) = self.missing_since {
+            let elapsed = now - since;
+            if self.at - since < ROOT_DISCONNECT_GRACE {
+                return RootAvailability::Confirming {
+                    remaining: ROOT_DISCONNECT_GRACE.saturating_sub(elapsed),
+                    was_available: self.was_available,
+                };
+            }
+        }
+        RootAvailability::Known(self.available)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RootAvailability {
+    Known(bool),
+    Confirming {
+        remaining: Duration,
+        was_available: bool,
+    },
+    Unknown,
+}
+
+impl RootAvailability {
+    pub(crate) fn available(self) -> Option<bool> {
+        match self {
+            Self::Known(available) => Some(available),
+            Self::Confirming {
+                was_available: true,
+                ..
+            } => Some(true),
+            Self::Confirming { .. } | Self::Unknown => None,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct RootProbes(tokio::sync::Mutex<HashMap<String, RootProbe>>);
+
+#[cfg(test)]
+impl RootProbes {
+    pub(crate) async fn clear(&self) {
+        self.0.lock().await.clear();
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+pub(crate) async fn confirm_missing_for_test(state: &AppState) {
+    let roots = crate::files::load_roots(&state.db).await.unwrap();
+    root_availability(
+        state,
+        roots
+            .into_iter()
+            .map(|root| (root.mapping.root_id, Some(root.mapping.container_path)))
+            .collect(),
+    )
+    .await;
+    for probe in state.root_probe_results.0.lock().await.values_mut() {
+        let observation = *probe.result.borrow();
+        if let Some(mut observation) = observation.filter(|observation| !observation.available) {
+            observation.missing_since = Some(tokio::time::Instant::now() - ROOT_DISCONNECT_GRACE);
+            probe.result = tokio::sync::watch::channel(Some(observation)).1;
+            probe.running = false;
+        }
+    }
+}
+
+struct RootProbe {
+    path: String,
+    result: tokio::sync::watch::Receiver<Option<RootObservation>>,
+    running: bool,
+}
+
+fn recent_root_result(
+    result: &tokio::sync::watch::Receiver<Option<RootObservation>>,
+) -> RootAvailability {
+    (*result.borrow())
+        .map(|observation| observation.status(tokio::time::Instant::now()))
+        .unwrap_or(RootAvailability::Unknown)
+}
 
 #[derive(Clone)]
 pub(crate) enum ScheduleState {
@@ -170,17 +285,39 @@ async fn root_available(
     root_id: String,
     path: String,
     deadline: tokio::time::Instant,
-) -> Option<bool> {
-    if tokio::time::Instant::now() >= deadline {
-        return None;
+) -> RootAvailability {
+    let mut probes = state.root_probe_results.0.lock().await;
+    let entry = probes.entry(root_id.clone()).or_insert_with(|| RootProbe {
+        path: path.clone(),
+        result: tokio::sync::watch::channel(None).1,
+        running: false,
+    });
+    if entry.path != path {
+        *entry = RootProbe {
+            path: path.clone(),
+            result: tokio::sync::watch::channel(None).1,
+            running: false,
+        };
     }
-    let permit = tokio::time::timeout_at(deadline, state.queue_root_probes.clone().acquire_owned())
-        .await
-        .ok()?
-        .ok()?;
-    if tokio::time::Instant::now() >= deadline {
-        return None;
+    // A disconnected sender means the blocking check finished, even after a reporting timeout.
+    if entry.running && entry.result.has_changed().is_err() {
+        entry.running = false;
     }
+    let mut result = entry.result.clone();
+    if entry.running {
+        drop(probes);
+        let _ = tokio::time::timeout_at(deadline, result.changed()).await;
+        return recent_root_result(&result);
+    }
+    let permit = match state.queue_root_probes.clone().try_acquire_owned() {
+        Ok(permit) => permit,
+        Err(_) => return recent_root_result(&result),
+    };
+    let (sender, receiver) = tokio::sync::watch::channel(*result.borrow());
+    entry.result = receiver.clone();
+    entry.running = true;
+    result = receiver;
+    drop(probes);
     let root = crate::files::Root {
         mapping: RootMapping {
             root_id,
@@ -192,32 +329,44 @@ async fn root_available(
         server_id: None,
         library_id: None,
     };
+    let events = state.events.clone();
     let probe = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        root.available()
+        let available = root.available();
+        let previous = *sender.borrow();
+        let now = tokio::time::Instant::now();
+        let observation = RootObservation::record(previous, available, now);
+        let changed = previous.is_none_or(|previous| {
+            previous.available != available
+                || previous.status(now).available() != observation.status(now).available()
+        });
+        sender.send_replace(Some(observation));
+        if changed {
+            let _ = events.send(ServerEvent::WatchChanged);
+        }
     });
     match tokio::time::timeout_at(deadline, probe).await {
-        Ok(Ok(available)) => Some(available),
+        Ok(Ok(())) => recent_root_result(&result),
         Ok(Err(error)) => {
             tracing::error!(
                 error = %crate::error::redact(&error.to_string()),
                 "root availability probe failed"
             );
-            None
+            RootAvailability::Unknown
         }
-        Err(_) => None,
+        Err(_) => recent_root_result(&result),
     }
 }
 
 pub(crate) async fn root_availability(
     state: &AppState,
     roots: HashMap<String, Option<String>>,
-) -> HashMap<String, Option<bool>> {
+) -> HashMap<String, RootAvailability> {
     let deadline = tokio::time::Instant::now() + ROOT_PROBE_TIMEOUT;
     stream::iter(roots.into_iter().map(|(root_id, path)| async move {
         let available = match path {
             Some(path) => root_available(state, root_id.clone(), path, deadline).await,
-            None => Some(false),
+            None => RootAvailability::Known(false),
         };
         (root_id, available)
     }))
@@ -291,7 +440,10 @@ pub(crate) async fn snapshot(state: &AppState) -> AppResult<Snapshot> {
         .into_iter()
         .map(|row| {
             let root_configured = row.root_path.is_some();
-            let root_available = roots.get(&row.root_id).copied().flatten();
+            let root_available = roots
+                .get(&row.root_id)
+                .copied()
+                .and_then(RootAvailability::available);
             let matching_overrides: Vec<_> = overrides
                 .iter()
                 .filter(|entry| {
@@ -351,4 +503,65 @@ pub(crate) async fn snapshot(state: &AppState) -> AppResult<Snapshot> {
         failed,
         running,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn folder_disconnect_requires_fifteen_seconds_and_recovery_resets_it() {
+        let now = tokio::time::Instant::now();
+        for initially_available in [false, true] {
+            let previous = initially_available.then(|| RootObservation::record(None, true, now));
+            let missing = RootObservation::record(previous, false, now);
+            assert!(matches!(
+                missing.status(now + Duration::from_millis(14_999)),
+                RootAvailability::Confirming { .. }
+            ));
+            assert!(matches!(
+                missing.status(now + Duration::from_secs(15)),
+                RootAvailability::Confirming { .. }
+            ));
+            let confirmed =
+                RootObservation::record(Some(missing), false, now + Duration::from_secs(15));
+            assert_eq!(
+                confirmed.status(now + Duration::from_secs(15)),
+                RootAvailability::Known(false)
+            );
+            let recovered =
+                RootObservation::record(Some(confirmed), true, now + Duration::from_secs(16));
+            assert_eq!(
+                recovered.status(now + Duration::from_secs(16)),
+                RootAvailability::Known(true)
+            );
+            let missing_again =
+                RootObservation::record(Some(recovered), false, now + Duration::from_secs(17));
+            assert!(matches!(
+                missing_again.status(now + Duration::from_secs(17)),
+                RootAvailability::Confirming { .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn folder_observations_expire_and_do_not_confirm_a_gap_without_checks() {
+        let now = tokio::time::Instant::now();
+        let connected = RootObservation::record(None, true, now);
+        assert_eq!(
+            connected.status(now + ROOT_OBSERVATION_MAX_AGE),
+            RootAvailability::Unknown
+        );
+        let missing = RootObservation::record(Some(connected), false, now);
+        assert_eq!(missing.status(now).available(), Some(true));
+        let after_gap =
+            RootObservation::record(Some(missing), false, now + ROOT_OBSERVATION_MAX_AGE);
+        assert_eq!(
+            after_gap.status(now + ROOT_OBSERVATION_MAX_AGE),
+            RootAvailability::Confirming {
+                remaining: ROOT_DISCONNECT_GRACE,
+                was_available: false,
+            }
+        );
+    }
 }
