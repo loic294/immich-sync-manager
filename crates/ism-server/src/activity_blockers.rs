@@ -711,7 +711,7 @@ pub async fn get(state: &AppState) -> AppResult<(Vec<BackgroundActivity>, Vec<St
     let mut recovery = Groups::default();
     for r in sqlx::query(
         "SELECT r.* FROM sync_recovery r WHERE state NOT IN ('fixed')
-         AND NOT (kind='conflict' AND EXISTS(
+         AND NOT (kind='conflict' AND state!='not_retryable' AND EXISTS(
              SELECT 1 FROM conflicts c WHERE c.id=r.target_id AND c.status IN ('open','resolving')))
          ORDER BY created_at,id",
     )

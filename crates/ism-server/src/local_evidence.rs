@@ -251,6 +251,7 @@ pub(crate) async fn selected_snapshot(
              FROM conflicts c JOIN shares s ON s.id=c.share_id
              LEFT JOIN sync_recovery r ON r.kind='conflict' AND r.target_id=c.id
              WHERE c.status IN ('open','resolving')
+                 AND r.state IS DISTINCT FROM 'not_retryable'
                  AND ($1::text IS NULL OR c.share_id IN (SELECT jsonb_array_elements_text($1::jsonb)))
                  AND ($2::text IS NULL OR c.peer_id=$2)
          ), decisions AS (

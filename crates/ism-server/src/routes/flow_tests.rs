@@ -484,6 +484,22 @@ async fn chosen_conflict_is_waiting_instead_of_requesting_another_decision() {
     assert_eq!(group["status"], "blocked");
     assert_eq!(group["count"], 2);
     assert_eq!(group["examples"].as_array().unwrap().len(), 2);
+
+    sqlx::query("UPDATE sync_recovery SET state='not_retryable',detail='No verified copy remains' WHERE target_id='chosen'")
+        .execute(&h.state.db).await.unwrap();
+    sqlx::query("UPDATE conflicts SET status='resolving' WHERE id='chosen'")
+        .execute(&h.state.db)
+        .await
+        .unwrap();
+    let background = send(&h.app, get("/api/admin/operations/background", &auth))
+        .await
+        .json();
+    assert!(
+        background["current"].as_array().unwrap().iter().any(|row| {
+            row["task_key"] == "recovery:conflict:not_retryable" && row["status"] == "blocked"
+        }),
+        "{background}"
+    );
 }
 
 #[tokio::test]
