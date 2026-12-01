@@ -27,6 +27,8 @@ struct Conflict {
     peer_id: String,
     rel_path: String,
     count: i64,
+    needs_decision: bool,
+    detail: Option<String>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -242,34 +244,50 @@ pub(crate) async fn selected_snapshot(
     }
 
     let conflicts: Vec<Conflict> = sqlx::query_as(
-        "WITH decisions AS (
-             SELECT c.share_id,s.name AS share_name,c.peer_id,c.rel_path,
-                    COUNT(*) OVER (PARTITION BY c.share_id,c.peer_id) AS count,
-                    ROW_NUMBER() OVER (
-                        PARTITION BY c.share_id,c.peer_id ORDER BY c.created_at,c.id
-                    ) AS place
-             FROM conflicts c JOIN shares s ON s.id=c.share_id WHERE c.status='open'
+        "WITH evidence AS (
+             SELECT c.*,s.name AS share_name,r.detail AS recovery_detail,
+                    c.status='open' AND
+                    NOT (r.resolution IS NOT NULL AND r.state IN ('queued','fixing','waiting')) AS needs_decision
+             FROM conflicts c JOIN shares s ON s.id=c.share_id
+             LEFT JOIN sync_recovery r ON r.kind='conflict' AND r.target_id=c.id
+             WHERE c.status IN ('open','resolving')
                  AND ($1::text IS NULL OR c.share_id IN (SELECT jsonb_array_elements_text($1::jsonb)))
                  AND ($2::text IS NULL OR c.peer_id=$2)
+         ), decisions AS (
+             SELECT share_id,share_name,peer_id,rel_path,needs_decision,recovery_detail,
+                    COUNT(*) OVER (PARTITION BY share_id,peer_id,needs_decision) AS count,
+                    ROW_NUMBER() OVER (
+                        PARTITION BY share_id,peer_id,needs_decision ORDER BY created_at,id
+                    ) AS place
+             FROM evidence
          )
-         SELECT share_id,share_name,peer_id,rel_path,count FROM decisions
-         WHERE place<=5 ORDER BY share_id,peer_id,place",
+         SELECT share_id,share_name,peer_id,rel_path,count,needs_decision,recovery_detail AS detail FROM decisions
+         WHERE place<=5 ORDER BY share_id,peer_id,needs_decision,place",
     )
     .bind(&share_ids)
     .bind(peer_id)
     .fetch_all(&state.db)
     .await?;
     for conflict in conflicts {
-        let id = format!(
+        let mut id = format!(
             "conflict-decisions:{}:{}",
             conflict.share_id, conflict.peer_id
         );
+        if !conflict.needs_decision {
+            id.push_str(":waiting");
+        }
         if items.last().is_none_or(|item| item.id != id) {
             let mut item = template.clone();
             item.id = id;
             item.code = AttentionCode::RecoveryDecision;
             item.title = format!("Resolve conflicts: {}", conflict.share_name);
             item.message = "Review these conflicts and choose how to resolve them in Conflicts. These files cannot sync until their conflicts are resolved.".into();
+            if !conflict.needs_decision {
+                item.state = AttentionState::Waiting;
+                item.attention = AttentionLevel::None;
+                item.title = format!("Applying conflict choices: {}", conflict.share_name);
+                item.message = "Your choices are saved. Waiting for ISM to verify and apply the selected conflict resolutions; no new decision is needed.".into();
+            }
             item.href = "/conflicts".into();
             item.count = conflict.count.max(0) as u64;
             item.total_count = Some(item.count);
@@ -281,7 +299,7 @@ pub(crate) async fn selected_snapshot(
         if let Some(item) = items.last_mut() {
             item.examples.push(ActivityExample {
                 resource: conflict.rel_path,
-                detail: None,
+                detail: conflict.detail.map(|detail| crate::error::redact(&detail)),
             });
         }
     }

@@ -61,6 +61,7 @@ pub(crate) struct Group {
     pub error: Option<String>,
     pub reasons: HashMap<String, u64>,
     pub examples: Vec<ActivityExample>,
+    pub wait_reason: Option<&'static str>,
 }
 
 pub(crate) struct Snapshot {
@@ -72,12 +73,14 @@ pub(crate) struct Snapshot {
 impl Group {
     pub fn key(&self) -> String {
         format!(
-            "peer-inbox:{}:{}:{}:{}:{}",
+            "peer-inbox:{}:{}:{}:{}:{}:{}:{}",
             self.peer_id,
             self.share_name,
             self.kind.as_str(),
             self.status.as_str(),
-            self.event_status
+            self.event_status,
+            self.wait_reason.unwrap_or_default(),
+            self.operation_id.as_deref().unwrap_or_default()
         )
     }
 }
@@ -94,19 +97,28 @@ struct RowEvidence {
     error: Option<String>,
     updated_at: Option<String>,
     operation_id: Option<String>,
+    wait_reason: Option<&'static str>,
 }
 
-fn add(
-    groups: &mut Vec<Group>,
-    indexes: &mut HashMap<(String, String, Kind, Status, String), usize>,
-    row: RowEvidence,
-) {
+type GroupKey = (
+    String,
+    String,
+    Kind,
+    Status,
+    String,
+    Option<&'static str>,
+    Option<String>,
+);
+
+fn add(groups: &mut Vec<Group>, indexes: &mut HashMap<GroupKey, usize>, row: RowEvidence) {
     let key = (
         row.peer_id.clone(),
         row.share_name.clone(),
         row.kind,
         row.status,
         row.event_status.clone(),
+        row.wait_reason,
+        row.operation_id.clone(),
     );
     let index = *indexes.entry(key).or_insert_with(|| {
         let index = groups.len();
@@ -124,14 +136,12 @@ fn add(
             error: None,
             reasons: HashMap::new(),
             examples: Vec::new(),
+            wait_reason: row.wait_reason,
         });
         index
     });
     let group = &mut groups[index];
     group.count += 1;
-    if group.count > 1 {
-        group.operation_id = None;
-    }
     if row.updated_at > group.updated_at {
         group.updated_at = row.updated_at;
     }
@@ -162,6 +172,54 @@ fn add(
     }
 }
 
+fn wait_reason(error: Option<&str>, operation: Option<&str>) -> Option<&'static str> {
+    match error {
+        Some(
+            "peer effect waits for conflict resolution" | "inventory waits for conflict resolution",
+        ) => Some("Waiting for conflict resolutions to finish"),
+        Some("peer footprint waits for unresolved managed operations") => Some(
+            "Waiting for an overlapping file operation; review its recovery if it needs attention",
+        ),
+        Some("inventory waits for an overlapping peer event") => {
+            Some("Waiting for an earlier overlapping change to finish")
+        }
+        None if operation.is_some() => Some("Waiting for the related managed operation to finish"),
+        _ => None,
+    }
+}
+
+async fn blocking_operation(
+    state: &AppState,
+    cache: &mut HashMap<String, Vec<(String, String)>>,
+    share: &str,
+    paths: &[&str],
+) -> AppResult<Option<String>> {
+    if !cache.contains_key(share) {
+        if let Some(share_config) = crate::peers::shares(state)
+            .await?
+            .iter()
+            .find(|s| s.name == share)
+        {
+            cache.insert(
+                share.to_owned(),
+                crate::peers::inbox::operation_dependencies(state, share_config).await?,
+            );
+        } else {
+            return Ok(None);
+        }
+    }
+    Ok(cache
+        .get(share)
+        .and_then(|operations| {
+            operations.iter().find(|(_, path)| {
+                paths
+                    .iter()
+                    .any(|candidate| crate::peers::inbox::overlaps(candidate, path))
+            })
+        })
+        .map(|(id, _)| id.clone()))
+}
+
 fn event(raw: &str, seq: i64, origin: &str, origin_seq: i64, share: &str) -> Option<PeerEvent> {
     let event: PeerEvent = serde_json::from_str(raw).ok()?;
     if seq <= 0
@@ -185,6 +243,7 @@ pub(crate) async fn snapshot(state: &AppState) -> AppResult<Snapshot> {
     let mut indexes = HashMap::new();
     let mut unreadable = 0;
     let mut replication_pending = 0;
+    let mut operation_cache = HashMap::new();
     let mut rows = sqlx::query(
         "SELECT i.peer_id,p.name AS peer_name,i.share_name,s.id AS share_id,i.status,
                 i.error,i.operation_id,i.attempted_at,i.seq,i.origin,i.origin_seq,i.event_json
@@ -203,7 +262,7 @@ pub(crate) async fn snapshot(state: &AppState) -> AppResult<Snapshot> {
         let error: Option<String> = row.try_get("error")?;
         let event = event(&raw, seq, &origin, origin_seq, &share_name);
         let event_status: String = row.try_get("status")?;
-        let operation_id: Option<String> = row.try_get("operation_id")?;
+        let mut operation_id: Option<String> = row.try_get("operation_id")?;
         let known_status = matches!(
             event_status.as_str(),
             "received" | "applying" | "awaiting_content"
@@ -232,9 +291,18 @@ pub(crate) async fn snapshot(state: &AppState) -> AppResult<Snapshot> {
         } else {
             Kind::Event
         };
+        let wait_reason = wait_reason(error.as_deref(), operation_id.as_deref());
+        if error.as_deref() == Some("peer footprint waits for unresolved managed operations")
+            && let Some(event) = &event
+        {
+            let mut paths = vec![event.data.path.as_str()];
+            paths.extend(event.data.from.as_deref());
+            operation_id =
+                blocking_operation(state, &mut operation_cache, &share_name, &paths).await?;
+        }
         let status = if event.is_none() || !known_status {
             Status::Unavailable
-        } else if error.is_some() {
+        } else if error.is_some() && wait_reason.is_none() {
             Status::Failed
         } else {
             Status::Waiting
@@ -257,6 +325,7 @@ pub(crate) async fn snapshot(state: &AppState) -> AppResult<Snapshot> {
                 error,
                 updated_at: row.try_get("attempted_at")?,
                 operation_id,
+                wait_reason,
             },
         );
     }
@@ -273,7 +342,7 @@ pub(crate) async fn snapshot(state: &AppState) -> AppResult<Snapshot> {
         let path: String = row.try_get("path")?;
         let raw: String = row.try_get("entry_json")?;
         let error: Option<String> = row.try_get("error")?;
-        let operation_id: Option<String> = row.try_get("operation_id")?;
+        let mut operation_id: Option<String> = row.try_get("operation_id")?;
         if operation_id.is_none() {
             replication_pending += 1;
         }
@@ -288,10 +357,16 @@ pub(crate) async fn snapshot(state: &AppState) -> AppResult<Snapshot> {
                     .validate("")
                     .is_ok()
             });
+        let share_name: String = row.try_get("share_name")?;
+        let wait_reason = wait_reason(error.as_deref(), operation_id.as_deref());
+        if error.as_deref() == Some("peer footprint waits for unresolved managed operations") {
+            operation_id =
+                blocking_operation(state, &mut operation_cache, &share_name, &[&path]).await?;
+        }
         let status = if !valid {
             unreadable += 1;
             Status::Unavailable
-        } else if error.is_some() {
+        } else if error.is_some() && wait_reason.is_none() {
             Status::Failed
         } else {
             Status::Waiting
@@ -303,7 +378,7 @@ pub(crate) async fn snapshot(state: &AppState) -> AppResult<Snapshot> {
                 peer_id: row.try_get("peer_id")?,
                 peer_name: row.try_get("peer_name")?,
                 share_id: row.try_get("share_id")?,
-                share_name: row.try_get("share_name")?,
+                share_name,
                 kind: Kind::Inventory,
                 status,
                 event_status: String::new(),
@@ -311,6 +386,7 @@ pub(crate) async fn snapshot(state: &AppState) -> AppResult<Snapshot> {
                 error,
                 updated_at: row.try_get("attempted_at")?,
                 operation_id,
+                wait_reason,
             },
         );
     }
