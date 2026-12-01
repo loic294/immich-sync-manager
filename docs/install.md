@@ -55,6 +55,12 @@ folders are scanned afresh and anything that needs a decision is raised for that
 file is never modified; keep it as a backup. Upgrade all linked instances at about the same time,
 because their sync progress restarts together.
 
+Resolve interrupted operations before upgrading. Server maintenance safety state is preserved,
+but the operations behind an existing recovery hold are not imported. Such a hold can therefore
+refer to an operation absent from the new Operations page. Its evidence remains in the SQLite
+backup; verify that evidence before releasing the hold. Restart requeueing cannot recover an
+operation that was not imported.
+
 ## Linux
 
 Same compose file. Use the host user that owns the library (`id -u`, `id -g`).
