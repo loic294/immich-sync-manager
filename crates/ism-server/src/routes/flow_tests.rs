@@ -366,6 +366,244 @@ async fn share_scan_failure_is_visible_in_attention_and_background_http() {
 }
 
 #[tokio::test]
+async fn chosen_conflict_is_waiting_instead_of_requesting_another_decision() {
+    let h = harness().await;
+    sqlx::query(
+        "INSERT INTO shares(id,name,root_id,path,peer_ids_json,enabled)
+         VALUES ('share','Archive','photos','','[]',TRUE)",
+    )
+    .execute(&h.state.db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO conflicts(id,share_id,rel_path,kind,detail,local_json,remote_json,
+                               remote_vv_json,peer_id,status,created_at)
+         VALUES ('chosen','share','photo.jpg','edit','synthetic','{}','{}','{}','peer','open',$1)",
+    )
+    .bind(crate::db::now())
+    .execute(&h.state.db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO sync_recovery(id,kind,target_id,state,resolution,created_at,updated_at)
+         VALUES ('conflict:chosen','conflict','chosen','queued','\"keep_remote\"',$1,$1)",
+    )
+    .bind(crate::db::now())
+    .execute(&h.state.db)
+    .await
+    .unwrap();
+    let auth = [("cookie", h.cookie.as_str())];
+    let attention = send(&h.app, get("/api/admin/attention", &auth))
+        .await
+        .json();
+    assert!(
+        attention["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| { item["code"] != "recovery_decision" || item["attention"] == "none" }),
+        "{attention}"
+    );
+    let background = send(&h.app, get("/api/admin/operations/background", &auth))
+        .await
+        .json();
+    let current = background["current"].as_array().unwrap();
+    assert!(
+        current
+            .iter()
+            .all(|row| row["title"] != "Resolve conflicts: Archive")
+    );
+    assert!(
+        current.iter().any(|row| {
+            row["task_key"] == "conflict-decisions:share:peer:waiting" && row["status"] == "waiting"
+        }),
+        "{background}"
+    );
+
+    // A worker can invalidate an old choice when evidence changes.
+    sqlx::query("UPDATE sync_recovery SET state='needs_decision' WHERE target_id='chosen'")
+        .execute(&h.state.db)
+        .await
+        .unwrap();
+    let attention = send(&h.app, get("/api/admin/attention", &auth))
+        .await
+        .json();
+    assert!(
+        attention["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| { item["code"] == "recovery_decision" && item["count"] == 1 })
+    );
+
+    for id in ["chosen", "another"] {
+        if id == "another" {
+            sqlx::query(
+                "INSERT INTO conflicts(id,share_id,rel_path,kind,detail,local_json,remote_json,
+                                       remote_vv_json,peer_id,status,created_at)
+                 SELECT 'another',share_id,'another.jpg',kind,detail,local_json,remote_json,
+                        remote_vv_json,peer_id,status,created_at FROM conflicts WHERE id='chosen'",
+            )
+            .execute(&h.state.db)
+            .await
+            .unwrap();
+        }
+        let run = crate::activity::Task::start(
+            &h.state,
+            format!("recovery:conflict:{id}"),
+            "Recovery execution",
+            &format!("conflict: {id}"),
+            Some("/sync"),
+        )
+        .await
+        .unwrap();
+        run.finish(&Err::<(), _>(crate::error::AppError::conflict(
+            "revision_changed",
+            "versions changed before the repair started",
+        )))
+        .await
+        .unwrap();
+    }
+    let background = send(&h.app, get("/api/admin/operations/background", &auth))
+        .await
+        .json();
+    let current = background["current"].as_array().unwrap();
+    assert!(
+        current.iter().all(|row| {
+            !row["task_key"]
+                .as_str()
+                .unwrap()
+                .starts_with("recovery:conflict:")
+        }),
+        "{background}"
+    );
+    let group = current
+        .iter()
+        .find(|row| row["task_key"] == "conflict-decisions:share:peer")
+        .unwrap();
+    assert_eq!(group["status"], "blocked");
+    assert_eq!(group["count"], 2);
+    assert_eq!(group["examples"].as_array().unwrap().len(), 2);
+
+    sqlx::query("UPDATE sync_recovery SET state='not_retryable',detail='No verified copy remains' WHERE target_id='chosen'")
+        .execute(&h.state.db).await.unwrap();
+    sqlx::query("UPDATE conflicts SET status='resolving' WHERE id='chosen'")
+        .execute(&h.state.db)
+        .await
+        .unwrap();
+    let background = send(&h.app, get("/api/admin/operations/background", &auth))
+        .await
+        .json();
+    assert!(
+        background["current"].as_array().unwrap().iter().any(|row| {
+            row["task_key"] == "recovery:conflict:not_retryable" && row["status"] == "blocked"
+        }),
+        "{background}"
+    );
+}
+
+#[tokio::test]
+async fn peer_dependency_waits_are_not_failed_operations_and_keep_shared_operation_links() {
+    let h = harness().await;
+    h.map_root().await;
+    sqlx::query(
+        "INSERT INTO peers(id,name,url,secret_enc,status,created_at)
+         VALUES ('peer','Peer example','https://peer.example','unused','online',$1)",
+    )
+    .bind(crate::db::now())
+    .execute(&h.state.db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO shares(id,name,root_id,path,peer_ids_json,enabled)
+         VALUES ('share','Archive','photos','','[\"peer\"]',TRUE)",
+    )
+    .execute(&h.state.db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO operations(id,idempotency_key,principal,source,request_json,status,created_at)
+         VALUES ('blocking','blocking','admin','admin',$1,'queued',$2)",
+    )
+    .bind(json!({"actions":[{"source":{"root_id":"photos","path":"folder"}}]}).to_string())
+    .bind(crate::db::now())
+    .execute(&h.state.db)
+    .await
+    .unwrap();
+    for (seq, path, error) in [
+        (
+            1_i64,
+            "conflict.jpg",
+            "peer effect waits for conflict resolution",
+        ),
+        (
+            2,
+            "folder/a.jpg",
+            "peer footprint waits for unresolved managed operations",
+        ),
+        (
+            3,
+            "folder/b.jpg",
+            "peer footprint waits for unresolved managed operations",
+        ),
+    ] {
+        let event = json!({
+            "seq": seq, "origin": "remote", "origin_seq": seq, "share": "Archive",
+            "kind": "file_deleted", "data": {"path": path, "vv": {}}
+        });
+        sqlx::query(
+            "INSERT INTO peer_inbox(peer_id,seq,origin,origin_seq,share_name,event_json,error)
+             VALUES ('peer',$1,'remote',$1,'Archive',$2,$3)",
+        )
+        .bind(seq)
+        .bind(event.to_string())
+        .bind(error)
+        .execute(&h.state.db)
+        .await
+        .unwrap();
+    }
+    let auth = [("cookie", h.cookie.as_str())];
+    let background = send(&h.app, get("/api/admin/operations/background", &auth))
+        .await
+        .json();
+    let rows: Vec<_> = background["current"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["title"] == "Peer event application")
+        .collect();
+    assert_eq!(rows.len(), 2, "{background}");
+    assert!(rows.iter().all(|row| row["status"] == "waiting"));
+    let operation = rows
+        .iter()
+        .find(|row| row["operation_id"] == "blocking")
+        .unwrap();
+    assert_eq!(operation["count"], 2);
+    assert_eq!(operation["page"], "/operations");
+    assert!(
+        operation["phase"]
+            .as_str()
+            .unwrap()
+            .contains("overlapping file operation")
+    );
+    let conflict = rows.iter().find(|row| row["page"] == "/conflicts").unwrap();
+    assert_eq!(
+        conflict["phase"],
+        "Waiting for conflict resolutions to finish"
+    );
+    let attention = send(&h.app, get("/api/admin/attention", &auth))
+        .await
+        .json();
+    assert!(
+        attention["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item["code"] != "peer_inbox_failed")
+    );
+}
+
+#[tokio::test]
 async fn attention_covers_standalone_local_conditions_and_clears_resolved_sources() {
     let h = harness().await;
     let auth = [("cookie", h.cookie.as_str())];
@@ -521,7 +759,14 @@ async fn attention_covers_standalone_local_conditions_and_clears_resolved_source
     let cleared = send(&h.app, get("/api/admin/attention", &auth))
         .await
         .json();
-    assert!(cleared["items"].as_array().unwrap().is_empty(), "{cleared}");
+    assert!(
+        cleared["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item["attention"] == "none"),
+        "{cleared}"
+    );
     assert_eq!(cleared["completeness"], "complete");
 
     sqlx::query(

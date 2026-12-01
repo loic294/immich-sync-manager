@@ -221,9 +221,13 @@ pub async fn get(state: &AppState) -> AppResult<(Vec<BackgroundActivity>, Vec<St
             _ => BackgroundStatus::Waiting,
         };
         row.count = item.count;
+        if item.code == AttentionCode::RecoveryDecision {
+            row.unit = "conflicts".into();
+        }
         row.examples = item.examples;
         row.updated_at = item.observed_at;
         row.next_at = item.next_at;
+        row.operation_id = item.operation_id;
         out.push(row);
     }
     let remote = crate::peers::attention::snapshot(state).await?;
@@ -706,7 +710,10 @@ pub async fn get(state: &AppState) -> AppResult<(Vec<BackgroundActivity>, Vec<St
     }
     let mut recovery = Groups::default();
     for r in sqlx::query(
-        "SELECT * FROM sync_recovery WHERE state NOT IN ('fixed') ORDER BY created_at,id",
+        "SELECT r.* FROM sync_recovery r WHERE state NOT IN ('fixed')
+         AND NOT (kind='conflict' AND state!='not_retryable' AND EXISTS(
+             SELECT 1 FROM conflicts c WHERE c.id=r.target_id AND c.status IN ('open','resolving')))
+         ORDER BY created_at,id",
     )
     .fetch_all(&state.db)
     .await?
@@ -795,8 +802,27 @@ pub async fn get(state: &AppState) -> AppResult<(Vec<BackgroundActivity>, Vec<St
             group.key(),
             title,
             format!("{} / {}", group.peer_name, group.share_name),
-            phase.into(),
-            "/peers",
+            if group.status == Status::Failed {
+                if group.operation_id.is_some() {
+                    "A related file operation needs attention. Open the operation and review its failed steps or recovery.".into()
+                } else if group.kind == Kind::FolderRemoval {
+                    format!("{phase}. Review server logs for this folder change.")
+                } else {
+                    format!(
+                        "{}. ISM retries automatically; check the peer connection and server logs if this persists.",
+                        group.error.as_deref().unwrap_or(phase)
+                    )
+                }
+            } else {
+                group.wait_reason.unwrap_or(phase).into()
+            },
+            if group.wait_reason == Some("Waiting for conflict resolutions to finish") {
+                "/conflicts"
+            } else if group.operation_id.is_some() {
+                "/operations"
+            } else {
+                "/peers"
+            },
         );
         row.count = group.count;
         row.started_at.clear();
