@@ -162,11 +162,16 @@ Unresolved recoveries hold only the files they touch; planning for other files o
 continues. While any recovery is unresolved ISM keeps Immich's library queue paused, so Immich's own
 scans stay stopped until the recoveries are resolved.
 
-On restart, interrupted recovery jobs are requeued. An untouched peer upload can resume only when
-its staging still matches the saved request; other interrupted work retains its evidence and any
-maintenance barrier. Corrupt maintenance state or failed restart bookkeeping prevents startup
-rather than assuming it is safe. If ISM paused a queue and no operation holds it, restart recovery
-resumes it.
+On restart, interrupted recovery jobs and operations that have not begun executing any action
+are requeued automatically. Acquiring an Immich maintenance barrier alone does not mean an action
+executed. ISM releases that operation's old admission and any corresponding recovery hold, then
+revalidates permissions, re-plans against current state, and acquires maintenance normally.
+An untouched peer upload additionally requires staging that still matches the saved request.
+Cancelled operations, completed actions within an unfinished operation, and any execution journal,
+progress, result or error prevent this automatic replay; they retain their evidence and any
+maintenance barrier for verified recovery. Corrupt maintenance state or failed restart bookkeeping
+prevents startup rather than assuming it is safe. If ISM paused a queue and no operation holds it,
+restart recovery resumes it.
 
 Cross-filesystem moves retain the source until a complete destination copy has passed content
 and metadata verification and has been published. If verification or source removal fails after
@@ -181,9 +186,10 @@ unpublished `payload`. ISM must retain uncertain staging rather than deleting a 
 recoverable copy.
 
 An interrupted peer upload is requeued automatically only when every staging file is still present
-and exactly matches the recorded size and checksum, no execution step has been recorded, and the
-operation does not hold an Immich maintenance barrier. Any missing, changed, partially executed,
-or otherwise uncertain upload remains in recovery until ISM can verify a safe plan.
+and exactly matches the recorded size and checksum and no execution step has been recorded.
+This also applies to an untouched upload previously marked as needing recovery: only its own
+recovery hold is released, without clearing other operations' holds. Any missing, changed,
+partially executed, or otherwise uncertain upload remains in recovery until ISM can verify a safe plan.
 
 Interrupted peer transfers return to the queue on restart while peer publication is disabled.
 Failed transfers enter the shared recovery workflow. Healthy user-cancelled transfers are not

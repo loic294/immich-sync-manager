@@ -433,8 +433,113 @@ async fn restart_recovery_updates_operations_uploads_and_server_atomically() {
 }
 
 #[tokio::test]
+async fn restart_requeues_only_operations_without_execution_evidence() {
+    let (_dir, state, _, _) = setup().await;
+    for (id, status, item_status, journal, progress, result, cancelled, requeue) in [
+        (
+            "pending", "running", "pending", None, None, None, false, true,
+        ),
+        (
+            "planning", "running", "running", None, None, None, false, true,
+        ),
+        (
+            "held",
+            "recovery_required",
+            "recovery_required",
+            None,
+            None,
+            None,
+            false,
+            true,
+        ),
+        (
+            "journal",
+            "running",
+            "running",
+            Some("{}"),
+            None,
+            None,
+            false,
+            false,
+        ),
+        (
+            "progress",
+            "running",
+            "running",
+            None,
+            Some("{}"),
+            None,
+            false,
+            false,
+        ),
+        (
+            "result",
+            "running",
+            "running",
+            None,
+            None,
+            Some("{}"),
+            false,
+            false,
+        ),
+        (
+            "cancelled",
+            "running",
+            "pending",
+            None,
+            None,
+            None,
+            true,
+            false,
+        ),
+        ("partial", "running", "done", None, None, None, false, false),
+    ] {
+        sqlx::query("INSERT INTO operations (id,idempotency_key,principal,source,request_json,status,created_at,cancel_requested) VALUES ($1,$1,'admin:test','admin','{}',$2,$3,$4)")
+            .bind(id)
+            .bind(status)
+            .bind(crate::db::now())
+            .bind(cancelled)
+            .execute(&state.db)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO operation_items (operation_id,idx,kind,action_json,status,journal_json,progress_json,result_json) VALUES ($1,0,'create_folder','{}',$2,$3,$4,$5)")
+            .bind(id)
+            .bind(item_status)
+            .bind(journal)
+            .bind(progress)
+            .bind(result)
+            .execute(&state.db)
+            .await
+            .unwrap();
+        if id == "partial" {
+            sqlx::query("INSERT INTO operation_items (operation_id,idx,kind,action_json,status) VALUES ($1,1,'create_folder','{}','pending')")
+                .bind(id)
+                .execute(&state.db)
+                .await
+                .unwrap();
+        }
+
+        recover_after_restart(&state).await.unwrap();
+        let actual: String = sqlx::query_scalar("SELECT status FROM operations WHERE id=$1")
+            .bind(id)
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+        assert_eq!(
+            actual,
+            if requeue {
+                "queued"
+            } else {
+                "recovery_required"
+            },
+            "{id}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn restart_requeues_an_untouched_peer_upload() {
-    let (dir, state, _, _) = setup().await;
+    let (dir, state, _server, _fake) = setup().await;
     let root = dir.path().join("photos");
     std::fs::create_dir_all(root.join("incoming")).unwrap();
     std::fs::write(root.join(crate::files::SENTINEL), "photos\n").unwrap();
@@ -534,6 +639,76 @@ async fn restart_requeues_an_untouched_peer_upload() {
             .unwrap(),
         "publishing"
     );
+
+    for (interrupted_status, other_holds) in [
+        ("running", 0),
+        ("recovery_required", 0),
+        ("recovery_required", 1),
+    ] {
+        acquire(&state, "s1").await.unwrap();
+        sqlx::query("UPDATE operations SET status = $1, admitted_server_ids_json = '[\"s1\"]' WHERE id = 'op'")
+            .bind(interrupted_status)
+            .execute(&state.db)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE operation_items SET status = $1 WHERE operation_id = 'op'")
+            .bind(interrupted_status)
+            .execute(&state.db)
+            .await
+            .unwrap();
+        if interrupted_status == "recovery_required" {
+            report_recovery(&state, "s1", "interrupted before execution")
+                .await
+                .unwrap();
+        }
+        if other_holds > 0 {
+            report_recovery(&state, "s1", "another operation still needs recovery")
+                .await
+                .unwrap();
+        }
+
+        recover_after_restart(&state).await.unwrap();
+        recover_after_restart(&state).await.unwrap();
+        let operation: (String, String) = sqlx::query_as(
+            "SELECT status,admitted_server_ids_json FROM operations WHERE id = 'op'",
+        )
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+        assert_eq!(operation, ("queued".into(), "[]".into()));
+        let m = maintenance(&state).await;
+        assert_eq!(m.unresolved_recoveries, other_holds);
+        if other_holds > 0 {
+            assert_eq!(m.phase, Phase::RecoveryRequired);
+            update(&state, "s1", MaintenanceState::resolve_one)
+                .await
+                .unwrap();
+        } else {
+            assert_eq!(m.phase, Phase::Resuming);
+        }
+        step(&state, &mut HashMap::new()).await.unwrap();
+    }
+
+    acquire(&state, "s1").await.unwrap();
+    sqlx::query("UPDATE operations SET status = 'running', admitted_server_ids_json = '[\"s1\"]' WHERE id = 'op'")
+        .execute(&state.db)
+        .await
+        .unwrap();
+    std::fs::write(staging.join("0"), b"changed").unwrap();
+    recover_after_restart(&state).await.unwrap();
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("SELECT status FROM operations WHERE id = 'op'")
+            .fetch_one(&state.db)
+            .await
+            .unwrap(),
+        "recovery_required",
+        "changed staging must not release the maintenance barrier"
+    );
+    assert_eq!(maintenance(&state).await.unresolved_recoveries, 1);
+    std::fs::write(staging.join("0"), data).unwrap();
+    recover_after_restart(&state).await.unwrap();
+    assert_eq!(maintenance(&state).await.unresolved_recoveries, 0);
+    step(&state, &mut HashMap::new()).await.unwrap();
 
     sqlx::query("UPDATE operations SET status = 'failed', finished_at = $1 WHERE id = 'op'")
         .bind(crate::db::now())

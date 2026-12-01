@@ -761,7 +761,7 @@ async fn check_drift_inner(state: &AppState, server: &Server) -> AppResult<()> {
 /// pause nobody holds any more is resumed by the run loop.
 pub async fn recover_after_restart(state: &AppState) -> AppResult<()> {
     let _guard = state.maintenance_lock.lock().await;
-    let resumable = resumable_publish_uploads(state).await?;
+    let resumable = resumable_operations(state).await?;
     let mut servers: std::collections::BTreeMap<_, _> = registry::servers(state)
         .await?
         .into_iter()
@@ -822,9 +822,25 @@ pub async fn recover_after_restart(state: &AppState) -> AppResult<()> {
         tracing::warn!(operation = %op_id, "operation interrupted by restart; recovery required");
     }
     for (op_id, upload_id) in resumable {
+        let (status, admitted): (String, String) =
+            sqlx::query_as("SELECT status, admitted_server_ids_json FROM operations WHERE id = $1")
+                .bind(&op_id)
+                .fetch_one(&mut *tx)
+                .await?;
+        for server_id in serde_json::from_str::<Vec<String>>(&admitted)? {
+            let maintenance = servers.get_mut(&server_id).ok_or_else(|| {
+                AppError::internal(format!(
+                    "interrupted operation {op_id} references a missing server"
+                ))
+            })?;
+            if status == "recovery_required" {
+                maintenance.resolve_one();
+            }
+        }
         sqlx::query(
             "UPDATE operations
-             SET status = 'queued', started_at = NULL, finished_at = NULL
+             SET status = 'queued', started_at = NULL, finished_at = NULL,
+                 admitted_server_ids_json = '[]'
              WHERE id = $1 AND status IN ('running', 'recovery_required') AND NOT recovery_resolved",
         )
         .bind(&op_id)
@@ -839,12 +855,16 @@ pub async fn recover_after_restart(state: &AppState) -> AppResult<()> {
         .bind(&op_id)
         .execute(&mut *tx)
         .await?;
-        sqlx::query("UPDATE uploads SET status = 'publishing' WHERE id = $1 AND operation_id = $2")
+        if let Some(upload_id) = upload_id {
+            sqlx::query(
+                "UPDATE uploads SET status = 'publishing' WHERE id = $1 AND operation_id = $2",
+            )
             .bind(upload_id)
             .bind(&op_id)
             .execute(&mut *tx)
             .await?;
-        tracing::info!(operation = %op_id, "untouched upload requeued after restart");
+        }
+        tracing::info!(operation = %op_id, "untouched operation requeued after restart");
     }
     sqlx::query("UPDATE operations SET status = 'queued' WHERE status = 'waiting_maintenance'")
         .execute(&mut *tx)
@@ -880,7 +900,7 @@ pub async fn retry_failed_publish_upload(state: &AppState, operation_id: &str) -
             "only a failed publication can be retried this way",
         ));
     }
-    let Some(upload_id) = resumable_publish_upload(state, operation_id).await? else {
+    let Some(upload_id) = resumable_publish_upload(state, operation_id, false).await? else {
         return Err(AppError::conflict(
             "publish_retry_unverified",
             "the staged upload is missing, changed, or no longer matches an untouched peer publication",
@@ -940,19 +960,38 @@ pub async fn retry_failed_publish_upload(state: &AppState, operation_id: &str) -
     Ok(())
 }
 
-async fn resumable_publish_uploads(state: &AppState) -> AppResult<HashMap<String, String>> {
+async fn resumable_operations(state: &AppState) -> AppResult<HashMap<String, Option<String>>> {
     let candidates: Vec<String> = sqlx::query_scalar(
         "SELECT id FROM operations
-         WHERE status = 'running'
-            OR (status = 'recovery_required' AND NOT recovery_resolved)",
+         WHERE (status = 'running' OR status = 'recovery_required')
+           AND NOT recovery_resolved AND NOT cancel_requested",
     )
     .fetch_all(&state.db)
     .await?;
     let mut found = HashMap::new();
     for id in candidates {
-        if let Some(upload_id) = resumable_publish_upload(state, &id).await? {
-            found.insert(id, upload_id);
+        if let Some(upload_id) = resumable_publish_upload(state, &id, true).await? {
+            found.insert(id, Some(upload_id));
         }
+    }
+    // Execution always persists a journal before changing files or calling Immich. A maintenance
+    // admission alone is not evidence that an action started; normal execution re-plans these.
+    let untouched: Vec<String> = sqlx::query_scalar(
+        "SELECT id FROM operations o
+         WHERE o.status IN ('running','recovery_required')
+           AND NOT o.recovery_resolved AND NOT o.cancel_requested
+           AND EXISTS (SELECT 1 FROM operation_items i WHERE i.operation_id=o.id)
+           AND NOT EXISTS (
+               SELECT 1 FROM operation_items i WHERE i.operation_id=o.id
+               AND (i.kind='publish_upload' OR i.status NOT IN ('pending','running','recovery_required')
+                    OR i.error_code IS NOT NULL OR i.error_message IS NOT NULL
+                    OR i.result_json IS NOT NULL OR i.journal_json IS NOT NULL
+                    OR i.progress_json IS NOT NULL))",
+    )
+    .fetch_all(&state.db)
+    .await?;
+    for id in untouched {
+        found.insert(id, None);
     }
     Ok(found)
 }
@@ -960,6 +999,7 @@ async fn resumable_publish_uploads(state: &AppState) -> AppResult<HashMap<String
 async fn resumable_publish_upload(
     state: &AppState,
     operation_id: &str,
+    allow_admitted: bool,
 ) -> AppResult<Option<String>> {
     type OperationRow = (String, String, String, bool);
     let Some((principal, request, admitted, cancelled)): Option<OperationRow> = sqlx::query_as(
@@ -973,7 +1013,7 @@ async fn resumable_publish_upload(
         return Ok(None);
     };
     let admitted: Vec<String> = serde_json::from_str(&admitted)?;
-    if cancelled || !admitted.is_empty() {
+    if cancelled || !allow_admitted && !admitted.is_empty() {
         return Ok(None);
     }
     let request: serde_json::Value = serde_json::from_str(&request)?;
