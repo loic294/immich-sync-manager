@@ -14,7 +14,7 @@ check: check-rust check-web check-scripts
 
 check-rust:
 	cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings
-	ISM_TEST_DATABASE_URL="$${ISM_TEST_DATABASE_URL:-$$(scripts/test-postgres.sh start)}" cargo test --workspace
+	ISM_TEST_DATABASE_URL="$${ISM_TEST_DATABASE_URL:-$$(scripts/test-postgres.sh start)}" RUST_TEST_THREADS=4 cargo test --workspace
 
 check-web:
 	test -d web/node_modules || npm --prefix web ci
