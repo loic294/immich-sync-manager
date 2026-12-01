@@ -32,6 +32,13 @@ scan completions, plus warnings and failures from workers, operations and peer t
 include operation, library or transfer IDs where available so they can be matched to the UI.
 ANSI terminal color sequences are disabled so exported logs remain readable.
 
+Conflict diagnostics at `info` record new conflicts, requested resolutions, and accepted peer
+resolutions with conflict, peer and share IDs, the share-relative path, version vectors, and
+the incoming event sequence when available. Failed managed resolutions warn before reopening
+review and include the operation ID and failure. At `debug`, rejected resolution announcements
+include local, recorded remote and incoming versions and whether content matched. Match these
+IDs across both instances' logs to distinguish a new edit from a deferred or failed choice.
+
 For more detail, set this in the service's Compose `environment` section and recreate it:
 
 ```yaml

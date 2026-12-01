@@ -38,6 +38,10 @@ changes, coalescing bursts over 250 ms. It never includes paths, identifiers, tr
 remote status mirrored for the UI. Idle connections receive a comment keepalive every 15 seconds.
 
 `event: catch_up` (also `{}`) means the subscriber lagged behind the bounded notification buffer.
+`event: changed` with `data: {"replication":true}` announces a committed conflict outcome. It refreshes
+peer snapshots and wakes replication immediately instead of waiting for the next poll. Ordinary
+progress hints do not wake replication, avoiding notification feedback loops. Reconnecting peers
+still catch up from durable events; older peers use their normal polling interval.
 These are invalidation hints, not a durable event log: fetch authoritative sync/recovery state
 after connecting, reconnecting, or receiving either hint; use `/events` for replication cursors.
 Peer removal and committed peer/share configuration changes close existing streams immediately.
@@ -311,6 +315,13 @@ Resolutions:
 | **Keep the peer** | Downloads the peer's version (the local one goes to the ISM trash), or trashes the local copy if the peer deleted it. For file and folder moves, rebuilds the verified peer destination, including nested files and empty folders; displaced local sources and destinations go to ISM trash. |
 | **Keep both** | Renames the local file to a `… (conflict …)` copy, then downloads the peer's version under the original name. Both instances end up with both files. For file and folder moves, keeps the local source, preserves an occupied destination under a conflict-copy name, and fetches the peer's destination. All retained copies are announced to the peer. |
 | **Skip** | Refused while an executable recovery or version choice remains available. |
+
+File decisions, including deletions, settle the matching conflict on the other instance once
+their effect is verified. Already-identical files merge their version histories and clear stale
+conflicts without replacing content; a genuinely newer, differing local edit still requires review.
+Keep both also works for independently synchronized sidecars such as `.xmp` files.
+Decision notifications do not bypass transfer hours: management changes apply promptly, but any
+required file download still waits for allowed hours or an explicit override.
 
 Keeping the peer or both runs as a managed operation (and transfer). The conflict stays
 `resolving` until it finishes, and the outcome is announced to the peer. Move choices persist

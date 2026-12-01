@@ -71,6 +71,96 @@ async fn ready(a: &Instance, peer: &net::Peer) -> bool {
             })
 }
 
+#[tokio::test]
+async fn resolution_hint_wakes_replication_but_progress_does_not() {
+    let (a, b, peer) = fixture(0).await;
+    wait("connected", || ready(&a, &peer)).await;
+    // Discard setup notifications; no replication or transfer worker consumes this Notify.
+    while tokio::time::timeout(
+        Duration::from_millis(50),
+        a.state.replication_wake.notified(),
+    )
+    .await
+    .is_ok()
+    {}
+    b.state.emit(crate::state::ServerEvent::SyncChanged);
+    wait("progress notification processed", || async {
+        a.state
+            .peer_streams
+            .pending_hints(&peer.id, Snapshot::Recovery)
+            .is_some_and(|n| n > 0)
+    })
+    .await;
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(100),
+            a.state.replication_wake.notified()
+        )
+        .await
+        .is_err(),
+        "progress must not create a replication feedback loop"
+    );
+    b.state.announce_replication();
+    tokio::time::timeout(Duration::from_secs(3), a.state.replication_wake.notified())
+        .await
+        .expect("a committed resolution wakes peer replication without waiting for its poll");
+}
+
+#[tokio::test]
+async fn resolution_applies_over_http_without_waiting_for_replication_poll() {
+    let (mut a, b, peer) = fixture(0).await;
+    wait("connected", || ready(&a, &peer)).await;
+    write_old(&a.shared.join("choice.xmp"), b"alpha metadata");
+    write_old(&b.shared.join("choice.xmp"), b"beta metadata");
+    scan(&a).await;
+    scan(&b).await;
+    for me in [&a, &b] {
+        let peer = net::peers(&me.state).await.unwrap().remove(0);
+        let _ = crate::peers::pull(&me.state, &peer).await;
+        assert_eq!(
+            admin::list_conflicts(&me.state, false).await.unwrap().len(),
+            1
+        );
+    }
+    a.tasks
+        .push(tokio::spawn(crate::ops::exec::run(a.state.clone())));
+    a.tasks
+        .push(tokio::spawn(crate::peers::transfer::run(a.state.clone())));
+    let before = count(&b, "/api/peer/v1/events");
+    a.tasks
+        .push(tokio::spawn(crate::peers::replicate_with_interval(
+            a.state.clone(),
+            Duration::from_secs(3600),
+        )));
+    wait("initial replication poll", || async {
+        count(&b, "/api/peer/v1/events") > before
+    })
+    .await;
+    let conflict = admin::list_conflicts(&b.state, false)
+        .await
+        .unwrap()
+        .remove(0);
+    admin::resolve(
+        &b.state,
+        "test",
+        &conflict.id,
+        ConflictResolution::KeepLocal,
+    )
+    .await
+    .unwrap();
+    wait(
+        "chosen content and resolution applied without polling",
+        || async {
+            std::fs::read(a.shared.join("choice.xmp")).is_ok_and(|bytes| bytes == b"beta metadata")
+                && admin::list_conflicts(&a.state, false)
+                    .await
+                    .unwrap()
+                    .is_empty()
+        },
+    )
+    .await;
+}
+
 async fn age_snapshots(a: &Instance) {
     for table in ["peer_sync_state", "peer_recovery_state"] {
         sqlx::query(sqlx::AssertSqlSafe(format!(

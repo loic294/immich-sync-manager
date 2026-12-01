@@ -1843,6 +1843,7 @@ async fn finish_choice(state: &AppState, id: &str, raw: &str) -> AppResult<()> {
         .await?;
     }
     tx.commit().await?;
+    state.announce_replication();
     state.emit(ServerEvent::ConflictsChanged);
     state.emit(ServerEvent::SyncChanged);
     Ok(())

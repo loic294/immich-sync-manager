@@ -51,12 +51,17 @@ pub(super) async fn notifications(
         return Err(AppError::unauthorized("peer configuration changed"));
     }
     let events = stream::unfold(subscription, |mut sub| async move {
+        let mut replication = false;
         let (mut catch_up, mut changed, heartbeat) = tokio::select! {
             biased;
             _ = sub.configuration.changed() => return None,
             event = sub.changes.recv() => match event {
                 Ok(PeerEvent::Changed) => (false, true, false),
                 Ok(PeerEvent::Attention) => (false, false, false),
+                Ok(PeerEvent::Replication) => {
+                    replication = true;
+                    (false, true, false)
+                }
                 Err(broadcast::error::RecvError::Lagged(_)) => (true, true, false),
                 Err(broadcast::error::RecvError::Closed) => return None,
             },
@@ -73,6 +78,10 @@ pub(super) async fn notifications(
                 match sub.changes.try_recv() {
                     Ok(PeerEvent::Changed) => changed = true,
                     Ok(PeerEvent::Attention) => {}
+                    Ok(PeerEvent::Replication) => {
+                        replication = true;
+                        changed = true;
+                    }
                     Err(broadcast::error::TryRecvError::Lagged(_)) => catch_up = true,
                     Err(broadcast::error::TryRecvError::Empty) => break,
                     Err(broadcast::error::TryRecvError::Closed) => return None,
@@ -102,7 +111,11 @@ pub(super) async fn notifications(
                 } else {
                     "attention_changed"
                 })
-                .data("{}")
+                .data(if replication {
+                    "{\"replication\":true}"
+                } else {
+                    "{}"
+                })
         };
         Some((Ok(event), sub))
     });

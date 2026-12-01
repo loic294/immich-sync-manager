@@ -1507,9 +1507,18 @@ pub async fn conflict(state: &AppState, c: ConflictInput<'_>) -> AppResult<()> {
     .bind(c.rel)
     .fetch_optional(&state.db)
     .await?;
+    let is_new = existing.is_none();
     let id = existing.unwrap_or_else(|| crate::crypto::new_id("cf"));
     let mut conn = state.db.acquire().await?;
     write_conflict_in(&mut conn, &id, &c, &local).await?;
+    if is_new {
+        tracing::info!(
+            conflict = %id, peer = %c.peer_id, share = %c.share.id,
+            path = %crate::error::redact(c.rel), kind = %c.kind,
+            remote_version = ?c.remote_vv,
+            "created sync conflict"
+        );
+    }
     state.emit(ServerEvent::ConflictsChanged);
     Ok(())
 }
@@ -2627,6 +2636,9 @@ async fn finish_pending(state: &AppState, operation_id: &str) -> AppResult<bool>
                     .execute(&mut *tx)
                     .await?;
                 tx.commit().await?;
+                if conflict_id.is_some() && !move_choice {
+                    state.announce_replication();
+                }
                 if !unchanged {
                     let location = share.location(&to)?;
                     rescan_shares_soon(state, std::slice::from_ref(share), &[&location]);
@@ -2641,6 +2653,11 @@ async fn finish_pending(state: &AppState, operation_id: &str) -> AppResult<bool>
                     continue;
                 }
                 // The resolution did not apply: the conflict needs another decision.
+                tracing::warn!(
+                    conflict = ?conflict_id, operation = %operation_id,
+                    code = ?code, error = ?message.as_deref().map(crate::error::redact),
+                    "conflict resolution failed; reopening for review"
+                );
                 sqlx::query(
                     "UPDATE conflicts SET status = 'open', resolution = NULL,
                      detail = detail || ' (resolution failed: ' || $1 || ')'
@@ -2689,6 +2706,7 @@ async fn settle_conflict(
     )
     .await?;
     tx.commit().await?;
+    state.announce_replication();
     state.emit(ServerEvent::SyncChanged);
     state.emit(ServerEvent::ConflictsChanged);
     Ok(())
@@ -2859,10 +2877,15 @@ pub(crate) async fn supervise(
 /// Polls each peer independently so a slow connection does not delay the others.
 async fn replicate(state: AppState) {
     let tick = std::time::Duration::from_secs(state.config.tick_secs.max(1));
+    replicate_with_interval(state, tick).await;
+}
+
+async fn replicate_with_interval(state: AppState, tick: std::time::Duration) {
     // Spawned workers keep progressing during peer-list queries; dropping the set aborts them.
     let mut active = tokio::task::JoinSet::new();
     let mut running = HashMap::new();
     let mut next_poll = HashMap::new();
+    let mut repoll = HashSet::new();
     loop {
         let peers = match net::peers(&state).await {
             Ok(peers) => peers,
@@ -2873,6 +2896,7 @@ async fn replicate(state: AppState) {
         };
         let current: HashSet<_> = peers.iter().map(|peer| peer.id.clone()).collect();
         next_poll.retain(|id, _| current.contains(id));
+        repoll.retain(|id| current.contains(id));
         let now = std::time::Instant::now();
         for peer in peers {
             if !running.contains_key(&peer.id)
@@ -2898,11 +2922,17 @@ async fn replicate(state: AppState) {
                 };
                 if let Some(id) = id {
                     running.remove(&id);
-                    next_poll.insert(id, std::time::Instant::now() + tick);
+                    if !repoll.remove(&id) {
+                        next_poll.insert(id, std::time::Instant::now() + tick);
+                    }
                 }
             }
             () = tokio::time::sleep(tick) => {}
             () = state.sync_wake.notified() => { next_poll.clear(); }
+            () = state.replication_wake.notified() => {
+                next_poll.clear();
+                repoll.extend(running.keys().cloned());
+            }
         }
     }
 }
