@@ -11,7 +11,7 @@ import '@/components/ism-icon';
 import '@/components/ism-pagination';
 
 type Filter = 'attention' | 'running' | 'waiting' | 'all';
-const SETTLE_MS = 1500;
+const SETTLE_MS = 15_000;
 const RESTARTED =
   'ISM restarted before this run reported an outcome; queued work is recovered separately';
 const FILTERS: readonly [Filter, string][] = [
@@ -306,7 +306,10 @@ export class IsmBackgroundActivity extends IsmPage {
   declare current: BackgroundActivity[];
   private timer: number | undefined;
   private settleTimer: number | undefined;
-  private transitions = new Map<string, number>();
+  private transitions = new Map<
+    string,
+    { status: BackgroundActivity['status'] | undefined; deadline: number }
+  >();
 
   constructor() {
     super();
@@ -333,9 +336,11 @@ export class IsmBackgroundActivity extends IsmPage {
   protected override async load() {
     const { limit, offset } = this;
     const snapshot = await this.data.backgroundActivity(limit, offset);
-    if (limit !== this.limit || offset !== this.offset) return;
+    if (!this.isConnected || limit !== this.limit || offset !== this.offset) return;
+    const initial = !this.snapshot;
     this.snapshot = snapshot;
-    this.reconcileCurrent();
+    if (initial) this.current = snapshot.current;
+    else this.reconcileCurrent();
     if (!this.filter) this.filter = this.activeFilter(snapshot.current);
     if (offset > 0 && offset >= snapshot.total) {
       this.offset = Math.max(0, Math.ceil(snapshot.total / limit) - 1) * limit;
@@ -350,25 +355,34 @@ export class IsmBackgroundActivity extends IsmPage {
     const incomingKey = rowKeys(tasks);
     const previousKey = rowKeys(this.current);
     const incoming = new Map(tasks.map((task) => [incomingKey(task), task]));
+    const previous = new Map(this.current.map((task) => [previousKey(task), task]));
+    const current: BackgroundActivity[] = [];
     let next = Infinity;
-    for (const previous of this.current) {
-      const key = previousKey(previous);
+    for (const key of new Set([
+      ...previous.keys(),
+      ...incoming.keys(),
+      ...this.transitions.keys(),
+    ])) {
       const task = incoming.get(key);
-      if (
-        previous.status === 'running' &&
-        (!task || task.status === 'waiting' || task.status === 'completed')
-      ) {
-        const deadline = this.transitions.get(key) ?? now + SETTLE_MS;
-        if (now < deadline) {
-          this.transitions.set(key, deadline);
-          incoming.set(key, previous);
-          next = Math.min(next, deadline);
-          continue;
-        }
+      const visible = previous.get(key);
+      if (Boolean(task) === Boolean(visible)) {
+        this.transitions.delete(key);
+        if (task) current.push(task);
+        continue;
       }
-      this.transitions.delete(key);
+      const pending = this.transitions.get(key);
+      const status = task?.status;
+      const deadline = pending && pending.status === status ? pending.deadline : now + SETTLE_MS;
+      if (now >= deadline) {
+        this.transitions.delete(key);
+        if (task) current.push(task);
+      } else {
+        this.transitions.set(key, { status, deadline });
+        if (visible) current.push(visible);
+        next = Math.min(next, deadline);
+      }
     }
-    this.current = [...incoming.values()];
+    this.current = current;
     if (Number.isFinite(next))
       this.settleTimer = window.setTimeout(() => this.reconcileCurrent(), next - now);
   }

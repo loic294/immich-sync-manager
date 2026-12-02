@@ -91,7 +91,7 @@ describe('background activity', () => {
     await vi.waitFor(() => expect(page.textContent).toContain('41 files discovered'));
     vi.useFakeTimers();
     live.push('/operations/background', snapshot([{ ...task, status: 'waiting' }]));
-    await vi.advanceTimersByTimeAsync(1500);
+    await vi.advanceTimersByTimeAsync(0);
     await vi.waitFor(() =>
       expect(page.querySelector('#activity-tab-waiting .badge')?.textContent).toBe('1'),
     );
@@ -105,6 +105,7 @@ describe('background activity', () => {
     const details = page.querySelector<HTMLDetailsElement>('#activity-panel li > details');
     if (!details) throw new Error('Missing activity row');
     details.open = true;
+    vi.useFakeTimers();
     live.push(
       '/operations/background',
       snapshot([
@@ -112,6 +113,7 @@ describe('background activity', () => {
         task,
       ]),
     );
+    await vi.advanceTimersByTimeAsync(15_000);
     await vi.waitFor(() =>
       expect(page.querySelectorAll('#activity-panel li > details')).toHaveLength(2),
     );
@@ -119,7 +121,7 @@ describe('background activity', () => {
     expect(details.open).toBe(true);
   });
 
-  it('holds running work between steps, but settles to waiting and reports failures immediately', async () => {
+  it('retains rows through brief absences while updating their status immediately', async () => {
     vi.spyOn(api, 'get').mockResolvedValue(snapshot());
     const page = await mount('ism-background-activity');
     await vi.waitFor(() => expect(page.textContent).toContain('41 files discovered'));
@@ -131,10 +133,7 @@ describe('background activity', () => {
     await vi.advanceTimersByTimeAsync(500);
     expect(page.textContent).toContain('42 files discovered');
     live.push('/operations/background', snapshot([{ ...task, status: 'waiting' }]));
-    await vi.advanceTimersByTimeAsync(1000);
-    expect(page.querySelector('#activity-tab-running .badge')?.textContent).toBe('1');
-    live.push('/operations/background', snapshot([{ ...task, status: 'waiting' }]));
-    await vi.advanceTimersByTimeAsync(500);
+    await vi.advanceTimersByTimeAsync(0);
     expect(page.querySelector('#activity-tab-running .badge')?.textContent).toBe('0');
     expect(page.querySelector('#activity-tab-waiting .badge')?.textContent).toBe('1');
     live.push('/operations/background', snapshot([task]));
@@ -143,6 +142,85 @@ describe('background activity', () => {
     await vi.advanceTimersByTimeAsync(0);
     expect(page.querySelector('#activity-tab-attention .badge')?.textContent).toBe('1');
     expect(page.querySelector('#activity-tab-running .badge')?.textContent).toBe('0');
+  });
+
+  it('adds tasks only after 15 seconds of stable status, without delaying progress', async () => {
+    vi.spyOn(api, 'get').mockResolvedValue(snapshot([]));
+    const page = await mount('ism-background-activity');
+    await vi.waitFor(() => expect(page.loading).toBe(false));
+    vi.useFakeTimers();
+    live.push('/operations/background', snapshot());
+    await vi.advanceTimersByTimeAsync(14_999);
+    expect(page.current).toEqual([]);
+    live.push('/operations/background', snapshot([{ ...task, done: 42, phase: 'Checking files' }]));
+    await vi.advanceTimersByTimeAsync(1);
+    expect(page.current).toMatchObject([{ done: 42, phase: 'Checking files' }]);
+    live.push('/operations/background', snapshot([{ ...task, status: 'failed', done: 43 }]));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(page.current).toMatchObject([{ status: 'failed', done: 43 }]);
+  });
+
+  it('restarts pending additions on status changes and cancels short-lived tasks', async () => {
+    vi.spyOn(api, 'get').mockResolvedValue(snapshot([]));
+    const page = await mount('ism-background-activity');
+    await vi.waitFor(() => expect(page.loading).toBe(false));
+    vi.useFakeTimers();
+    live.push('/operations/background', snapshot());
+    await vi.advanceTimersByTimeAsync(10_000);
+    live.push('/operations/background', snapshot([{ ...task, status: 'waiting' }]));
+    await vi.advanceTimersByTimeAsync(14_999);
+    expect(page.current).toEqual([]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(page.current).toMatchObject([{ status: 'waiting' }]);
+    const brief = { ...task, task_key: 'brief', id: 'brief' };
+    live.push('/operations/background', snapshot([task, brief]));
+    await vi.advanceTimersByTimeAsync(10_000);
+    live.push('/operations/background', snapshot([task]));
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(page.current).toHaveLength(1);
+  });
+
+  it.each(['running', 'waiting', 'failed', 'blocked', 'interrupted', 'completed'] as const)(
+    'removes %s rows only after 15 seconds of continuous absence',
+    async (status) => {
+      vi.spyOn(api, 'get').mockResolvedValue(snapshot([{ ...task, status }]));
+      const page = await mount('ism-background-activity');
+      await vi.waitFor(() => expect(page.current).toHaveLength(1));
+      vi.useFakeTimers();
+      live.push('/operations/background', snapshot([]));
+      await vi.advanceTimersByTimeAsync(14_999);
+      expect(page.current).toHaveLength(1);
+      live.push('/operations/background', snapshot([{ ...task, status }]));
+      await vi.advanceTimersByTimeAsync(1);
+      live.push('/operations/background', snapshot([]));
+      await vi.advanceTimersByTimeAsync(14_999);
+      expect(page.current).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(page.current).toEqual([]);
+    },
+  );
+
+  it('settles each row independently and cancels pending changes when disconnected', async () => {
+    vi.spyOn(api, 'get').mockResolvedValue(snapshot());
+    const page = await mount('ism-background-activity');
+    await vi.waitFor(() => expect(page.current).toHaveLength(1));
+    vi.useFakeTimers();
+    const added = { ...task, task_key: 'another-task', id: 'another-task' };
+    live.push('/operations/background', snapshot([]));
+    await vi.advanceTimersByTimeAsync(5000);
+    live.push('/operations/background', snapshot([added]));
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(page.current).toEqual([]);
+    await vi.advanceTimersByTimeAsync(4999);
+    expect(page.current).toEqual([]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(page.current).toMatchObject([{ id: 'another-task' }]);
+    live.push('/operations/background', snapshot([]));
+    await vi.advanceTimersByTimeAsync(0);
+    page.remove();
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(page.current).toMatchObject([{ id: 'another-task' }]);
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it.each(['running', 'waiting'] as const)(

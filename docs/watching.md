@@ -11,6 +11,13 @@ enumeration, checksum verification, and reconciliation progress. It also shows p
 file-settling delays, and library batches waiting for maintenance or Immich queue completion.
 An unknown scan total stays unknown until enumeration provides one.
 
+After the initial Background activity snapshot, a new task must keep the same sync status for
+**15 seconds** before its row appears. A row is removed only after the task has remained absent for
+15 seconds; reappearing cancels removal. Status, progress and details of visible tasks update
+immediately. Progress updates do not restart an addition's timer, but a status change does.
+This only stabilizes the current Background activity table, not managed operations or recent-run
+history, and does not delay the work itself.
+
 Folder availability reporting retains the last verified marker result for up to 30 seconds if a
 new check is slow or all check workers are busy. Concurrent requests share an in-flight check;
 finishing after the reporting deadline still updates its result. A missing or invalid marker must
