@@ -179,6 +179,13 @@ impl Reporter {
 
     pub fn progress(&self, done: u64, total: Option<u64>, unit: &str) {
         self.update(|a| {
+            if a.status == BackgroundStatus::Waiting
+                && done > 0
+                && (done > a.done || unit != a.unit)
+            {
+                a.status = BackgroundStatus::Running;
+                a.phase = "Processing items".into();
+            }
             a.done = done;
             a.total = total;
             a.unit = unit.into();
@@ -400,7 +407,7 @@ async fn flush(state: &AppState) -> AppResult<()> {
                 error.message()
             );
             *lock(&state.activity.1) = Some(
-                "Background activity persistence failed; unsaved evidence is only in memory and will be retried."
+                "Background activity reporting could not be saved; ISM will retry. Work recovery uses its separate durable queues."
                     .into(),
             );
             state.emit(ServerEvent::ActivityChanged);
@@ -488,12 +495,6 @@ pub async fn page(state: &AppState, limit: i64, offset: i64) -> AppResult<Backgr
     let mut warnings: Vec<_> = lock(&state.activity.1).iter().cloned().collect();
     {
         let registry = lock(&state.activity.0);
-        if registry.values().any(|p| p.revision != p.saved_revision) {
-            warnings.push(
-                "Some background activity updates are not yet persisted; in-memory evidence can be lost if ISM stops."
-                    .into(),
-            );
-        }
         for pending in registry.values() {
             if state
                 .worker_evidence
@@ -548,7 +549,12 @@ pub async fn page(state: &AppState, limit: i64, offset: i64) -> AppResult<Backgr
         })
         .map(|a| a.task_key.clone())
         .collect();
-    current.retain(|a| a.status != BackgroundStatus::Completed || !keys.contains(&a.task_key));
+    current.retain(|a| {
+        matches!(
+            a.status,
+            BackgroundStatus::Running | BackgroundStatus::Waiting
+        ) || !keys.contains(&a.task_key)
+    });
     current.extend(blockers.into_iter().filter(|a| !keys.contains(&a.task_key)));
     group_conflict_runs(state, &mut current).await?;
     group_transfer_batches(state, &mut current).await?;
@@ -999,6 +1005,33 @@ mod tests {
             rows.iter()
                 .any(|row| row.status == BackgroundStatus::Blocked)
         );
+    }
+
+    #[tokio::test]
+    async fn advancing_progress_is_running_but_unchanged_progress_does_not_clear_a_wait() {
+        let (_dir, state) = harness().await;
+        let task = Task::start(
+            &state,
+            "progress",
+            "Peer event processing",
+            "Example peer",
+            None,
+        )
+        .await
+        .unwrap();
+        task.progress(1, Some(10), "events checked");
+        task.waiting("Waiting for the replication-operation lock");
+        task.progress(1, Some(10), "events checked");
+        assert_eq!(
+            page(&state, 25, 0).await.unwrap().current[0].status,
+            BackgroundStatus::Waiting
+        );
+        task.progress(2, Some(10), "events checked");
+        let snapshot = page(&state, 25, 0).await.unwrap();
+        assert_eq!(snapshot.current[0].status, BackgroundStatus::Running);
+        assert_eq!(snapshot.current[0].done, 2);
+        assert!(snapshot.warnings.is_empty());
+        task.finish(&Ok(())).await.unwrap();
     }
 
     #[tokio::test]
@@ -1807,7 +1840,7 @@ mod tests {
         let snapshot = page(&state, 25, 0).await.unwrap();
         assert_eq!(snapshot.current[0].status, BackgroundStatus::Failed);
         assert_eq!(snapshot.current[0].done, 3);
-        assert!(!snapshot.warnings.is_empty());
+        assert!(snapshot.warnings.is_empty());
         let reporter = reporter.unwrap();
         reporter.phase("Late callback");
         reporter.progress(0, None, "files");
@@ -2513,7 +2546,13 @@ mod tests {
         let retry = Task::start(&state, "peer:example", "Peer poll", "Peer example", None)
             .await
             .unwrap();
-        assert_eq!(page(&state, 25, 0).await.unwrap().current.len(), 2);
+        let retrying = page(&state, 25, 0).await.unwrap();
+        assert_eq!(retrying.current.len(), 1);
+        assert_eq!(retrying.current[0].status, BackgroundStatus::Running);
+        let unresolved: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM background_activity WHERE task_key='peer:example' AND status='failed' AND NOT resolved",
+        ).fetch_one(&state.db).await.unwrap();
+        assert_eq!(unresolved, 1);
         retry.finish(&Ok(())).await.unwrap();
         flush(&state).await.unwrap();
         let p = page(&state, 25, 0).await.unwrap();

@@ -3,7 +3,7 @@ import { api } from '@/api/client';
 import { events } from '@/api/events';
 import type { BackgroundActivity } from '@/api/generated/BackgroundActivity';
 import type { BackgroundActivityPage } from '@/api/generated/BackgroundActivityPage';
-import { mount } from '@/test/helpers';
+import { mount as mountElement } from '@/test/helpers';
 import { mockLiveSnapshots } from '@/test/live';
 import '@/components/ism-background-activity';
 
@@ -37,6 +37,28 @@ describe('background activity', () => {
   beforeEach(() => {
     live = mockLiveSnapshots();
   });
+  async function mount(tag: 'ism-background-activity') {
+    const page = await mountElement(tag);
+    await vi.waitFor(() => expect(page.loading).toBe(false));
+    const initial = page.snapshot;
+    if (
+      initial?.current.some((row) => ['blocked', 'failed', 'interrupted'].includes(row.status)) ||
+      initial?.warnings.length
+    ) {
+      const fake = vi.isFakeTimers();
+      if (!fake) vi.useFakeTimers();
+      live.push('/operations/background', initial);
+      await vi.advanceTimersByTimeAsync(0);
+      live.push('/operations/background', initial);
+      await vi.advanceTimersByTimeAsync(15_000);
+      if (page.current.some((row) => ['blocked', 'failed', 'interrupted'].includes(row.status))) {
+        page.filter = 'attention';
+        await page.updateComplete;
+      }
+      if (!fake) vi.useRealTimers();
+    }
+    return page;
+  }
   afterEach(() => {
     vi.restoreAllMocks();
     vi.useRealTimers();
@@ -164,6 +186,8 @@ describe('background activity', () => {
       '/operations/background',
       snapshot([{ ...task, status: 'waiting', phase: 'Waiting for the peer to come online' }]),
     );
+    vi.useFakeTimers();
+    await vi.advanceTimersByTimeAsync(15_000);
     await vi.waitFor(() =>
       expect(page.querySelector('#activity-panel summary .badge')?.textContent).toBe(
         'Instance offline',
@@ -197,11 +221,85 @@ describe('background activity', () => {
     await vi.waitFor(() => expect(page.textContent).toContain('41 files discovered'));
     vi.useFakeTimers();
     live.push('/operations/background', snapshot([{ ...task, status: 'waiting' }]));
-    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(15_000);
     await vi.waitFor(() =>
       expect(page.querySelector('#activity-tab-waiting .badge')?.textContent).toBe('1'),
     );
     expect(page.querySelector('[aria-selected=true]')?.textContent).toContain('Running');
+  });
+
+  it('keeps a running task in one tab until a wait persists for 15 seconds', async () => {
+    vi.spyOn(api, 'get').mockResolvedValue(snapshot());
+    const page = await mount('ism-background-activity');
+    await vi.waitFor(() => expect(page.current).toHaveLength(1));
+    vi.useFakeTimers();
+    live.push('/operations/background', snapshot([{ ...task, status: 'waiting' }]));
+    await vi.advanceTimersByTimeAsync(14_999);
+    expect(page.current).toMatchObject([{ status: 'running' }]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(page.current).toMatchObject([{ status: 'waiting' }]);
+    expect(page.querySelector('#activity-tab-running .badge')?.textContent).toBe('0');
+    expect(page.querySelector('#activity-tab-waiting .badge')?.textContent).toBe('1');
+  });
+
+  it('replaces an old failed attempt with the current run of the same task', async () => {
+    vi.spyOn(api, 'get').mockResolvedValue(
+      snapshot([{ ...task, id: 'old-attempt', status: 'failed' }, task]),
+    );
+    const page = await mount('ism-background-activity');
+    await vi.waitFor(() => expect(page.loading).toBe(false));
+    expect(page.current).toMatchObject([{ id: task.id, status: 'running' }]);
+    expect(page.current).toHaveLength(1);
+  });
+
+  it('does not call progressing work waiting while it reports more progress', async () => {
+    vi.spyOn(api, 'get').mockResolvedValue(snapshot());
+    const page = await mount('ism-background-activity');
+    vi.useFakeTimers();
+    live.push('/operations/background', snapshot([{ ...task, status: 'waiting' }]));
+    await vi.advanceTimersByTimeAsync(10_000);
+    live.push('/operations/background', snapshot([{ ...task, status: 'waiting', done: 42 }]));
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(page.current).toMatchObject([{ status: 'running', done: 42 }]);
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(page.current).toMatchObject([{ status: 'waiting', done: 42 }]);
+  });
+
+  it('appends new tasks without sorting existing rows by changing timestamps', async () => {
+    vi.spyOn(api, 'get').mockResolvedValue(snapshot());
+    const page = await mount('ism-background-activity');
+    await vi.waitFor(() => expect(page.current).toHaveLength(1));
+    vi.useFakeTimers();
+    live.push(
+      '/operations/background',
+      snapshot([
+        { ...task, id: 'new', task_key: 'new', resource: 'New task', started_at: '2025-01-01' },
+        task,
+      ]),
+    );
+    await vi.advanceTimersByTimeAsync(15_000);
+    const summaries = page.querySelectorAll('#activity-panel summary');
+    expect(summaries[0]?.textContent).toContain('Archive');
+    expect(summaries[1]?.textContent).toContain('New task');
+  });
+
+  it('shows warnings only after three observations and 15 seconds, cancelling transients', async () => {
+    const data = snapshot();
+    data.warnings = ['Status unavailable'];
+    vi.spyOn(api, 'get').mockResolvedValue(data);
+    const page = await mountElement('ism-background-activity');
+    await vi.waitFor(() => expect(page.loading).toBe(false));
+    expect(page.textContent).not.toContain('Status unavailable');
+    vi.useFakeTimers();
+    live.push('/operations/background', data);
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(page.textContent).not.toContain('Status unavailable');
+    live.push('/operations/background', data);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(page.textContent).toContain('Status unavailable');
+    live.push('/operations/background', snapshot());
+    await vi.advanceTimersByTimeAsync(0);
+    expect(page.textContent).not.toContain('Status unavailable');
   });
 
   it('preserves an expanded task when a different task is inserted before it', async () => {
@@ -223,11 +321,11 @@ describe('background activity', () => {
     await vi.waitFor(() =>
       expect(page.querySelectorAll('#activity-panel li > details')).toHaveLength(2),
     );
-    expect(page.querySelectorAll('#activity-panel li > details')[1]).toBe(details);
+    expect(page.querySelectorAll('#activity-panel li > details')[0]).toBe(details);
     expect(details.open).toBe(true);
   });
 
-  it('retains rows through brief absences while updating their status immediately', async () => {
+  it('retains rows and their settled status through brief absences and failures', async () => {
     vi.spyOn(api, 'get').mockResolvedValue(snapshot());
     const page = await mount('ism-background-activity');
     await vi.waitFor(() => expect(page.textContent).toContain('41 files discovered'));
@@ -240,14 +338,14 @@ describe('background activity', () => {
     expect(page.textContent).toContain('42 files discovered');
     live.push('/operations/background', snapshot([{ ...task, status: 'waiting' }]));
     await vi.advanceTimersByTimeAsync(0);
-    expect(page.querySelector('#activity-tab-running .badge')?.textContent).toBe('0');
-    expect(page.querySelector('#activity-tab-waiting .badge')?.textContent).toBe('1');
+    expect(page.querySelector('#activity-tab-running .badge')?.textContent).toBe('1');
+    expect(page.querySelector('#activity-tab-waiting .badge')?.textContent).toBe('0');
     live.push('/operations/background', snapshot([task]));
     await vi.advanceTimersByTimeAsync(0);
     live.push('/operations/background', snapshot([{ ...task, status: 'failed' }]));
     await vi.advanceTimersByTimeAsync(0);
-    expect(page.querySelector('#activity-tab-attention .badge')?.textContent).toBe('1');
-    expect(page.querySelector('#activity-tab-running .badge')?.textContent).toBe('0');
+    expect(page.querySelector('#activity-tab-attention .badge')?.textContent).toBe('0');
+    expect(page.querySelector('#activity-tab-running .badge')?.textContent).toBe('1');
   });
 
   it('adds tasks only after 15 seconds of stable status, without delaying progress', async () => {
@@ -263,7 +361,7 @@ describe('background activity', () => {
     expect(page.current).toMatchObject([{ done: 42, phase: 'Checking files' }]);
     live.push('/operations/background', snapshot([{ ...task, status: 'failed', done: 43 }]));
     await vi.advanceTimersByTimeAsync(0);
-    expect(page.current).toMatchObject([{ status: 'failed', done: 43 }]);
+    expect(page.current).toMatchObject([{ status: 'running', done: 43 }]);
   });
 
   it('restarts pending additions on status changes and cancels short-lived tasks', async () => {
@@ -403,6 +501,7 @@ describe('background activity', () => {
         {
           ...task,
           id: 'state:outgoing:peer:share:failed',
+          task_key: 'outgoing:peer:share:failed',
           title: 'Outgoing peer synchronization',
           resource: 'Peer B / Archive',
           status: 'blocked',
@@ -504,6 +603,7 @@ describe('background activity', () => {
       {
         ...task,
         id: 'state:queue',
+        task_key: 'queue',
         title: 'Peer file transfer queue',
         status: 'waiting',
         phase: 'Peer bookkeeping waits for active managed operations',
@@ -511,6 +611,7 @@ describe('background activity', () => {
       {
         ...task,
         id: 'state:inbox',
+        task_key: 'inbox',
         title: 'Peer event application',
         status: 'waiting',
         phase: 'Received changes await dependency verification and application',
@@ -518,6 +619,7 @@ describe('background activity', () => {
       {
         ...task,
         id: 'state:comparison',
+        task_key: 'comparison',
         title: 'Conflict evidence preparation',
         status: 'waiting',
         phase: 'The saved comparison state or worker could not be verified',
@@ -525,6 +627,7 @@ describe('background activity', () => {
       {
         ...task,
         id: 'state:slots',
+        task_key: 'slots',
         title: 'Peer file transfer queue',
         status: 'waiting',
         phase: 'ISM records 2 running transfers (limit 2); queue readiness is not fully known',
@@ -573,6 +676,7 @@ describe('background activity', () => {
         {
           ...task,
           id: 'state:inbox:peer:share',
+          task_key: 'inbox:peer:share',
           title: 'Peer event application',
           resource: 'Peer B / Archive',
           status: 'blocked',
@@ -636,6 +740,7 @@ describe('background activity', () => {
       {
         ...task,
         id: 'legacy-check',
+        task_key: 'legacy-check',
         title: 'Prepare Immich write barrier',
         phase: 'Verifying checksum for trip/photo.example.jpg',
         unit: 'bytes hashed',
@@ -690,6 +795,7 @@ describe('background activity', () => {
         {
           ...task,
           id: 'restarted',
+          task_key: 'transfer:restarted',
           title: 'Peer file transfer',
           status: 'interrupted',
           phase:
@@ -715,6 +821,7 @@ describe('background activity', () => {
         {
           ...task,
           id: 'waiting',
+          task_key: 'waiting',
           status: 'waiting',
           phase: 'Waiting for allowed file-transfer hours',
           next_at: '2026-01-02T00:00:00Z',
@@ -723,6 +830,7 @@ describe('background activity', () => {
         {
           ...task,
           id: 'failed',
+          task_key: 'failed',
           status: 'failed',
           phase: 'Needs attention',
           error: 'Unverified file changes',
@@ -753,7 +861,12 @@ describe('background activity', () => {
     await vi.waitFor(() => expect(page.textContent).toContain('Enumerating files'));
     await page.reload();
     get.mockRejectedValue(new Error('connection lost'));
+    vi.useFakeTimers();
     await page.reload();
+    expect(page.textContent).not.toContain("Couldn't refresh");
+    await page.reload();
+    await page.reload();
+    await vi.advanceTimersByTimeAsync(15_000);
     await page.updateComplete;
     expect(page.textContent).toContain("Couldn't refresh");
     expect(page.textContent).toContain('Showing what was known');

@@ -5,6 +5,7 @@ import type { AttentionCode } from '@/api/generated/AttentionCode';
 import type { AttentionOwner } from '@/api/generated/AttentionOwner';
 import type { AttentionSnapshot } from '@/api/generated/AttentionSnapshot';
 import { LiveScope } from '@/api/live';
+import { SettledItems, WARNING_OBSERVATIONS } from '@/util/settled-items';
 
 const DISMISSED_KEY = 'ism.dismissed-attention.v2';
 const LEGACY_DISMISSED_KEY = 'ism.dismissed-attention.v1';
@@ -37,6 +38,35 @@ const ACTIONS: Record<string, string> = {
 export const blockers = signal<AttentionItem[]>([]);
 export const notifications = signal<AttentionItem[]>([]);
 export const attentionError = signal(false);
+export const displayedBlockers = signal<AttentionItem[]>([]);
+export const displayedAttentionError = signal(false);
+const blockerPresentation = new SettledItems<AttentionItem>(
+  (item) => item.id,
+  (item) => `${item.title}\0${item.detail}\0${item.href}\0${Boolean(item.stale)}`,
+  (items) => {
+    displayedBlockers.value = items;
+  },
+  false,
+  (item) =>
+    /(_failed|_unavailable)$/.test(item.code) ||
+    item.code === 'peer_offline' ||
+    item.code === 'worker_stalled'
+      ? WARNING_OBSERVATIONS
+      : 1,
+);
+const errorPresentation = new SettledItems<string>(
+  (error) => error,
+  (error) => error,
+  (errors) => {
+    displayedAttentionError.value = errors.length > 0;
+  },
+  true,
+);
+
+function presentAttention() {
+  blockerPresentation.observe(blockers.value);
+  errorPresentation.observe(attentionError.value ? ['unavailable'] : []);
+}
 
 type Source = { code: string; owner: string; peerId?: string | null };
 let dismissed = new Map<string, Source | null>();
@@ -157,6 +187,7 @@ async function loadAttention(epoch: number) {
     snapshot.warnings.length > 0 ||
     snapshot.completeness === 'unavailable' ||
     coverage.some((entry) => entry.completeness === 'unavailable');
+  presentAttention();
 }
 
 export function refreshAttention(pushed = false): Promise<void> {
@@ -179,6 +210,7 @@ export function refreshAttention(pushed = false): Promise<void> {
           blockers.value = blockers.value.map((entry) => ({ ...entry, stale: true }));
           notifications.value = notifications.value.map((entry) => ({ ...entry, stale: true }));
           console.error('[attention] could not refresh attention state', error);
+          presentAttention();
         }
       }
     } while (refreshAgain && epoch === generation && running);
@@ -205,6 +237,8 @@ export function startAttention(): () => void {
     blockers.value = [];
     notifications.value = [];
     attentionError.value = false;
+    blockerPresentation.clear();
+    errorPresentation.clear();
   };
 }
 

@@ -4,7 +4,7 @@ import { events } from '@/api/events';
 import type { BackgroundActivity } from '@/api/generated/BackgroundActivity';
 import type { SessionInfo } from '@/api/generated/SessionInfo';
 import type { AppRoute } from '@/app/routes';
-import { blockers } from '@/stores/attention';
+import { blockers, displayedBlockers } from '@/stores/attention';
 import { session } from '@/stores/session';
 import { mount } from '@/test/helpers';
 import '@/app/ism-app';
@@ -49,6 +49,7 @@ describe('ism-app', () => {
 
   afterEach(() => {
     vi.restoreAllMocks();
+    vi.useRealTimers();
   });
 
   it('asks for the first administrator on a new instance', async () => {
@@ -144,6 +145,7 @@ describe('ism-app', () => {
         notifiable: true,
       },
     ];
+    displayedBlockers.value = blockers.value;
     for (const path of ['/overview', '/operations', '/sync']) {
       window.history.pushState(null, '', path);
       window.dispatchEvent(new PopStateEvent('popstate'));
@@ -217,7 +219,11 @@ describe('ism-app', () => {
       throw new Error(`unexpected GET ${path}`);
     });
     window.history.replaceState(null, '', '/operations');
+    vi.useFakeTimers();
     const app = await mount('ism-app');
+    await until(() => expect(app.querySelector('ism-background-activity')?.snapshot).toBeDefined());
+    await vi.advanceTimersByTimeAsync(15_000);
+    vi.useRealTimers();
     await until(() => expect(app.querySelector('a[href="/sync?view=attention"]')).not.toBeNull());
     app.querySelector<HTMLAnchorElement>('a[href="/sync?view=attention"]')?.click();
     await until(() =>

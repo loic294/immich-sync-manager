@@ -272,10 +272,8 @@ async fn background_activity_requires_admin_and_keeps_current_work_outside_histo
     let auth = [("cookie", h.cookie.as_str())];
     let reply = send(&h.app, get(uri, &auth)).await;
     assert_eq!(reply.status, StatusCode::OK, "{}", reply.json());
-    assert_eq!(
-        reply.json()["current"][0]["phase"],
-        "Waiting for the replication-operation lock"
-    );
+    assert_eq!(reply.json()["current"][0]["phase"], "Processing items");
+    assert_eq!(reply.json()["current"][0]["status"], "running");
     assert_eq!(reply.json()["current"][0]["done"], 15);
     assert!(reply.json()["current"][0]["total"].is_null());
     assert_eq!(reply.json()["history"].as_array().unwrap().len(), 0);
@@ -296,7 +294,7 @@ async fn background_activity_requires_admin_and_keeps_current_work_outside_histo
     .await;
     assert_eq!(reply.json()["current"][0]["status"], "completed");
     assert_eq!(reply.json()["history"].as_array().unwrap().len(), 0);
-    assert!(!reply.json()["warnings"].as_array().unwrap().is_empty());
+    assert!(reply.json()["warnings"].as_array().unwrap().is_empty());
 }
 
 #[tokio::test]
