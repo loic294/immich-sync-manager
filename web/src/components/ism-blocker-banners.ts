@@ -1,18 +1,18 @@
 import { html, nothing } from 'lit';
 import { IsmElement } from '@/base/ism-element';
-import { attentionError, blockers, refreshAttention } from '@/stores/attention';
+import { displayedAttentionError, displayedBlockers, refreshAttention } from '@/stores/attention';
 import '@/components/ism-icon';
 
 export class IsmBlockerBanners extends IsmElement {
   protected override render() {
-    const groups = new Map<string, typeof blockers.value>();
-    for (const entry of blockers.value) {
+    const groups = new Map<string, typeof displayedBlockers.value>();
+    for (const entry of displayedBlockers.value) {
       const key = `${entry.href}\0${entry.title}`;
       groups.set(key, [...(groups.get(key) ?? []), entry]);
     }
     return html`
       ${
-        attentionError.value
+        displayedAttentionError.value
           ? html`<section role="alert" class="alert alert-warning alert-soft flex-wrap">
         <span>Some status information is unavailable. Check again to see what may be holding work.</span>
         <button type="button" class="btn btn-sm" @click=${() => refreshAttention()}>Retry</button>

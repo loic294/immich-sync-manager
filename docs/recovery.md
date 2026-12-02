@@ -17,6 +17,21 @@ or version decisions; related operation links open existing recovery details. In
 run records are diagnostic history, not permission to bypass a barrier or automatically retry a
 file operation.
 
+The page settles task additions, removals, and status changes for 15 seconds while keeping
+progress counters live. Warnings and transient-failure cards require at least three consecutive
+observations as well as 15 seconds; brief failures do not flash banners. Confirmed decisions
+and dependencies settle after 15 seconds without needing another failure. Current tasks keep
+their first-seen order, with new tasks appended. A retry replaces the old attempt in the
+current tabs without resolving its saved failure until a later outcome is recorded.
+
+Background run phases, counters, and outcomes are diagnostic reporting, buffered in memory
+and flushed to PostgreSQL every second without holding up workers. This normal buffer is not
+a restart-recovery warning. Actual reporting write failures are logged, retried, and shown
+if persistent. Managed operations, received peer events, transfers, and recovery requests
+use separate durable queues and journals for restart recovery; their execution does not
+depend on the reporting buffer. A periodic scan or verification can restart its pass rather
+than resume its last reported counter. Interrupted reports never authorize file mutations.
+
 Conflict activity is grouped by shared folder and peer, with file counts and examples rather
 than a failed task for every file. After a version choice is saved, its group moves to
 **Waiting / Choices saved** and stops asking for a decision. If verification invalidates the

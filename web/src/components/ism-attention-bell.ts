@@ -5,6 +5,7 @@ import {
   attentionError,
   dismissAllNotifications,
   dismissNotification,
+  displayedAttentionError,
   notifications,
   refreshAttention,
 } from '@/stores/attention';
@@ -18,6 +19,7 @@ export class IsmAttentionBell extends IsmElement {
     this.stopSignals = effect(() => {
       notifications.value;
       attentionError.value;
+      displayedAttentionError.value;
       this.requestUpdate();
     });
   }
@@ -47,7 +49,7 @@ export class IsmAttentionBell extends IsmElement {
             ${count ? html`<button type="button" class="btn btn-ghost btn-xs" @click=${dismissAllNotifications}>Dismiss all</button>` : nothing}
           </div>
           ${
-            attentionError.value
+            displayedAttentionError.value
               ? html`<div role="alert" class="alert alert-error alert-soft m-3 text-sm">
                   <span>Some notification information is unavailable.</span>
                   <button type="button" class="btn btn-xs" @click=${() => refreshAttention()}>Retry</button>
@@ -55,8 +57,8 @@ export class IsmAttentionBell extends IsmElement {
               : nothing
           }
           ${
-            count === 0 && !attentionError.value
-              ? html`<p class="px-4 py-6 text-center text-sm text-base-content/70">You’re all caught up.</p>`
+            count === 0 && !displayedAttentionError.value
+              ? html`<p class="px-4 py-6 text-center text-sm text-base-content/70">${attentionError.value ? 'Checking notification status.' : 'You’re all caught up.'}</p>`
               : items.map(
                   (
                     item,

@@ -7,6 +7,8 @@ import {
   blockers,
   buildAttention,
   dismissNotification,
+  displayedAttentionError,
+  displayedBlockers,
   notifications,
   refreshAttention,
   startAttention,
@@ -57,6 +59,77 @@ describe('attention snapshots', () => {
   let live: ReturnType<typeof mockLiveSnapshots>;
   beforeEach(() => {
     live = mockLiveSnapshots();
+  });
+  it('settles status cards and requires repeated unavailable observations before warning', async () => {
+    vi.useFakeTimers();
+    vi.spyOn(api, 'get').mockResolvedValue({ ...snapshot, items: [] });
+    const stop = startAttention();
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      live.push('/attention', snapshot);
+      await vi.advanceTimersByTimeAsync(0);
+      live.push('/attention', snapshot);
+      await vi.advanceTimersByTimeAsync(0);
+      live.push('/attention', snapshot);
+      await vi.advanceTimersByTimeAsync(14_999);
+      expect(displayedBlockers.value).toEqual([]);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(displayedBlockers.value).toMatchObject([{ id: row.id }]);
+      const unavailable = { ...snapshot, warnings: ['Status unavailable'] };
+      live.push('/attention', unavailable);
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(attentionError.value).toBe(true);
+      expect(displayedAttentionError.value).toBe(false);
+      live.push('/attention', unavailable);
+      await vi.advanceTimersByTimeAsync(0);
+      live.push('/attention', unavailable);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(displayedAttentionError.value).toBe(true);
+      live.push('/attention', snapshot);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(displayedAttentionError.value).toBe(false);
+      live.push('/attention', { ...snapshot, items: [] });
+      await vi.advanceTimersByTimeAsync(14_999);
+      expect(displayedBlockers.value).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(displayedBlockers.value).toEqual([]);
+    } finally {
+      stop();
+    }
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('does not display a transient shared-folder verification card', async () => {
+    vi.useFakeTimers();
+    vi.spyOn(api, 'get').mockResolvedValue({ ...snapshot, items: [] });
+    const stop = startAttention();
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      live.push('/attention', snapshot);
+      await vi.advanceTimersByTimeAsync(10_000);
+      live.push('/attention', { ...snapshot, items: [] });
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(displayedBlockers.value).toEqual([]);
+    } finally {
+      stop();
+    }
+  });
+
+  it('shows a confirmed decision after 15 seconds even without further live traffic', async () => {
+    vi.useFakeTimers();
+    vi.spyOn(api, 'get').mockResolvedValue({
+      ...snapshot,
+      items: [{ ...row, code: 'recovery_decision', attention: 'action_required' }],
+    });
+    const stop = startAttention();
+    try {
+      await vi.advanceTimersByTimeAsync(14_999);
+      expect(displayedBlockers.value).toEqual([]);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(displayedBlockers.value).toMatchObject([{ code: 'recovery_decision' }]);
+    } finally {
+      stop();
+    }
   });
   it('links an operation gate wait to its operation list', () => {
     const [item] = buildAttention({

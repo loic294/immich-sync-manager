@@ -1,3 +1,4 @@
+import { effect } from '@preact/signals-core';
 import { html, nothing } from 'lit';
 import { repeat } from 'lit/directives/repeat.js';
 import { events } from '@/api/events';
@@ -6,12 +7,12 @@ import type { BackgroundActivityPage } from '@/api/generated/BackgroundActivityP
 import { IsmPage } from '@/base/ism-page';
 import type { PageChange } from '@/components/ism-pagination';
 import { formatBytes, formatDate, formatDuration, humanize } from '@/util/format';
+import { SETTLE_MS, SettledItems, WARNING_OBSERVATIONS } from '@/util/settled-items';
 import { tabKeydown } from '@/util/tabs';
 import '@/components/ism-icon';
 import '@/components/ism-pagination';
 
 type Filter = 'attention' | 'running' | 'waiting' | 'all';
-const SETTLE_MS = 15_000;
 const RESTARTED =
   'ISM restarted before this run reported an outcome; queued work is recovered separately';
 const FILTERS: readonly [Filter, string][] = [
@@ -306,11 +307,27 @@ function matches(filter: Filter, task: BackgroundActivity) {
   return task.status === filter;
 }
 
-function rowKeys(rows: BackgroundActivity[]) {
-  const counts = new Map<string, number>();
-  for (const task of rows) counts.set(task.task_key, (counts.get(task.task_key) ?? 0) + 1);
-  return (task: BackgroundActivity) =>
-    (counts.get(task.task_key) ?? 0) > 1 ? task.id : task.task_key;
+function currentTasks(rows: BackgroundActivity[]) {
+  const tasks = new Map<string, BackgroundActivity>();
+  for (const task of rows) {
+    const previous = tasks.get(task.task_key);
+    const active = (row: BackgroundActivity) =>
+      row.status === 'running' || row.status === 'waiting';
+    if (
+      !previous ||
+      (active(task) && !active(previous)) ||
+      (active(task) === active(previous) && task.updated_at >= previous.updated_at)
+    )
+      tasks.set(task.task_key, task);
+  }
+  return [...tasks.values()];
+}
+
+function presentationState(task: BackgroundActivity | undefined) {
+  if (!task) return undefined;
+  return task.status === 'running'
+    ? task.status
+    : `${task.status}\0${task.phase}\0${task.operation_id ?? ''}\0${task.error ?? ''}`;
 }
 
 function ago(value: string, now: number) {
@@ -337,8 +354,40 @@ export class IsmBackgroundActivity extends IsmPage {
   private settleTimer: number | undefined;
   private transitions = new Map<
     string,
-    { status: BackgroundActivity['status'] | undefined; deadline: number }
+    { state: string | undefined; deadline: number; observations: number }
   >();
+  private warnings: string[] = [];
+  private stopConnection: (() => void) | undefined;
+  private connectionWarnings: string[] = [];
+  private connectionPresentation = new SettledItems<string>(
+    (warning) => warning,
+    (warning) => warning,
+    (warnings) => {
+      this.connectionWarnings = warnings;
+      this.requestUpdate();
+    },
+    true,
+    1,
+  );
+  private readErrors: string[] = [];
+  private readErrorPresentation = new SettledItems<string>(
+    (error) => error,
+    (error) => error,
+    (errors) => {
+      this.readErrors = errors;
+      this.requestUpdate();
+    },
+    true,
+  );
+  private warningPresentation = new SettledItems<string>(
+    (warning) => warning,
+    (warning) => warning,
+    (warnings) => {
+      this.warnings = warnings;
+      this.requestUpdate();
+    },
+    true,
+  );
 
   constructor() {
     super();
@@ -350,6 +399,13 @@ export class IsmBackgroundActivity extends IsmPage {
 
   override connectedCallback() {
     super.connectedCallback();
+    this.stopConnection = effect(() => {
+      this.connectionPresentation.observe(
+        events.connection.value === 'open'
+          ? []
+          : ['Live updates disconnected; showing last known data'],
+      );
+    });
     this.timer = window.setInterval(() => {
       this.requestUpdate();
     }, 10_000);
@@ -360,31 +416,44 @@ export class IsmBackgroundActivity extends IsmPage {
     window.clearInterval(this.timer);
     window.clearTimeout(this.settleTimer);
     this.transitions.clear();
+    this.warningPresentation.clear();
+    this.stopConnection?.();
+    this.connectionPresentation.clear();
+    this.readErrorPresentation.clear();
   }
 
   protected override async load() {
     const { limit, offset } = this;
-    const snapshot = await this.data.backgroundActivity(limit, offset);
+    let snapshot: BackgroundActivityPage;
+    try {
+      snapshot = await this.data.backgroundActivity(limit, offset);
+    } catch (error) {
+      if (this.isConnected)
+        this.readErrorPresentation.observe([
+          error instanceof Error ? error.message : String(error),
+        ]);
+      throw error;
+    }
     if (!this.isConnected || limit !== this.limit || offset !== this.offset) return;
+    this.readErrorPresentation.observe([]);
     const initial = !this.snapshot;
     this.snapshot = snapshot;
-    if (initial) this.current = snapshot.current;
-    else this.reconcileCurrent();
-    if (!this.filter) this.filter = this.activeFilter(snapshot.current);
+    this.warningPresentation.observe(snapshot.warnings);
+    if (initial)
+      this.current = currentTasks(snapshot.current).filter((task) => !needsAttention(task));
+    this.reconcileCurrent(true);
     if (offset > 0 && offset >= snapshot.total) {
       this.offset = Math.max(0, Math.ceil(snapshot.total / limit) - 1) * limit;
       void this.reload();
     }
   }
 
-  private reconcileCurrent() {
+  private reconcileCurrent(observed = false) {
     window.clearTimeout(this.settleTimer);
     const now = Date.now();
-    const tasks = this.snapshot?.current ?? [];
-    const incomingKey = rowKeys(tasks);
-    const previousKey = rowKeys(this.current);
-    const incoming = new Map(tasks.map((task) => [incomingKey(task), task]));
-    const previous = new Map(this.current.map((task) => [previousKey(task), task]));
+    const tasks = currentTasks(this.snapshot?.current ?? []);
+    const incoming = new Map(tasks.map((task) => [task.task_key, task]));
+    const previous = new Map(this.current.map((task) => [task.task_key, task]));
     const current: BackgroundActivity[] = [];
     let next = Infinity;
     for (const key of new Set([
@@ -394,24 +463,56 @@ export class IsmBackgroundActivity extends IsmPage {
     ])) {
       const task = incoming.get(key);
       const visible = previous.get(key);
-      if (Boolean(task) === Boolean(visible)) {
+      const state = presentationState(task);
+      if (state === presentationState(visible)) {
         this.transitions.delete(key);
         if (task) current.push(task);
         continue;
       }
       const pending = this.transitions.get(key);
-      const status = task?.status;
-      const deadline = pending && pending.status === status ? pending.deadline : now + SETTLE_MS;
-      if (now >= deadline) {
+      const advancing =
+        observed &&
+        task?.status === 'waiting' &&
+        visible?.status === 'running' &&
+        task.id === visible.id &&
+        task.done > 0 &&
+        (task.unit !== visible.unit || task.done > visible.done);
+      const deadline =
+        !advancing && pending && pending.state === state ? pending.deadline : now + SETTLE_MS;
+      const observations =
+        pending && pending.state === state
+          ? pending.observations + Number(observed)
+          : Number(observed);
+      const confirmed =
+        !task ||
+        !['failed', 'interrupted'].includes(task.status) ||
+        observations >= WARNING_OBSERVATIONS;
+      if (now >= deadline && confirmed) {
         this.transitions.delete(key);
         if (task) current.push(task);
       } else {
-        this.transitions.set(key, { status, deadline });
-        if (visible) current.push(visible);
-        next = Math.min(next, deadline);
+        this.transitions.set(key, { state, deadline, observations });
+        if (visible) {
+          // Keep progress live, but retain the last settled status and its explanation.
+          current.push(
+            task && task.id === visible.id
+              ? {
+                  ...task,
+                  status: visible.status,
+                  phase: visible.phase,
+                  error: visible.error,
+                  next_at: visible.next_at,
+                  finished_at: visible.finished_at,
+                  reasons: visible.reasons,
+                }
+              : visible,
+          );
+        }
+        if (confirmed) next = Math.min(next, deadline);
       }
     }
     this.current = current;
+    if (!this.filter && current.length > 0) this.filter = this.activeFilter(current);
     if (Number.isFinite(next))
       this.settleTimer = window.setTimeout(() => this.reconcileCurrent(), next - now);
   }
@@ -583,11 +684,10 @@ export class IsmBackgroundActivity extends IsmPage {
   }
 
   private rows(rows: BackgroundActivity[], now: number, current = false) {
-    const key = rowKeys(this.current);
     return html`<ul class="divide-y divide-base-300">
       ${repeat(
         rows,
-        (task) => (current ? key(task) : task.id),
+        (task) => (current ? task.task_key : task.id),
         (task) => html`<li>
           <details class="group">
             <summary class="grid cursor-pointer list-none grid-cols-[1.25rem_minmax(0,1fr)_auto] items-center gap-x-3 rounded-field px-3 py-3 hover:bg-base-200 focus-visible:outline-2 focus-visible:outline-primary [&::-webkit-details-marker]:hidden">
@@ -623,16 +723,21 @@ export class IsmBackgroundActivity extends IsmPage {
 
   private freshness(now: number) {
     const snapshot = this.snapshot;
-    if (this.loadError)
+    if (this.readErrors.length)
       return html`<p role="alert" class="flex flex-wrap items-center gap-2 text-sm text-error">
         <ism-icon name="triangle-alert"></ism-icon>
-        Couldn't refresh: ${this.loadError}. ${snapshot ? `Showing what was known ${ago(snapshot.observed_at, now)}.` : 'Current activity is unknown.'}
+        Couldn't refresh: ${this.readErrors[0]}. ${snapshot ? `Showing what was known ${ago(snapshot.observed_at, now)}.` : 'Current activity is unknown.'}
       </p>`;
     if (!snapshot) return nothing;
-    const live = events.connection.value === 'open';
-    return html`<p role="status" class="flex items-center gap-2 text-sm ${live ? 'text-base-content/60' : 'text-warning'}">
-      <span class="status ${live ? 'status-success' : 'status-warning'}" aria-hidden="true"></span>
-      ${live ? 'Live' : 'Live updates disconnected; showing last known data'} · updated ${ago(snapshot.observed_at, now)}
+    const disconnected = this.connectionWarnings.length > 0;
+    const label = disconnected
+      ? this.connectionWarnings[0]
+      : events.connection.value === 'open'
+        ? 'Live'
+        : 'Connecting to live updates';
+    return html`<p role="status" class="flex items-center gap-2 text-sm ${disconnected ? 'text-warning' : 'text-base-content/60'}">
+      <span class="status ${disconnected ? 'status-warning' : events.connection.value === 'open' ? 'status-success' : 'status-neutral'}" aria-hidden="true"></span>
+      ${label} · updated ${ago(snapshot.observed_at, now)}
     </p>`;
   }
 
@@ -640,16 +745,7 @@ export class IsmBackgroundActivity extends IsmPage {
     const now = Date.now();
     const current = this.current;
     const filter = this.activeFilter(current);
-    const order = (t: BackgroundActivity) =>
-      needsAttention(t) ? 0 : t.status === 'running' ? 1 : 2;
-    const visible = current
-      .filter((t) => matches(filter, t))
-      .sort(
-        (a, b) =>
-          order(a) - order(b) ||
-          a.started_at.localeCompare(b.started_at) ||
-          a.task_key.localeCompare(b.task_key),
-      );
+    const visible = current.filter((t) => matches(filter, t));
     const counts = Object.fromEntries(
       FILTERS.map(([f]) => [f, current.filter((t) => matches(f, t)).length]),
     ) as Record<Filter, number>;
@@ -663,7 +759,7 @@ export class IsmBackgroundActivity extends IsmPage {
           <ism-icon name="refresh-cw"></ism-icon> Refresh
         </button>
       </header>
-      ${this.snapshot?.warnings.map((w) => html`<p role="alert" class="mx-4 mt-3 text-sm text-warning">${explain(w)}</p>`)}
+      ${this.warnings.map((w) => html`<p role="alert" class="mx-4 mt-3 text-sm text-warning">${explain(w)}</p>`)}
       <div role="tablist" aria-label="Background activity status" class="tabs tabs-border mt-2 flex-nowrap overflow-x-auto px-2" @keydown=${tabKeydown}>
         ${FILTERS.map(
           ([
