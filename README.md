@@ -150,6 +150,8 @@ requires both peers to run a version supporting activity previews. Configure all
 temporary overrides under **Hours & overrides**.
 
 Operations show background work, grouped blockers, and live per-action file and Immich steps.
+Waiting activities show two badges: the waiting reason and a link to the blocking operation
+or the relevant blocker information, without needing to expand the row.
 Expand an activity for details and use **Review sync issues** to see available next steps.
 **Mark handled** acknowledges an attention item without changing its outcome or releasing a recovery
 barrier; **Resolve recovery** remains a separate, explicit action after checking the files. Managed

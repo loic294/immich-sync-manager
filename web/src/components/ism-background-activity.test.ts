@@ -60,11 +60,119 @@ describe('background activity', () => {
     const summary = page.querySelector('#activity-panel summary');
     expect(summary?.querySelector('.badge')?.textContent).toBe('Waiting on operation');
     const open = summary?.querySelector<HTMLButtonElement>('button');
-    expect(open?.textContent).toContain('Open operation');
+    expect(summary?.querySelectorAll('.badge')).toHaveLength(2);
+    expect(open?.textContent).toContain('Operation operation-example');
     const listener = vi.fn();
     page.addEventListener('operation-open', listener);
     open?.click();
     expect(listener).toHaveBeenCalledWith(expect.objectContaining({ detail: 'operation-example' }));
+    expect(page.querySelector('#activity-panel details')?.hasAttribute('open')).toBe(false);
+  });
+
+  it.each([
+    ['Waiting for the peer to come online', '/sync', 'Instance offline', '/peers'],
+    ['Waiting for the peer connection to be verified', '/sync', 'Connection unverified', '/peers'],
+    ['Waiting for allowed file-transfer hours', '/sync', 'Waiting for transfer hours', '/sync'],
+    ['Waiting for the Immich maintenance barrier', '/mappings', 'Waiting for Immich', '/servers'],
+    [
+      'Published file is waiting for Immich import and asset lookup',
+      '/operations',
+      'Waiting for Immich',
+      '/servers',
+    ],
+    [
+      'The mapped root is not mounted or its marker is missing',
+      '/sync',
+      'Folder unavailable',
+      '/mappings',
+    ],
+    [
+      'Peer bookkeeping waits for active managed operations',
+      '/peers',
+      'Waiting on operations',
+      '/operations',
+    ],
+    [
+      'Received inventory awaits safe dependency verification',
+      null,
+      'Waiting to check the file list from the other instance.',
+      '/operations',
+    ],
+  ])('links waiting reason %s to its blocker information', async (phase, route, reason, href) => {
+    vi.spyOn(api, 'get').mockResolvedValue(
+      snapshot([
+        {
+          ...task,
+          status: 'waiting',
+          phase,
+          page: route,
+          operation_id: phase.startsWith('Published file') ? 'related-only' : null,
+        },
+      ]),
+    );
+    const page = await mount('ism-background-activity');
+    await vi.waitFor(() =>
+      expect(page.querySelector('#activity-panel summary')?.textContent).toContain(reason),
+    );
+    const summary = page.querySelector('#activity-panel summary');
+    expect(summary?.querySelectorAll('.badge')).toHaveLength(2);
+    expect(summary?.querySelector('a.badge')?.getAttribute('href')).toBe(href);
+    expect(summary?.querySelector('button')).toBeNull();
+  });
+
+  it('keeps waiting blocker links on the reporting instance', async () => {
+    vi.spyOn(api, 'get').mockResolvedValue(
+      snapshot([
+        {
+          ...task,
+          task_key: 'peer-attention:peer-example:waiting',
+          status: 'waiting',
+          phase: 'Waiting for allowed file-transfer hours',
+          page: 'https://peer.example/ism/sync',
+        },
+      ]),
+    );
+    const page = await mount('ism-background-activity');
+    await vi.waitFor(() =>
+      expect(page.querySelector('#activity-panel summary a.badge')?.getAttribute('href')).toBe(
+        'https://peer.example/ism/sync',
+      ),
+    );
+    expect(page.querySelector('#activity-panel summary a.badge')?.getAttribute('rel')).toBe(
+      'external',
+    );
+  });
+
+  it('updates both badges when the waiting blocker changes', async () => {
+    vi.spyOn(api, 'get').mockResolvedValue(
+      snapshot([
+        {
+          ...task,
+          status: 'waiting',
+          phase: 'Waiting for the related managed operation to finish',
+          operation_id: 'operation-example',
+        },
+      ]),
+    );
+    const page = await mount('ism-background-activity');
+    await vi.waitFor(() =>
+      expect(page.querySelector('#activity-panel summary button')?.textContent).toContain(
+        'operation-example',
+      ),
+    );
+    live.push(
+      '/operations/background',
+      snapshot([{ ...task, status: 'waiting', phase: 'Waiting for the peer to come online' }]),
+    );
+    await vi.waitFor(() =>
+      expect(page.querySelector('#activity-panel summary .badge')?.textContent).toBe(
+        'Instance offline',
+      ),
+    );
+    expect(page.querySelector('#activity-panel summary button')).toBeNull();
+    expect(page.querySelector('#activity-panel summary a.badge')?.getAttribute('href')).toBe(
+      '/peers',
+    );
   });
 
   it.each([
@@ -80,9 +188,7 @@ describe('background activity', () => {
     );
     expect(page.querySelectorAll('#activity-panel li > details')).toHaveLength(1);
     expect(page.textContent).toContain('222 conflicts');
-    expect(page.querySelector('#activity-panel summary a[href="/conflicts"]') !== null).toBe(
-      status === 'blocked',
-    );
+    expect(page.querySelector('#activity-panel summary a[href="/conflicts"]')).not.toBeNull();
   });
 
   it('keeps the selected status tab when running work gives way to waiting work', async () => {

@@ -54,6 +54,35 @@ function requirement(task: BackgroundActivity) {
   return 'Waiting';
 }
 
+function waitingBlocker(task: BackgroundActivity) {
+  const phase = task.phase.toLowerCase();
+  const page = task.page ?? '/operations';
+  if (phase.includes('peer to come online')) return { reason: 'Instance offline', page: '/peers' };
+  if (phase.includes('peer connection to be verified'))
+    return { reason: 'Connection unverified', page: '/peers' };
+  if (phase.includes('transfer hours') || phase.includes('transfer schedule'))
+    return { reason: 'Waiting for transfer hours', page: '/sync' };
+  if (phase.includes('mapped folder availability'))
+    return { reason: 'Folder availability unknown', page: '/mappings' };
+  if (phase.includes('mapped root')) return { reason: 'Folder unavailable', page: '/mappings' };
+  if (phase.includes('immich') || phase.includes('maintenance') || phase.includes('write barrier'))
+    return { reason: 'Waiting for Immich', page: '/servers' };
+  if (phase.includes('conflict resolution') || page === '/conflicts')
+    return { reason: requirement(task), page: '/conflicts' };
+  if (task.operation_id)
+    return { reason: 'Waiting on operation', page, operationId: task.operation_id };
+  if (phase.includes('operation')) return { reason: 'Waiting on operations', page: '/operations' };
+  if (phase.includes('overlapping change') || phase.includes(' lock'))
+    return { reason: 'Waiting on earlier change', page };
+  if (phase.includes('file changes to settle')) return { reason: 'Waiting for file changes', page };
+  if (phase.includes('backoff') || phase.includes('queued for retry'))
+    return { reason: 'Automatic retry', page };
+  return {
+    reason: requirement(task) === 'Waiting' ? explain(task.phase) : requirement(task),
+    page,
+  };
+}
+
 function activityTitle(task: BackgroundActivity) {
   if (task.task_key.startsWith('recovery:conflict:')) return 'Files with different versions';
   const titles: Record<string, string> = {
@@ -523,6 +552,36 @@ export class IsmBackgroundActivity extends IsmPage {
     );
   }
 
+  private waitingBadges(task: BackgroundActivity) {
+    const blocker = waitingBlocker(task);
+    const operationId = blocker.operationId;
+    const remote =
+      task.task_key.startsWith('peer-attention:') && task.page && URL.canParse(task.page)
+        ? new URL(task.page)
+        : null;
+    const external = remote && ['http:', 'https:'].includes(remote.protocol);
+    const href = external ? task.page : blocker.page;
+    const label = external
+      ? (Object.entries(PAGES).find(([path]) => remote.pathname.endsWith(path))?.[1] ??
+        'Open blocker details')
+      : (PAGES[blocker.page] ?? 'Open blocker details');
+    return html`
+      <span class="badge badge-ghost badge-sm h-auto whitespace-normal" title=${explain(task.phase)}
+        aria-label=${`Waiting reason: ${blocker.reason}`}>${blocker.reason}</span>
+      ${
+        operationId
+          ? html`<button type="button" class="badge badge-outline badge-sm h-auto break-all text-left"
+            aria-label=${`Open blocking operation ${operationId}`}
+            @click=${(event: Event) => this.openOperation(event, operationId)}>
+            Operation ${operationId}
+          </button>`
+          : html`<a class="badge badge-outline badge-sm h-auto whitespace-normal" href=${href}
+            rel=${external ? 'external' : nothing}
+            @click=${(event: Event) => event.stopPropagation()}>${label}</a>`
+      }
+    `;
+  }
+
   private rows(rows: BackgroundActivity[], now: number, current = false) {
     const key = rowKeys(this.current);
     return html`<ul class="divide-y divide-base-300">
@@ -537,8 +596,12 @@ export class IsmBackgroundActivity extends IsmPage {
                 <span class="flex min-w-0 flex-wrap items-baseline gap-2">
                   <span class="min-w-0 font-medium">${activityTitle(task)}</span>
                   ${task.task_key.startsWith('recovery:conflict:') && task.resource === 'conflict' ? nothing : html`<span class="truncate text-sm text-base-content/70" title=${task.resource}>${task.resource}</span>`}
-                  <span class=${needsAttention(task) ? 'badge badge-warning badge-sm' : 'badge badge-ghost badge-sm'}>${requirement(task)}</span>
-                  ${task.operation_id ? html`<button type="button" class="btn btn-link btn-xs px-0" @click=${(event: Event) => this.openOperation(event, task.operation_id ?? '')}>Open operation</button>` : nothing}
+                  ${
+                    task.status === 'waiting'
+                      ? this.waitingBadges(task)
+                      : html`<span class=${needsAttention(task) ? 'badge badge-warning badge-sm' : 'badge badge-ghost badge-sm'}>${requirement(task)}</span>
+                        ${task.operation_id ? html`<button type="button" class="btn btn-link btn-xs px-0" @click=${(event: Event) => this.openOperation(event, task.operation_id ?? '')}>Open operation</button>` : nothing}`
+                  }
                   ${requirement(task) === 'Manual resolution' ? html`<a class="link text-xs" href="/conflicts" @click=${(event: Event) => event.stopPropagation()}>Open conflicts</a>` : nothing}
                 </span>
                 <span class="block text-sm ${needsAttention(task) ? 'text-error' : 'text-base-content/80'}" title=${explain(task.phase)}>${explain(task.phase)}</span>
