@@ -115,6 +115,17 @@ function activityTitle(task: BackgroundActivity) {
   return titles[task.title] ?? task.title;
 }
 
+function operationScope(task: BackgroundActivity) {
+  const crossInstance =
+    /\bpeer\b/i.test(task.title) ||
+    /^(peer-attention|outgoing|forward|recovery-forward|conflict-decisions|conflict-evidence):/.test(
+      task.task_key,
+    ) ||
+    /^recovery:(conflict|transfer):/.test(task.task_key) ||
+    (task.title === 'Recovery execution' && /^(conflict|transfer):/.test(task.resource));
+  return crossInstance ? 'Remote' : 'Local';
+}
+
 function explain(message: string): string {
   const prefix = 'Next files in the queue are waiting: ';
   if (message.startsWith(prefix)) return explain(message.slice(prefix.length));
@@ -570,7 +581,7 @@ export class IsmBackgroundActivity extends IsmPage {
     return html`<div class="flex min-w-0 flex-col items-end gap-1 text-right text-sm tabular-nums">
       ${items ? html`<span class="font-medium">${items}</span>` : nothing}
       ${amount ? html`<span class="text-base-content/70">${amount}</span>` : nothing}
-      ${task.status === 'running' && measured ? html`<progress class="progress progress-info h-1.5 w-28" value=${pct} max="100" aria-label=${`${activityTitle(task)}: ${pct}%`}></progress>` : nothing}
+      ${task.status === 'running' && (measured || task.title === 'Peer synchronization') ? html`<progress class="progress progress-info h-1.5 w-28" value=${measured ? pct : nothing} max="100" aria-label=${`${activityTitle(task)}: ${measured ? `${pct}%` : 'in progress (total unknown)'}`}></progress>` : nothing}
       <span class="text-xs text-base-content/60">${task.finished_at ? `Finished ${ago(task.finished_at, now)}` : `Updated ${ago(task.updated_at, now)}`}</span>
     </div>`;
   }
@@ -695,11 +706,12 @@ export class IsmBackgroundActivity extends IsmPage {
               <span class="min-w-0">
                 <span class="flex min-w-0 flex-wrap items-baseline gap-2">
                   <span class="min-w-0 font-medium">${activityTitle(task)}</span>
-                  ${task.task_key.startsWith('recovery:conflict:') && task.resource === 'conflict' ? nothing : html`<span class="truncate text-sm text-base-content/70" title=${task.resource}>${task.resource}</span>`}
+                  ${!task.resource || (task.task_key.startsWith('recovery:conflict:') && task.resource === 'conflict') ? nothing : html`<span class="badge badge-primary badge-sm h-auto max-w-full break-words whitespace-normal" title=${task.resource} aria-label=${`Destination: ${task.resource}`}>${task.resource}</span>`}
+                  <span class="badge badge-primary badge-outline badge-sm" aria-label=${`Operation type: ${operationScope(task)}`}>${operationScope(task)}</span>
                   ${
                     task.status === 'waiting'
                       ? this.waitingBadges(task)
-                      : html`<span class=${needsAttention(task) ? 'badge badge-warning badge-sm' : 'badge badge-ghost badge-sm'}>${requirement(task)}</span>
+                      : html`<span class=${needsAttention(task) ? 'badge badge-warning badge-sm' : 'badge badge-ghost badge-sm'} aria-label=${`Operation status: ${requirement(task)}`}>${requirement(task)}</span>
                         ${task.operation_id ? html`<button type="button" class="btn btn-link btn-xs px-0" @click=${(event: Event) => this.openOperation(event, task.operation_id ?? '')}>Open operation</button>` : nothing}`
                   }
                   ${requirement(task) === 'Manual resolution' ? html`<a class="link text-xs" href="/conflicts" @click=${(event: Event) => event.stopPropagation()}>Open conflicts</a>` : nothing}

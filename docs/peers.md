@@ -24,6 +24,11 @@ its state. Conflict comparison work is grouped on Operations, with failed attemp
 and observed worker exits linked to **Conflicts**. A peer-specific wait is not a claim that every
 share or server has stopped.
 
+Resource names appear as primary-colored destination badges. **Remote** identifies cross-instance
+work; **Local** identifies work confined to this instance, including shared-folder scans.
+Running peer synchronization shows a progress bar; when no total is known, the bar is
+indeterminate rather than showing an estimated percentage.
+
 1. On instance A: **Peers → Create invite**. The invite is valid for 24 hours and works once.
 2. On instance B: **Peers → Accept invite**, paste it, and give A's URL (e.g. `http://192.0.2.10:8080`)
    and B's own callback URL as seen from A.

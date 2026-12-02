@@ -64,6 +64,76 @@ describe('background activity', () => {
     vi.useRealTimers();
   });
 
+  it('shows indeterminate peer sync progress until a measured total arrives', async () => {
+    const syncing = {
+      ...task,
+      task_key: 'peer:example',
+      title: 'Peer synchronization',
+      resource: 'Peer B',
+      done: 0,
+      unit: 'events applied',
+    };
+    vi.spyOn(api, 'get').mockResolvedValue(snapshot([syncing]));
+    const page = await mount('ism-background-activity');
+    let progress = page.querySelector('#activity-panel progress');
+    expect(progress).not.toBeNull();
+    expect(progress?.hasAttribute('value')).toBe(false);
+    expect(progress?.getAttribute('aria-label')).toBe(
+      'Syncing with another instance: in progress (total unknown)',
+    );
+    live.push('/operations/background', snapshot([{ ...syncing, done: 2, total: 5 }]));
+    await vi.waitFor(() =>
+      expect(page.querySelector<HTMLProgressElement>('#activity-panel progress')?.value).toBe(40),
+    );
+    progress = page.querySelector('#activity-panel progress');
+    expect(progress?.getAttribute('aria-label')).toBe('Syncing with another instance: 40%');
+    live.push('/operations/background', snapshot([{ ...syncing, done: 3, total: 0 }]));
+    await vi.waitFor(() =>
+      expect(page.querySelector('#activity-panel progress')?.hasAttribute('value')).toBe(false),
+    );
+  });
+
+  it.each(['waiting', 'blocked', 'completed'] as const)(
+    'does not show an active peer sync progress bar for %s work',
+    async (status) => {
+      const row = { ...task, title: 'Peer synchronization', status, done: 2, total: 5 };
+      vi.spyOn(api, 'get').mockResolvedValue({ ...snapshot([row]), history: [row], total: 1 });
+      const page = await mount('ism-background-activity');
+      expect(page.querySelector('progress')).toBeNull();
+    },
+  );
+
+  it.each([
+    ['share:archive', 'Share inventory scan', 'Archive', 'Local'],
+    ['library:archive', 'Library synchronization', 'Archive', 'Local'],
+    ['recovery:operation:waiting', 'Recovery verification', 'operation', 'Local'],
+    ['recovery:job', 'Recovery execution', 'operation: example', 'Local'],
+    ['peer:example', 'Peer synchronization', 'Peer B', 'Remote'],
+    ['transfer:example', 'Peer file transfer', 'Peer B / Archive', 'Remote'],
+    ['outgoing:peer:archive:transfer', 'Outgoing peer synchronization', 'Peer B', 'Remote'],
+    ['peer-attention:example:waiting', 'Library synchronization', 'Peer B', 'Remote'],
+    ['conflict-decisions:share:peer', 'Files with different versions', 'Archive', 'Remote'],
+    ['recovery:conflict:waiting', 'Recovery verification', 'conflict', 'Remote'],
+    ['recovery:job', 'Recovery execution', 'transfer: example', 'Remote'],
+  ])(
+    'badges %s (%s) with its resource and operation type',
+    async (task_key, title, resource, scope) => {
+      const row = { ...task, task_key, title, resource };
+      vi.spyOn(api, 'get').mockResolvedValue({ ...snapshot([row]), history: [row], total: 1 });
+      const page = await mount('ism-background-activity');
+      const summaries = page.querySelectorAll('li > details > summary');
+      expect(summaries).toHaveLength(2);
+      for (const summary of summaries) {
+        expect(summary.querySelector('[aria-label^="Operation type:"]')?.textContent).toBe(scope);
+        if (resource !== 'conflict') {
+          const destination = summary.querySelector('[aria-label^="Destination:"]');
+          expect(destination?.textContent).toBe(resource);
+          expect(destination?.classList.contains('badge-primary')).toBe(true);
+        }
+      }
+    },
+  );
+
   it('shows the required action and blocking operation without expanding the row', async () => {
     vi.spyOn(api, 'get').mockResolvedValue(
       snapshot([
@@ -80,9 +150,11 @@ describe('background activity', () => {
       expect(page.textContent).toContain('Waiting for the related file operation'),
     );
     const summary = page.querySelector('#activity-panel summary');
-    expect(summary?.querySelector('.badge')?.textContent).toBe('Waiting on operation');
+    expect(summary?.querySelector('[aria-label^="Waiting reason:"]')?.textContent).toBe(
+      'Waiting on operation',
+    );
     const open = summary?.querySelector<HTMLButtonElement>('button');
-    expect(summary?.querySelectorAll('.badge')).toHaveLength(2);
+    expect(summary?.querySelectorAll('.badge')).toHaveLength(4);
     expect(open?.textContent).toContain('Operation operation-example');
     const listener = vi.fn();
     page.addEventListener('operation-open', listener);
@@ -137,7 +209,7 @@ describe('background activity', () => {
       expect(page.querySelector('#activity-panel summary')?.textContent).toContain(reason),
     );
     const summary = page.querySelector('#activity-panel summary');
-    expect(summary?.querySelectorAll('.badge')).toHaveLength(2);
+    expect(summary?.querySelectorAll('.badge')).toHaveLength(4);
     expect(summary?.querySelector('a.badge')?.getAttribute('href')).toBe(href);
     expect(summary?.querySelector('button')).toBeNull();
   });
@@ -189,9 +261,9 @@ describe('background activity', () => {
     vi.useFakeTimers();
     await vi.advanceTimersByTimeAsync(15_000);
     await vi.waitFor(() =>
-      expect(page.querySelector('#activity-panel summary .badge')?.textContent).toBe(
-        'Instance offline',
-      ),
+      expect(
+        page.querySelector('#activity-panel summary [aria-label^="Waiting reason:"]')?.textContent,
+      ).toBe('Instance offline'),
     );
     expect(page.querySelector('#activity-panel summary button')).toBeNull();
     expect(page.querySelector('#activity-panel summary a.badge')?.getAttribute('href')).toBe(
@@ -208,7 +280,11 @@ describe('background activity', () => {
     );
     const page = await mount('ism-background-activity');
     await vi.waitFor(() =>
-      expect(page.querySelector('#activity-panel summary .badge')?.textContent).toBe(badge),
+      expect(
+        page.querySelector(
+          '#activity-panel summary [aria-label^="Operation status:"], #activity-panel summary [aria-label^="Waiting reason:"]',
+        )?.textContent,
+      ).toBe(badge),
     );
     expect(page.querySelectorAll('#activity-panel li > details')).toHaveLength(1);
     expect(page.textContent).toContain('222 conflicts');
