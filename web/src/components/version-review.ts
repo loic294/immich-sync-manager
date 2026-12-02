@@ -197,7 +197,11 @@ export class VersionReview implements ReactiveController {
   private async fetch(targets: RecoveryTarget[]) {
     const previous = new Set(this.scopes.values());
     const scope = new LiveScope(() => void this.refreshBatch(targets, scope));
-    for (const target of targets) this.scopes.set(targetKey(target), scope);
+    for (const target of targets) {
+      const id = targetKey(target);
+      this.invalidated.delete(id);
+      this.scopes.set(id, scope);
+    }
     this.disposeUnused(previous);
     try {
       this.apply(targets, scope, await this.readBatch(targets, scope));

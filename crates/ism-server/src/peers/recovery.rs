@@ -576,7 +576,15 @@ pub(super) async fn peer_conflicts(state: &AppState) -> AppResult<Vec<RecoveryVi
             let fresh = state
                 .peer_streams
                 .fresh(&peer, super::notifications::Snapshot::Recovery);
-            outgoing_view(peer, &json, error, updated, pending, fresh)
+            let saved: RecoveryView = serde_json::from_str(&json)?;
+            let mut item = outgoing_view(peer, &json, error, updated, pending, fresh)?;
+            // Unavailable evidence blocks actions, but does not change the saved conflict status.
+            // Action reads still use outgoing_view's fail-closed Waiting state.
+            if item.code.as_deref() == Some("peer_recovery_unavailable") {
+                item.state = saved.state;
+                item.can_fix = false;
+            }
+            Ok(item)
         })
         .collect::<AppResult<Vec<_>>>()?;
     Ok(rows)

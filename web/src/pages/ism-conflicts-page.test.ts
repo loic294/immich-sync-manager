@@ -818,6 +818,48 @@ describe('ism-conflicts-page', () => {
     expect(post).not.toHaveBeenCalled();
   });
 
+  it('keeps peer review counts and selections stable while gating stale evidence', async () => {
+    const peer = {
+      target: { kind: 'conflict', id: 'peer-conflict', peer_id: 'receiver-1' },
+      title: 'peer-photo.jpg',
+      state: 'needs_decision',
+      code: 'choose_version',
+      detail: null,
+      can_fix: false,
+      can_dismiss: false,
+      replacement_operation_id: null,
+    };
+    const snapshot = (current: typeof peer) => ({
+      rows: [{ owner: 'peer', conflict: current }],
+      total: 1,
+      filters: [],
+    });
+    vi.spyOn(api, 'get').mockImplementation(
+      async (path) => (path.endsWith('/versions') ? versions : snapshot(peer)) as never,
+    );
+    const post = vi.spyOn(api, 'post');
+    const page = await mount('ism-conflicts-page');
+    await vi.waitFor(() => expect(page.querySelector('ism-recovery-versions')).not.toBeNull());
+    await enableSelection(page);
+    page.querySelector<HTMLInputElement>('[aria-label="Select peer-photo.jpg"]')?.click();
+    await vi.waitFor(() => expect(page.textContent).toContain('1 of 1 ready'));
+    live.push('/conflicts/page', snapshot({ ...peer, code: 'peer_recovery_unavailable' }));
+    await vi.waitFor(() => expect(page.textContent).toContain('0 of 1 ready'));
+    expect(page.textContent).toContain('1 of 1 selected');
+    expect(page.selected.size).toBe(1);
+    expect(page.textContent).toContain('Waiting for fresh evidence from the other instance');
+    for (const button of page.querySelectorAll<HTMLButtonElement>(
+      '[aria-label="Batch conflict decisions"] button',
+    )) {
+      expect(button.disabled).toBe(true);
+      button.click();
+    }
+    expect(post).not.toHaveBeenCalled();
+    live.push('/conflicts/page', snapshot(peer));
+    await vi.waitFor(() => expect(page.textContent).toContain('1 of 1 ready'));
+    expect(page.textContent).toContain('1 of 1 selected');
+  });
+
   it('shows a failed automatic comparison and offers a retry', async () => {
     let fail = true;
     vi.spyOn(api, 'get').mockImplementation(async (path) => {

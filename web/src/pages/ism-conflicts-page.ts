@@ -136,7 +136,7 @@ export class IsmConflictsPage extends IsmPage {
       const active = page.rows.find(canChoose) ?? page.rows[0];
       this.activeId = active ? key(active) : undefined;
     }
-    const needsReview = page.rows.filter(canChoose).filter((conflict) => {
+    const needsReview = page.rows.filter(canCompare).filter((conflict) => {
       const key = targetKey(target(conflict));
       return (
         !this.review.has(target(conflict)) &&
@@ -243,11 +243,11 @@ export class IsmConflictsPage extends IsmPage {
   }
 
   private preparationTargets(visible: readonly ConflictPageRow[]) {
-    const current = new Map(visible.filter(canChoose).map((conflict) => [key(conflict), conflict]));
+    const current = new Map(visible.map((conflict) => [key(conflict), conflict]));
     const other = [...this.selected.values()].filter(
-      (conflict) => canChoose(conflict) && !current.has(key(conflict)),
+      (conflict) => canCompare(conflict) && !current.has(key(conflict)),
     );
-    return [...current.values(), ...other].map(target);
+    return [...current.values()].filter(canCompare).concat(other).map(target);
   }
 
   private select(ids: readonly string[], checked: boolean) {
@@ -266,7 +266,7 @@ export class IsmConflictsPage extends IsmPage {
 
   /** Queue the reviewed revisions; recovery revalidates them before changing any files. */
   private async decide(resolution: ConflictResolution, conflicts: readonly ConflictPageRow[]) {
-    const ready = conflicts.filter((c) => this.review.has(target(c)));
+    const ready = conflicts.filter((c) => canCompare(c) && this.review.has(target(c)));
     if (!ready.length) return;
     const decisions = ready.map((c) => {
       const versions = this.review.get(target(c));
@@ -365,7 +365,7 @@ export class IsmConflictsPage extends IsmPage {
   private detail(c: ConflictPageRow) {
     const recoveryTarget = target(c);
     const open = canChoose(c);
-    const ready = this.review.has(recoveryTarget);
+    const ready = canCompare(c) && this.review.has(recoveryTarget);
     return html`
       <article class="min-w-0 space-y-4 p-4 sm:p-6">
         <header class="space-y-2 border-b border-base-300 pb-4">
@@ -374,6 +374,11 @@ export class IsmConflictsPage extends IsmPage {
             <span class="text-sm text-base-content/70">${c.owner === 'local' ? html`${c.conflict.share_name} · ${formatDate(c.conflict.created_at)}` : (c.conflict.local_instance ?? 'Peer')}</span>
           </div>
           <h2 class="break-words text-xl font-semibold">${title(c)}</h2>
+          ${
+            open && !canCompare(c)
+              ? html`<p role="status" class="text-sm text-warning">Waiting for fresh evidence from the other instance. This conflict still needs review; decisions are disabled until evidence is available.</p>`
+              : nothing
+          }
           ${c.owner === 'local' ? html`<p class="text-sm text-base-content/70">${EXPLAIN[c.conflict.kind] ?? humanize(c.conflict.kind)}</p>` : nothing}
           ${c.owner === 'local' && c.conflict.moved_from ? html`<p class="text-sm">The peer moved this from <span class="break-all font-medium">${formatLocation(c.conflict.moved_from)}</span>.</p>` : nothing}
         </header>
@@ -430,7 +435,7 @@ export class IsmConflictsPage extends IsmPage {
         }
       </div>`;
     const chosenHere = open.filter((conflict) => this.selected.has(key(conflict)));
-    const reviewed = chosen.filter((c) => this.review.has(target(c))).length;
+    const reviewed = chosen.filter((c) => canCompare(c) && this.review.has(target(c))).length;
     const all = open.length > 0 && chosenHere.length === open.length;
     return html`<div class="flex flex-none flex-wrap items-center gap-2" aria-label="Batch conflict decisions">
       <label class="inline-flex items-center gap-2 max-sm:min-h-11">
@@ -555,6 +560,10 @@ function canChoose(row: ConflictPageRow): boolean {
     (row.owner === 'peer' || row.conflict.status === 'open') &&
     (!recovery(row) || recovery(row)?.state === 'needs_decision')
   );
+}
+
+function canCompare(row: ConflictPageRow): boolean {
+  return canChoose(row) && recovery(row)?.code !== 'peer_recovery_unavailable';
 }
 
 function conflictStatus(row: ConflictPageRow): { label: string; tone: string } {

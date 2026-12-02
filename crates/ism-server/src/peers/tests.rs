@@ -2449,6 +2449,12 @@ async fn independent_transfer_candidate_cost_grows_linearly_with_unrelated_confl
         peer_id: &str,
         transfer_id: &str,
     ) -> i64 {
+        // Compare populated tables with current planner statistics at every size, rather than
+        // mixing pre/post-autoanalyze plans with different (but still linear) read costs.
+        sqlx::query("ANALYZE peer_inbox")
+            .execute(&state.db)
+            .await
+            .unwrap();
         let mut cost = 0;
         for _ in 0..2 {
             let before = rows_read(&state.db, &[]).await;
@@ -4558,6 +4564,86 @@ async fn recovery_outgoing_fix_is_persisted_offline_and_replayed_after_restart()
 }
 
 #[tokio::test]
+async fn conflict_review_count_does_not_change_when_peer_evidence_becomes_stale() {
+    let (mut a, mut b) = pair().await;
+    stop_workers(&mut a).await;
+    stop_workers(&mut b).await;
+    let state = AppState::new(
+        a.state.config.clone(),
+        a.state.db.clone(),
+        SecretBox::open_or_create(a._dir.path()).unwrap(),
+    )
+    .await
+    .unwrap();
+    let peer = super::net::peers(&a.state).await.unwrap().remove(0);
+    let item = serde_json::json!({
+        "target": { "kind": "conflict", "id": "stable-conflict", "peer_id": null },
+        "title": "Photos/example.jpg", "state": "needs_decision", "code": "choose_version",
+        "detail": null, "can_fix": false, "can_dismiss": false,
+        "replacement_operation_id": null
+    });
+    sqlx::query(
+        "INSERT INTO outgoing_recovery(peer_id,kind,target_id,view_json) VALUES ($1,'conflict','stable-conflict',$2)",
+    )
+    .bind(&peer.id)
+    .bind(item.to_string())
+    .execute(&a.state.db)
+    .await
+    .unwrap();
+    let filter = super::admin::ConflictFilterQuery {
+        status: "needs_decision".into(),
+        ..Default::default()
+    };
+    for stale in [false, true, false] {
+        let updated = if stale {
+            crate::db::ts(chrono::Utc::now() - chrono::Duration::minutes(1))
+        } else {
+            crate::db::now()
+        };
+        sqlx::query(
+            "INSERT INTO peer_recovery_state(peer_id,updated_at) VALUES ($1,$2)
+             ON CONFLICT(peer_id) DO UPDATE SET updated_at=excluded.updated_at",
+        )
+        .bind(&peer.id)
+        .bind(updated)
+        .execute(&a.state.db)
+        .await
+        .unwrap();
+        let page = super::admin::page_conflicts(&state, 50, 0, &filter)
+            .await
+            .unwrap();
+        assert_eq!(
+            page.total, 1,
+            "peer freshness must not hide a saved conflict"
+        );
+        assert!(
+            matches!(&page.rows[0], ism_core::dto::ConflictPageRow::Peer(row)
+            if row.state == ism_core::dto::RecoveryState::NeedsDecision
+                && !row.can_fix
+                && (row.code.as_deref() == Some("peer_recovery_unavailable")) == stale)
+        );
+        let actionable = super::recovery::outgoing(
+            &state,
+            &peer.id,
+            ism_core::dto::RecoveryKind::Conflict,
+            "stable-conflict",
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            actionable.state,
+            if stale {
+                ism_core::dto::RecoveryState::Waiting
+            } else {
+                ism_core::dto::RecoveryState::NeedsDecision
+            },
+            "action eligibility must still fail closed"
+        );
+    }
+}
+
+#[tokio::test]
 async fn conflict_page_paginates_local_and_peer_targets_without_a_cap() {
     let (mut a, mut b) = pair().await;
     stop_workers(&mut a).await;
@@ -4673,7 +4759,7 @@ async fn conflict_page_paginates_local_and_peer_targets_without_a_cap() {
     )
     .await
     .unwrap();
-    assert_eq!(review.total, 2);
+    assert_eq!(review.total, 3);
     assert_eq!(review.rows.len(), 1);
     let waiting = super::admin::page_conflicts(
         &a.state,
@@ -4686,11 +4772,8 @@ async fn conflict_page_paginates_local_and_peer_targets_without_a_cap() {
     )
     .await
     .unwrap();
-    assert_eq!(waiting.total, 1);
-    assert!(
-        matches!(&waiting.rows[0], ism_core::dto::ConflictPageRow::Peer(item)
-        if item.state == ism_core::dto::RecoveryState::Waiting)
-    );
+    assert_eq!(waiting.total, 0);
+    assert!(waiting.rows.is_empty());
     let resolved = super::admin::page_conflicts(
         &a.state,
         50,

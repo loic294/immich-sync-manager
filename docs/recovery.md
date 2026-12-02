@@ -4,6 +4,13 @@ ISM fails closed: sync recovery completes only after ISM verifies the filesystem
 bookkeeping, and any required Immich effects. Failed sync work enters a durable recovery queue
 automatically; the **Needs attention** tab also provides **Fix selected** and **Fix all**.
 
+The **Conflicts** review queue uses saved conflict status, not peer connection freshness.
+A peer conflict still needs review while its evidence is being refreshed or the peer is
+unavailable: its count and selection remain stable, but version decisions are disabled.
+ISM reports the unavailable evidence and prepares a fresh comparison when it becomes available.
+Actual saved status changes, such as a queued decision or completed resolution, still update
+the queue and its status filters.
+
 **Operations -> Background activity** shows recovery execution and peer forwarding alongside
 the tasks they depend on. Waiting entries explain unavailable evidence, mounts/peers, maintenance,
 or version decisions; related operation links open existing recovery details. Interrupted background
