@@ -5,6 +5,7 @@ import { events } from '@/api/events';
 import type { ConflictView } from '@/api/generated/ConflictView';
 import type { RecoveryTarget } from '@/api/generated/RecoveryTarget';
 import { confirmAction } from '@/components/confirm';
+import { toast } from '@/components/toast';
 import { mount } from '@/test/helpers';
 import { mockLiveSnapshots } from '@/test/live';
 import '@/pages/ism-conflicts-page';
@@ -735,6 +736,106 @@ describe('ism-conflicts-page', () => {
     );
   });
 
+  it.each([
+    ['Alpha', false],
+    ['Alpha', true],
+    ['Beta', false],
+  ] as const)(
+    'keeps %s across reversed owners and preserves unqueued selections (failure: %s)',
+    async (instance, failSecond) => {
+      const error = vi.spyOn(toast, 'error');
+      const peerTarget: RecoveryTarget = {
+        kind: 'conflict',
+        id: conflict.id,
+        peer_id: 'receiver-1',
+      };
+      const reversed = {
+        ...versions,
+        revision: 'd'.repeat(64),
+        receiving: [versions.source],
+        source: versions.receiving[0],
+      };
+      vi.spyOn(admin, 'recoveryVersions').mockImplementation(async (target) =>
+        target.peer_id ? reversed : versions,
+      );
+      vi.spyOn(api, 'get').mockResolvedValue({
+        rows: [
+          { owner: 'local', conflict },
+          {
+            owner: 'peer',
+            conflict: {
+              target: peerTarget,
+              title: 'peer-photo.jpg',
+              state: 'needs_decision',
+              code: 'choose_version',
+              can_fix: false,
+              can_dismiss: false,
+              detail: null,
+              replacement_operation_id: null,
+              local_instance: 'Beta',
+              peer_instance: 'Alpha',
+            },
+          },
+        ],
+        total: 2,
+      } as never);
+      const post = vi.spyOn(api, 'post');
+      post.mockResolvedValueOnce({
+        items: [{ target: { kind: 'conflict', id: conflict.id, peer_id: null }, state: 'queued' }],
+      } as never);
+      if (failSecond) post.mockRejectedValueOnce(new Error('Second decision unavailable'));
+      else
+        post.mockResolvedValueOnce({ items: [{ target: peerTarget, state: 'queued' }] } as never);
+      const page = await mount('ism-conflicts-page');
+      await vi.waitFor(() => expect(page.textContent).toContain('Select multiple'));
+      await enableSelection(page);
+      await vi.waitFor(() =>
+        expect(page.querySelectorAll('[aria-label^="Select "]')).toHaveLength(3),
+      );
+      page.querySelector<HTMLInputElement>('[aria-label="Select all open conflicts"]')?.click();
+      await vi.waitFor(() => expect(page.textContent).toContain('2 of 2 ready'));
+      const buttons = [
+        ...page.querySelectorAll<HTMLButtonElement>(
+          '[aria-label="Batch conflict decisions"] button',
+        ),
+      ];
+      expect(buttons.map((button) => button.textContent?.trim())).toEqual([
+        'Keep Alpha',
+        'Keep Beta',
+        'Keep both',
+      ]);
+      buttons.find((button) => button.textContent?.trim() === `Keep ${instance}`)?.click();
+      await vi.waitFor(() => expect(post).toHaveBeenCalledTimes(2));
+      expect(post).toHaveBeenNthCalledWith(1, '/api/admin/recovery/decisions', {
+        body: {
+          decisions: [
+            {
+              target: { kind: 'conflict', id: conflict.id, peer_id: null },
+              revision: versions.revision,
+            },
+          ],
+          resolution: instance === 'Alpha' ? 'keep_local' : 'keep_remote',
+        },
+      });
+      expect(post).toHaveBeenNthCalledWith(2, '/api/admin/recovery/decisions', {
+        body: {
+          decisions: [{ target: peerTarget, revision: reversed.revision }],
+          resolution: instance === 'Alpha' ? 'keep_remote' : 'keep_local',
+        },
+      });
+      await vi.waitFor(() => expect(page.selected.size).toBe(failSecond ? 1 : 0));
+      if (failSecond) {
+        expect([...page.selected.values()][0].owner).toBe('peer');
+        expect(error).toHaveBeenCalledWith('Second decision unavailable');
+      }
+      expect(vi.mocked(confirmAction)).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          title: `Keep ${instance} for 2 conflicts`,
+          confirmLabel: `Keep ${instance}`,
+        }),
+      );
+    },
+  );
   it('reviews peer-owned conflicts and keeps distinct targets across pages', async () => {
     const peerTarget = { kind: 'conflict', id: conflict.id, peer_id: 'receiver-1' };
     const peer = {
@@ -873,6 +974,19 @@ describe('ism-conflicts-page', () => {
       expect(page.textContent).toContain('The peer could not provide its version'),
     );
     expect(page.textContent).toContain('Try again');
+
+    await enableSelection(page);
+    page.querySelector<HTMLInputElement>('[aria-label="Select all open conflicts"]')?.click();
+    await page.updateComplete;
+    const buttons = [
+      ...page.querySelectorAll<HTMLButtonElement>('[aria-label="Batch conflict decisions"] button'),
+    ];
+    expect(buttons.map((button) => button.textContent?.trim())).toEqual([
+      'Keep Alpha',
+      'Keep Beta',
+      'Keep both',
+    ]);
+    expect(buttons.every((button) => button.disabled)).toBe(true);
 
     fail = false;
     [...page.querySelectorAll<HTMLButtonElement>('button')]

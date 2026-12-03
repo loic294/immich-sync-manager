@@ -3,6 +3,7 @@ import { admin } from '@/api/admin';
 import type { ConflictFilter } from '@/api/generated/ConflictFilter';
 import type { ConflictPageRow } from '@/api/generated/ConflictPageRow';
 import type { ConflictResolution } from '@/api/generated/ConflictResolution';
+import type { RecoveryDecision } from '@/api/generated/RecoveryDecision';
 import type { RecoveryTarget } from '@/api/generated/RecoveryTarget';
 import { IsmPage } from '@/base/ism-page';
 import { confirmAction } from '@/components/confirm';
@@ -23,20 +24,6 @@ const EXPLAIN: Readonly<Record<string, string>> = {
   folder_move: 'The peer moved a folder that cannot be moved the same way here.',
 };
 
-const RESOLUTIONS: readonly { value: ConflictResolution; hint: string }[] = [
-  {
-    value: 'keep_local',
-    hint: 'Synchronize this version and retain replaced content in ISM trash.',
-  },
-  {
-    value: 'keep_remote',
-    hint: "The receiving instance takes the source peer's version; replaced content goes to the trash.",
-  },
-  {
-    value: 'keep_both',
-    hint: 'Preserve both versions and synchronize the decision.',
-  },
-];
 const STATUS_FILTERS = [
   ['needs_decision', 'Needs review'],
   ['waiting', 'Waiting'],
@@ -265,51 +252,76 @@ export class IsmConflictsPage extends IsmPage {
   }
 
   /** Queue the reviewed revisions; recovery revalidates them before changing any files. */
-  private async decide(resolution: ConflictResolution, conflicts: readonly ConflictPageRow[]) {
-    const ready = conflicts.filter((c) => canCompare(c) && this.review.has(target(c)));
+  private async decide(
+    resolution: ConflictResolution,
+    conflicts: readonly ConflictPageRow[],
+    instance?: string,
+  ) {
+    const ready = conflicts.filter(
+      (c) =>
+        canCompare(c) &&
+        this.review.has(target(c)) &&
+        (instance === undefined || this.instanceResolution(c, instance) !== undefined),
+    );
     if (!ready.length) return;
-    const decisions = ready.map((c) => {
+    const groups = new Map<ConflictResolution, RecoveryDecision[]>();
+    for (const c of ready) {
       const versions = this.review.get(target(c));
       if (!versions) throw new Error('Current version evidence is unavailable.');
-      return { target: target(c), revision: versions.revision };
-    });
-    const label = this.choiceLabel(ready, resolution);
-    const hint = RESOLUTIONS.find((r) => r.value === resolution)?.hint ?? '';
+      const relative = instance === undefined ? resolution : this.instanceResolution(c, instance);
+      if (!relative)
+        throw new Error('The chosen instance is unavailable in the reviewed versions.');
+      const decisions = groups.get(relative) ?? [];
+      decisions.push({ target: target(c), revision: versions.revision });
+      groups.set(relative, decisions);
+    }
+    const label = instance === undefined ? this.choiceLabel(ready, resolution) : `Keep ${instance}`;
+    const hint =
+      resolution === 'keep_both'
+        ? 'Preserve both versions and synchronize the decision.'
+        : 'Synchronize this version and retain replaced content in ISM trash.';
     const notReady = conflicts.length - ready.length;
+    const skipped =
+      instance === undefined
+        ? 'are not ready'
+        : `are not ready or have no unambiguous ${instance} version`;
     const ok = await confirmAction({
       title: ready.length === 1 ? label : `${label} for ${ready.length} conflicts`,
       message: `${ready.length === 1 ? `${title(ready[0])}\n\n` : ''}${hint}${
         notReady
-          ? `\n\n${notReady} selected conflicts are not ready and will remain selected. Revisit their pages to refresh or retry their evidence.`
+          ? `\n\n${notReady} selected conflicts ${skipped} and will remain selected. Revisit their pages to refresh or retry their evidence.`
           : ''
       }`,
       confirmLabel: label,
     });
     if (!ok) return;
     const admitted: string[] = [];
-    const done = await this.act(`decide:${resolution}`, async () => {
-      const result = await admin.decideIssues({ decisions, resolution });
-      for (const item of result.items) {
-        if (['queued', 'fixing', 'fixed'].includes(item.state))
-          admitted.push(targetKey(item.target));
+    const done = await this.act(`decide:${instance ?? resolution}`, async () => {
+      for (const [resolution, decisions] of groups) {
+        const result = await admin.decideIssues({ decisions, resolution });
+        for (const item of result.items) {
+          if (['queued', 'fixing', 'fixed'].includes(item.state))
+            admitted.push(targetKey(item.target));
+        }
+        this.select(admitted, false);
+        const deferred = result.items.find((item) => !admitted.includes(targetKey(item.target)));
+        if (deferred)
+          toast.warning(
+            deferred.detail ?? 'Some decisions could not be queued and remain selected.',
+          );
       }
-      const deferred = result.items.find((item) => !admitted.includes(targetKey(item.target)));
-      if (deferred)
-        toast.warning(deferred.detail ?? 'Some decisions could not be queued and remain selected.');
     });
-    if (done) {
-      this.select(admitted, false);
-      if (admitted.length)
-        toast.success(
-          admitted.length === 1
-            ? 'Version decision queued.'
-            : `${admitted.length} version decisions queued.`,
-        );
-      if (notReady)
-        toast.warning(
-          `${notReady} selected conflicts still need evidence. Revisit their pages to refresh or retry.`,
-        );
-    }
+    if (admitted.length)
+      toast.success(
+        admitted.length === 1
+          ? 'Version decision queued.'
+          : `${admitted.length} version decisions queued.`,
+      );
+    if (!done && admitted.length) await this.reload();
+    if (done && notReady)
+      toast.warning(
+        `${notReady} selected conflicts ${skipped} and remain selected. Revisit their pages to refresh or retry.`,
+      );
   }
 
   private choiceLabel(conflicts: readonly ConflictPageRow[], resolution: ConflictResolution) {
@@ -323,8 +335,31 @@ export class IsmConflictsPage extends IsmPage {
           : [versions.source.instance];
       }),
     );
-    if (names.size === 1) return `Keep ${[...names][0]}`;
-    return resolution === 'keep_local' ? 'Keep receiving instances' : 'Keep source peers';
+    return `Keep ${[...names].join(' / ')}`;
+  }
+
+  private instanceNames(c: ConflictPageRow) {
+    const versions = this.review.get(target(c));
+    if (versions)
+      return [...versions.receiving.map((side) => side.instance), versions.source.instance];
+    return c.owner === 'local'
+      ? [c.conflict.local.instance, c.conflict.remote.instance]
+      : [c.conflict.local_instance, c.conflict.peer_instance].filter(
+          (name): name is string => !!name,
+        );
+  }
+
+  private instanceResolution(c: ConflictPageRow, instance: string): ConflictResolution | undefined {
+    const versions = this.review.get(target(c));
+    if (!versions) return undefined;
+    const source = versions.source.instance === instance;
+    const receiving =
+      versions.receiving.length > 0 &&
+      versions.receiving.every((side) => side.instance === instance);
+    if (source && !versions.receiving.some((side) => side.instance === instance))
+      return 'keep_remote';
+    if (receiving && !source) return 'keep_local';
+    return undefined;
   }
 
   private queueItem(c: ConflictPageRow) {
@@ -436,6 +471,7 @@ export class IsmConflictsPage extends IsmPage {
       </div>`;
     const chosenHere = open.filter((conflict) => this.selected.has(key(conflict)));
     const reviewed = chosen.filter((c) => canCompare(c) && this.review.has(target(c))).length;
+    const instances = [...new Set(chosen.flatMap((c) => this.instanceNames(c)))].sort();
     const all = open.length > 0 && chosenHere.length === open.length;
     return html`<div class="flex flex-none flex-wrap items-center gap-2" aria-label="Batch conflict decisions">
       <label class="inline-flex items-center gap-2 max-sm:min-h-11">
@@ -448,12 +484,17 @@ export class IsmConflictsPage extends IsmPage {
       ${
         chosen.length
           ? html`<span class="text-sm text-base-content/70">${reviewed} of ${chosen.length} ready</span>
-        ${RESOLUTIONS.map(
-          (
-            r,
-          ) => html`<button class="btn btn-sm max-sm:min-h-11" ?disabled=${!!this.busy || !reviewed}
-            @click=${() => this.decide(r.value, chosen)}>${this.spin(`decide:${r.value}`)}${this.choiceLabel(chosen, r.value)}</button>`,
+        ${instances.map(
+          (instance) => html`<button class="btn btn-sm max-sm:min-h-11"
+            ?disabled=${!!this.busy || !chosen.some((c) => canCompare(c) && this.review.has(target(c)) && this.instanceResolution(c, instance) !== undefined)}
+            @click=${() => this.decide('keep_local', chosen, instance)}>${this.spin(`decide:${instance}`)}Keep ${instance}</button>`,
         )}`
+          : nothing
+      }
+      ${
+        chosen.length
+          ? html`<button class="btn btn-sm max-sm:min-h-11" ?disabled=${!!this.busy || !reviewed}
+        @click=${() => this.decide('keep_both', chosen)}>${this.spin('decide:keep_both')}Keep both</button>`
           : nothing
       }
     </div>`;

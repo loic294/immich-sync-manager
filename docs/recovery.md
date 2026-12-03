@@ -11,6 +11,12 @@ ISM reports the unavailable evidence and prepares a fresh comparison when it bec
 Actual saved status changes, such as a queued decision or completed resolution, still update
 the queue and its status filters.
 
+Conflict decision buttons name the instance whose version will be kept. A batch choice keeps
+that named instance's version even when the selection mixes conflicts owned by different
+instances. Conflicts without ready, unambiguous evidence for that instance remain selected.
+If part of a batch cannot be queued, only confirmed queued decisions are removed from the
+selection; the failure is reported without undoing decisions already admitted.
+
 **Operations -> Background activity** shows recovery execution and peer forwarding alongside
 the tasks they depend on. Waiting entries explain unavailable evidence, mounts/peers, maintenance,
 or version decisions; related operation links open existing recovery details. Interrupted background
