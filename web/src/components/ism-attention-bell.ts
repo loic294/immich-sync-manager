@@ -2,11 +2,10 @@ import { effect } from '@preact/signals-core';
 import { html, nothing } from 'lit';
 import { IsmElement } from '@/base/ism-element';
 import {
-  attentionError,
   dismissAllNotifications,
   dismissNotification,
   displayedAttentionError,
-  notifications,
+  displayedNotifications,
   refreshAttention,
 } from '@/stores/attention';
 import '@/components/ism-icon';
@@ -17,8 +16,7 @@ export class IsmAttentionBell extends IsmElement {
   override connectedCallback() {
     super.connectedCallback();
     this.stopSignals = effect(() => {
-      notifications.value;
-      attentionError.value;
+      displayedNotifications.value;
       displayedAttentionError.value;
       this.requestUpdate();
     });
@@ -31,7 +29,7 @@ export class IsmAttentionBell extends IsmElement {
   }
 
   protected override render() {
-    const items = notifications.value;
+    const items = displayedNotifications.value;
     const count = items.length;
     return html`
       <details class="dropdown dropdown-end">
@@ -58,7 +56,7 @@ export class IsmAttentionBell extends IsmElement {
           }
           ${
             count === 0 && !displayedAttentionError.value
-              ? html`<p class="px-4 py-6 text-center text-sm text-base-content/70">${attentionError.value ? 'Checking notification status.' : 'You’re all caught up.'}</p>`
+              ? html`<p class="px-4 py-6 text-center text-sm text-base-content/70">No notifications to show.</p>`
               : items.map(
                   (
                     item,

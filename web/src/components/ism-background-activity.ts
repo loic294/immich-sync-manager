@@ -707,7 +707,7 @@ export class IsmBackgroundActivity extends IsmPage {
                 <span class="flex min-w-0 flex-wrap items-baseline gap-2">
                   <span class="min-w-0 font-medium">${activityTitle(task)}</span>
                   ${!task.resource || (task.task_key.startsWith('recovery:conflict:') && task.resource === 'conflict') ? nothing : html`<span class="badge badge-primary badge-sm h-auto max-w-full break-words whitespace-normal" title=${task.resource} aria-label=${`Destination: ${task.resource}`}>${task.resource}</span>`}
-                  <span class="badge badge-primary badge-outline badge-sm" aria-label=${`Operation type: ${operationScope(task)}`}>${operationScope(task)}</span>
+                  <span class=${operationScope(task) === 'Remote' ? 'badge badge-info badge-outline badge-sm' : 'badge badge-accent badge-outline badge-sm'} aria-label=${`Operation type: ${operationScope(task)}`}>${operationScope(task)}</span>
                   ${
                     task.status === 'waiting'
                       ? this.waitingBadges(task)

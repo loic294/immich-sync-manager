@@ -5,6 +5,7 @@ import {
   blockers,
   displayedAttentionError,
   displayedBlockers,
+  displayedNotifications,
   notifications,
 } from '@/stores/attention';
 import { mount } from '@/test/helpers';
@@ -28,6 +29,7 @@ const item: AttentionItem = {
 afterEach(() => {
   blockers.value = [];
   notifications.value = [];
+  displayedNotifications.value = [];
   attentionError.value = false;
   displayedAttentionError.value = false;
   displayedBlockers.value = [];
@@ -35,22 +37,17 @@ afterEach(() => {
 });
 
 describe('admin attention', () => {
-  it('dismisses one or all notices without removing the active banner', async () => {
+  it('renders settled notices and counts independently of the active banner', async () => {
     blockers.value = [item];
     displayedBlockers.value = [item];
     notifications.value = [item, { ...item, id: 'other', title: 'Another issue' }];
+    displayedNotifications.value = notifications.value;
     const bell = await mount('ism-attention-bell');
     const banners = await mount('ism-blocker-banners');
-    bell.querySelector<HTMLButtonElement>('[aria-label="Dismiss: 1 file needs a choice"]')?.click();
-    await bell.updateComplete;
-    expect(bell.textContent).not.toContain('1 file needs a choice');
+    expect(bell.querySelector('summary')?.getAttribute('aria-label')).toBe('2 notifications');
+    expect(bell.textContent).toContain('1 file needs a choice');
     expect(bell.textContent).toContain('Another issue');
     expect(banners.textContent).toContain('1 file needs a choice');
-    [...bell.querySelectorAll('button')]
-      .find((button) => button.textContent?.includes('Dismiss all'))
-      ?.click();
-    await bell.updateComplete;
-    expect(bell.textContent).toContain('all caught up');
     expect(banners.querySelector('a')?.getAttribute('href')).toBe('/conflicts');
   });
 
@@ -69,7 +66,7 @@ describe('admin attention', () => {
     attentionError.value = true;
     const bell = await mount('ism-attention-bell');
     const banners = await mount('ism-blocker-banners');
-    expect(bell.textContent).toContain('Checking notification status.');
+    expect(bell.textContent).toContain('No notifications to show.');
     expect(bell.textContent).not.toContain('all caught up');
     expect(bell.querySelector('[role="alert"]')).toBeNull();
     expect(banners.querySelector('[role="alert"]')).toBeNull();
@@ -80,6 +77,7 @@ describe('admin attention', () => {
     blockers.value = [remote];
     displayedBlockers.value = [remote];
     notifications.value = [remote];
+    displayedNotifications.value = notifications.value;
     const bell = await mount('ism-attention-bell');
     const banners = await mount('ism-blocker-banners');
     expect(bell.querySelector('a')?.getAttribute('rel')).toBe('external');

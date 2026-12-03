@@ -4,7 +4,12 @@ import { events } from '@/api/events';
 import type { BackgroundActivity } from '@/api/generated/BackgroundActivity';
 import type { SessionInfo } from '@/api/generated/SessionInfo';
 import type { AppRoute } from '@/app/routes';
-import { blockers, displayedBlockers } from '@/stores/attention';
+import {
+  attentionError,
+  blockers,
+  displayedAttentionError,
+  displayedBlockers,
+} from '@/stores/attention';
 import { session } from '@/stores/session';
 import { mount } from '@/test/helpers';
 import '@/app/ism-app';
@@ -145,6 +150,8 @@ describe('ism-app', () => {
         notifiable: true,
       },
     ];
+    await app.updateComplete;
+    expect(app.querySelector('ism-blocker-banners')).toBeNull();
     displayedBlockers.value = blockers.value;
     for (const path of ['/overview', '/operations', '/sync']) {
       window.history.pushState(null, '', path);
@@ -153,6 +160,22 @@ describe('ism-app', () => {
       await app.querySelector('ism-blocker-banners')?.updateComplete;
       expect(app.querySelector('ism-blocker-banners')?.textContent).toContain('Sync is waiting');
     }
+    blockers.value = [];
+    await app.updateComplete;
+    expect(app.querySelector('ism-blocker-banners')).not.toBeNull();
+    displayedBlockers.value = [];
+    attentionError.value = true;
+    await app.updateComplete;
+    expect(app.querySelector('ism-blocker-banners')).toBeNull();
+    displayedAttentionError.value = true;
+    await app.updateComplete;
+    expect(app.querySelector('ism-blocker-banners')).not.toBeNull();
+    attentionError.value = false;
+    await app.updateComplete;
+    expect(app.querySelector('ism-blocker-banners')).not.toBeNull();
+    displayedAttentionError.value = false;
+    await app.updateComplete;
+    expect(app.querySelector('ism-blocker-banners')).toBeNull();
     window.history.pushState(null, '', '/settings');
     window.dispatchEvent(new PopStateEvent('popstate'));
     await until(() => expect(app.querySelector('ism-blocker-banners')).toBeNull());

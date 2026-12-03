@@ -39,20 +39,33 @@ export const blockers = signal<AttentionItem[]>([]);
 export const notifications = signal<AttentionItem[]>([]);
 export const attentionError = signal(false);
 export const displayedBlockers = signal<AttentionItem[]>([]);
+export const displayedNotifications = signal<AttentionItem[]>([]);
 export const displayedAttentionError = signal(false);
+const attentionSignature = (item: AttentionItem) =>
+  `${item.title}\0${item.detail}\0${item.href}\0${item.action}\0${Boolean(item.stale)}`;
+const attentionObservations = (item: AttentionItem) =>
+  /(_failed|_unavailable)$/.test(item.code) ||
+  item.code === 'peer_offline' ||
+  item.code === 'worker_stalled'
+    ? WARNING_OBSERVATIONS
+    : 1;
 const blockerPresentation = new SettledItems<AttentionItem>(
   (item) => item.id,
-  (item) => `${item.title}\0${item.detail}\0${item.href}\0${Boolean(item.stale)}`,
+  attentionSignature,
   (items) => {
     displayedBlockers.value = items;
   },
   false,
-  (item) =>
-    /(_failed|_unavailable)$/.test(item.code) ||
-    item.code === 'peer_offline' ||
-    item.code === 'worker_stalled'
-      ? WARNING_OBSERVATIONS
-      : 1,
+  attentionObservations,
+);
+const notificationPresentation = new SettledItems<AttentionItem>(
+  (item) => item.id,
+  attentionSignature,
+  (items) => {
+    displayedNotifications.value = items;
+  },
+  false,
+  attentionObservations,
 );
 const errorPresentation = new SettledItems<string>(
   (error) => error,
@@ -65,6 +78,7 @@ const errorPresentation = new SettledItems<string>(
 
 function presentAttention() {
   blockerPresentation.observe(blockers.value);
+  notificationPresentation.observe(notifications.value);
   errorPresentation.observe(attentionError.value ? ['unavailable'] : []);
 }
 
@@ -238,21 +252,26 @@ export function startAttention(): () => void {
     notifications.value = [];
     attentionError.value = false;
     blockerPresentation.clear();
+    notificationPresentation.clear();
     errorPresentation.clear();
   };
 }
 
 export function dismissNotification(id: string) {
-  const entry = notifications.value.find((item) => item.id === id);
+  const entry =
+    displayedNotifications.value.find((item) => item.id === id) ??
+    notifications.value.find((item) => item.id === id);
   if (!entry) return;
   dismissed.set(id, { code: entry.code, owner: entry.owner, peerId: entry.peerId });
   saveDismissed();
   notifications.value = notifications.value.filter((entry) => entry.id !== id);
+  notificationPresentation.remove(id);
 }
 
 export function dismissAllNotifications() {
-  for (const entry of notifications.value)
+  for (const entry of [...displayedNotifications.value, ...notifications.value])
     dismissed.set(entry.id, { code: entry.code, owner: entry.owner, peerId: entry.peerId });
   saveDismissed();
   notifications.value = [];
+  notificationPresentation.clear();
 }

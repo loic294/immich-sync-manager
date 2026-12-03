@@ -125,6 +125,11 @@ describe('background activity', () => {
       expect(summaries).toHaveLength(2);
       for (const summary of summaries) {
         expect(summary.querySelector('[aria-label^="Operation type:"]')?.textContent).toBe(scope);
+        expect(
+          summary
+            .querySelector(`[aria-label="Operation type: ${scope}"]`)
+            ?.classList.contains(scope === 'Remote' ? 'badge-info' : 'badge-accent'),
+        ).toBe(true);
         if (resource !== 'conflict') {
           const destination = summary.querySelector('[aria-label^="Destination:"]');
           expect(destination?.textContent).toBe(resource);

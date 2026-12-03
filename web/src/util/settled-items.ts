@@ -71,6 +71,12 @@ export class SettledItems<T> {
     if (Number.isFinite(next)) this.timer = setTimeout(() => this.settle(), next - now);
   }
 
+  remove(key: string) {
+    this.pending.delete(key);
+    this.visible.delete(key);
+    this.settle();
+  }
+
   clear() {
     clearTimeout(this.timer);
     this.pending.clear();

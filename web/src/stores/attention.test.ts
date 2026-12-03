@@ -13,7 +13,9 @@ import {
   refreshAttention,
   startAttention,
 } from '@/stores/attention';
+import { mount } from '@/test/helpers';
 import { mockLiveSnapshots } from '@/test/live';
+import '@/components/ism-attention-bell';
 
 const row: AttentionItem = {
   id: 'peer:beta',
@@ -60,6 +62,121 @@ describe('attention snapshots', () => {
   beforeEach(() => {
     live = mockLiveSnapshots();
   });
+  it('settles notification additions, content, removals and order without delaying dismissal', async () => {
+    vi.useFakeTimers();
+    vi.spyOn(api, 'get').mockResolvedValue({ ...snapshot, items: [] });
+    const stop = startAttention();
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      const bell = await mount('ism-attention-bell');
+      const second = { ...row, id: 'peer:gamma', title: 'Sync is waiting for Gamma' };
+      const pushed = { ...snapshot, items: [row, second] };
+      for (let i = 0; i < 3; i++) {
+        live.push('/attention', pushed);
+        await vi.advanceTimersByTimeAsync(0);
+      }
+      await vi.advanceTimersByTimeAsync(14_999);
+      expect(bell.querySelectorAll('article')).toHaveLength(0);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(
+        [...bell.querySelectorAll('article p.font-medium')].map((node) => node.textContent),
+      ).toEqual([row.title, second.title]);
+      live.push('/attention', {
+        ...snapshot,
+        items: [second, { ...row, message: 'A new explanation.' }],
+      });
+      await vi.advanceTimersByTimeAsync(14_999);
+      expect(bell.textContent).toContain(row.message);
+      await vi.advanceTimersByTimeAsync(1);
+      // Failure detail changes need fresh repeated evidence too.
+      expect(bell.textContent).not.toContain('A new explanation.');
+      for (let i = 0; i < 2; i++) {
+        live.push('/attention', {
+          ...snapshot,
+          items: [second, { ...row, message: 'A new explanation.' }],
+        });
+        await vi.advanceTimersByTimeAsync(0);
+      }
+      expect(
+        [...bell.querySelectorAll('article p.font-medium')].map((node) => node.textContent),
+      ).toEqual([row.title, second.title]);
+      expect(bell.textContent).toContain('A new explanation.');
+      live.push('/attention', { ...snapshot, items: [] });
+      await vi.advanceTimersByTimeAsync(14_999);
+      expect(bell.querySelectorAll('article')).toHaveLength(2);
+      live.push('/attention', pushed);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(bell.querySelectorAll('article')).toHaveLength(2);
+      bell.querySelector<HTMLButtonElement>(`[aria-label="Dismiss: ${row.title}"]`)?.click();
+      await bell.updateComplete;
+      expect(bell.querySelectorAll('article')).toHaveLength(1);
+      [...bell.querySelectorAll('button')]
+        .find((button) => button.textContent?.includes('Dismiss all'))
+        ?.click();
+      await bell.updateComplete;
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(bell.querySelectorAll('article')).toHaveLength(0);
+      expect(displayedBlockers.value).toHaveLength(2);
+    } finally {
+      stop();
+    }
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('settles notification recovery but dismisses a notice even while its removal is pending', async () => {
+    vi.useFakeTimers();
+    const decision = { ...row, code: 'recovery_decision' as const };
+    vi.spyOn(api, 'get').mockResolvedValue({ ...snapshot, items: [decision] });
+    const stop = startAttention();
+    try {
+      await vi.advanceTimersByTimeAsync(15_000);
+      const bell = await mount('ism-attention-bell');
+      expect(bell.querySelectorAll('article')).toHaveLength(1);
+      live.push('/attention', { ...snapshot, items: [] });
+      await vi.advanceTimersByTimeAsync(14_999);
+      expect(bell.querySelectorAll('article')).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(bell.querySelectorAll('article')).toHaveLength(0);
+      live.push('/attention', { ...snapshot, items: [decision] });
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(bell.querySelectorAll('article')).toHaveLength(1);
+      live.push('/attention', { ...snapshot, items: [] });
+      await vi.advanceTimersByTimeAsync(0);
+      bell.querySelector<HTMLButtonElement>(`[aria-label="Dismiss: ${row.title}"]`)?.click();
+      await bell.updateComplete;
+      expect(bell.querySelectorAll('article')).toHaveLength(0);
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(bell.querySelectorAll('article')).toHaveLength(0);
+    } finally {
+      stop();
+    }
+  });
+
+  it('never shows transient notices or warnings supported by only one observation', async () => {
+    vi.useFakeTimers();
+    vi.spyOn(api, 'get').mockResolvedValue({ ...snapshot, items: [] });
+    const stop = startAttention();
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      const bell = await mount('ism-attention-bell');
+      live.push('/attention', snapshot);
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(bell.querySelectorAll('article')).toHaveLength(0);
+      live.push('/attention', { ...snapshot, items: [] });
+      await vi.advanceTimersByTimeAsync(0);
+      for (let i = 0; i < 3; i++) {
+        live.push('/attention', snapshot);
+        await vi.advanceTimersByTimeAsync(0);
+      }
+      await vi.advanceTimersByTimeAsync(10_000);
+      live.push('/attention', { ...snapshot, items: [] });
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(bell.querySelectorAll('article')).toHaveLength(0);
+    } finally {
+      stop();
+    }
+  });
+
   it('settles status cards and requires repeated unavailable observations before warning', async () => {
     vi.useFakeTimers();
     vi.spyOn(api, 'get').mockResolvedValue({ ...snapshot, items: [] });

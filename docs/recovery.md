@@ -29,6 +29,9 @@ observations as well as 15 seconds; brief failures do not flash banners. Confirm
 and dependencies settle after 15 seconds without needing another failure. Current tasks keep
 their first-seen order, with new tasks appended. A retry replaces the old attempt in the
 current tabs without resolving its saved failure until a later outcome is recorded.
+The notification bell uses the same settling and repeated-failure confirmation for its count,
+notice content, and ordering. Dismissals take effect immediately. Banner spacing follows only
+settled, visible warnings, so unconfirmed status changes do not leave a shifting empty gap.
 
 Background run phases, counters, and outcomes are diagnostic reporting, buffered in memory
 and flushed to PostgreSQL every second without holding up workers. This normal buffer is not
