@@ -1214,6 +1214,7 @@ async fn native_watcher_reports_outside_changes() {
             container_path: base.to_str().unwrap().to_owned(),
             mode: WatchMode::Native,
             interval: 60,
+            subfolders: Vec::new(),
         },
     ));
     let mut ready = false;
@@ -1247,6 +1248,193 @@ async fn native_watcher_reports_outside_changes() {
     assert_eq!(status.effective_mode.as_deref(), Some("native"));
 }
 
+#[tokio::test]
+async fn subfolder_rules_validate_and_persist_without_scanning_other_scopes() {
+    let (dir, state, _server, _fake) = setup().await;
+    let (root, base) = map_root(&state, dir.path()).await;
+    std::fs::create_dir_all(base.join("trip/archive")).unwrap();
+    std::fs::write(base.join("root.jpg"), "old").unwrap();
+    std::fs::write(base.join("trip/photo.jpg"), "old").unwrap();
+    std::fs::write(base.join("trip/archive/photo.jpg"), "old").unwrap();
+    full_pass(&state, &root).await;
+    let mut input = WatchSettingsInput {
+        mode: WatchMode::Poll,
+        poll_interval_secs: 60,
+        subfolders: vec![
+            SubfolderWatchSettings {
+                path: "trip".into(),
+                mode: WatchMode::Poll,
+                poll_interval_secs: 600,
+            },
+            SubfolderWatchSettings {
+                path: "trip/archive".into(),
+                mode: WatchMode::Native,
+                poll_interval_secs: 1800,
+            },
+        ],
+    };
+    set_settings(&state, "photos", &input).await.unwrap();
+    let spec = desired(&state).await.unwrap().remove("photos").unwrap();
+    assert_eq!(spec.subfolders, input.subfolders);
+    let mut scopes = schedules(&spec, false);
+    assert_eq!(scopes[0].interval, Duration::from_secs(60));
+    assert_eq!(scopes[1].interval, Duration::from_secs(600));
+    assert_eq!(scopes[2].effective, WatchMode::Native);
+    assert!(!scopes[0].owns("trip/photo.jpg"));
+    assert!(scopes[0].owns("trip-other/photo.jpg"));
+    assert!(!scopes[1].owns("trip/archive/photo.jpg"));
+    assert!(scopes[2].owns("trip/archive/nested/photo.jpg"));
+    for scope in &mut scopes {
+        scope.reschedule();
+    }
+    assert!(scopes[0].next < scopes[1].next && scopes[1].next < scopes[2].next);
+
+    for path in ["root.jpg", "trip/photo.jpg", "trip/archive/photo.jpg"] {
+        std::fs::write(base.join(path), "new contents").unwrap();
+    }
+    for (index, expected) in ["root.jpg", "trip/photo.jpg", "trip/archive/photo.jpg"]
+        .into_iter()
+        .enumerate()
+    {
+        let scope = &scopes[index];
+        assert_eq!(
+            changes(
+                pass_excluding(&state, &root, scope.scope(), &scope.excluded)
+                    .await
+                    .unwrap()
+            ),
+            [(expected.to_owned(), ChangeKind::Changed)]
+        );
+    }
+    assert!(changes(full_pass(&state, &root).await).is_empty());
+    for path in [
+        "",
+        "/trip",
+        "../trip",
+        "trip//archive",
+        ".ism-trash",
+        "root.jpg",
+    ] {
+        input.subfolders[0].path = path.into();
+        assert!(
+            set_settings(&state, "photos", &input).await.is_err(),
+            "{path}"
+        );
+    }
+    input.subfolders[0] = input.subfolders[1].clone();
+    assert!(
+        set_settings(&state, "photos", &input).await.is_err(),
+        "duplicate"
+    );
+    input.subfolders[0].path = "other".into();
+    input.subfolders[0].poll_interval_secs = 59;
+    assert!(
+        set_settings(&state, "photos", &input).await.is_err(),
+        "interval"
+    );
+    assert_eq!(subfolders(&state, "photos").await.unwrap(), spec.subfolders);
+    std::fs::remove_file(base.join("trip/archive/photo.jpg")).unwrap();
+    assert!(matches!(
+        pass_excluding(&state, &root, Some("trip/archive"), &[])
+            .await
+            .unwrap(),
+        PassOutcome::Paused(_)
+    ));
+    assert_eq!(
+        poll::load(&state, "photos", Some("trip/archive"))
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn manual_sync_preserves_active_work_and_cannot_be_postponed_by_automatic_changes() {
+    let (dir, state, _server, _fake) = setup().await;
+    let (_root, _base) = map_root(&state, dir.path()).await;
+    scheduler::request_work(
+        &state,
+        "s1",
+        "lib1",
+        "Automatic",
+        &[folder_work("/library/trip")],
+    )
+    .await
+    .unwrap();
+    sqlx::query("UPDATE scan_schedule SET running = TRUE, running_through = (SELECT MAX(id) FROM scan_work)")
+                .execute(&state.db).await.unwrap();
+    let through: i64 = sqlx::query_scalar("SELECT running_through FROM scan_schedule")
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+    request_sync(&state, "photos").await.unwrap();
+    let mut task = Task {
+        state: state.clone(),
+        root_id: "photos".into(),
+        effective: WatchMode::Poll,
+        interval: Duration::from_secs(60),
+        mode_warning: None,
+        paused: false,
+    };
+    task.manual_sync().await.unwrap();
+    let due = due_at(&state).await.unwrap();
+    scheduler::request_work_at(
+        &state,
+        "s1",
+        "lib1",
+        "Later",
+        &[folder_work("/library/other")],
+        due + 10_000,
+    )
+    .await
+    .unwrap();
+    let (running, running_through, priority): (bool, i64, bool) =
+        sqlx::query_as("SELECT running, running_through, priority FROM scan_schedule")
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+    assert!(running && priority);
+    assert_eq!(running_through, through);
+    assert_eq!(due_at(&state).await, Some(due));
+    assert!(!status_views(&state).await.unwrap()["photos"].sync_pending);
+    let pending: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM scan_work WHERE id > $1")
+        .bind(through)
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+    assert_eq!(
+        pending, 2,
+        "manual and later work are retained after the active batch"
+    );
+}
+
+#[tokio::test]
+async fn manual_sync_remains_pending_when_detection_is_paused() {
+    let (dir, state, _server, _fake) = setup().await;
+    let (root, base) = map_root(&state, dir.path()).await;
+    std::fs::write(base.join("trip/a.jpg"), "a").unwrap();
+    full_pass(&state, &root).await;
+    std::fs::remove_file(base.join("trip/a.jpg")).unwrap();
+    request_sync(&state, "photos").await.unwrap();
+    let mut task = Task {
+        state: state.clone(),
+        root_id: "photos".into(),
+        effective: WatchMode::Poll,
+        interval: Duration::from_secs(60),
+        mode_warning: None,
+        paused: false,
+    };
+    assert!(task.manual_sync().await.is_err());
+    assert!(status_views(&state).await.unwrap()["photos"].sync_pending);
+    assert_eq!(due_at(&state).await, None);
+    assert_eq!(poll::load(&state, "photos", None).await.unwrap().len(), 1);
+    reset_baseline(&state, "photos").await.unwrap();
+    task.manual_sync().await.unwrap();
+    assert!(!status_views(&state).await.unwrap()["photos"].sync_pending);
+    assert!(due_at(&state).await.is_some());
+}
+
 #[test]
 fn scopes_collapse_to_parents() {
     let paths: BTreeSet<String> = ["a", "a/b", "a/b/c.jpg", "ab/x.jpg", "c/d.jpg"]
@@ -1254,6 +1442,134 @@ fn scopes_collapse_to_parents() {
         .map(str::to_owned)
         .collect();
     assert_eq!(collapse(&paths), ["a", "ab/x.jpg", "c/d.jpg"]);
+}
+
+#[tokio::test]
+async fn native_subfolder_events_leave_polling_parent_alone_and_manual_sync_wakes_it() {
+    let (dir, state, _server, _fake) = setup().await;
+    let (_root, base) = map_root(&state, dir.path()).await;
+    let worker = tokio::spawn(root_task(
+        state.clone(),
+        "photos".into(),
+        Spec {
+            container_path: base.to_str().unwrap().into(),
+            mode: WatchMode::Poll,
+            interval: 60,
+            subfolders: vec![SubfolderWatchSettings {
+                path: "trip".into(),
+                mode: WatchMode::Native,
+                poll_interval_secs: 600,
+            }],
+        },
+    ));
+    for _ in 0..200 {
+        if load_status(&state, "photos")
+            .await
+            .unwrap()
+            .last_pass_at
+            .is_some()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    std::fs::write(base.join("trip/new.jpg"), "subfolder").unwrap();
+    std::fs::write(base.join("parent.jpg"), "parent").unwrap();
+    let mut found = false;
+    for _ in 0..250 {
+        if poll::load(&state, "photos", Some("trip"))
+            .await
+            .unwrap()
+            .contains_key("trip/new.jpg")
+        {
+            found = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(found, "subfolder watch must work when the parent polls");
+    assert!(
+        poll::load(&state, "photos", Some("parent.jpg"))
+            .await
+            .unwrap()
+            .is_empty(),
+        "native events must not scan a polling parent early"
+    );
+    request_sync(&state, "photos").await.unwrap();
+    let mut synced = false;
+    for _ in 0..250 {
+        if !status_views(&state).await.unwrap()["photos"].sync_pending {
+            synced = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    worker.abort();
+    let _ = worker.await;
+    assert!(synced, "manual sync must wake a sleeping watcher");
+    assert!(
+        poll::load(&state, "photos", Some("parent.jpg"))
+            .await
+            .unwrap()
+            .contains_key("parent.jpg")
+    );
+}
+
+#[tokio::test]
+async fn priority_batch_is_claimed_next_without_preclaiming_other_libraries() {
+    let (_dir, state, _server, _fake) = setup().await;
+    for (library, running, priority) in [
+        ("active", true, false),
+        ("automatic", false, false),
+        ("manual", false, true),
+    ] {
+        sqlx::query(
+            "INSERT INTO scan_schedule(library_id, server_id, due_at, running, priority)
+             VALUES($1, 's1', 1, $2, $3)",
+        )
+        .bind(library)
+        .bind(running)
+        .bind(priority)
+        .execute(&state.db)
+        .await
+        .unwrap();
+    }
+    scheduler::step(&state, 1000).await.unwrap();
+    let running: Vec<String> =
+        sqlx::query_scalar("SELECT library_id FROM scan_schedule WHERE running")
+            .fetch_all(&state.db)
+            .await
+            .unwrap();
+    assert_eq!(running, ["active"]);
+    sqlx::query(
+        "UPDATE scan_schedule SET running = FALSE, due_at = NULL WHERE library_id = 'active'",
+    )
+    .execute(&state.db)
+    .await
+    .unwrap();
+    // Keep the claimed task waiting so its database state remains observable.
+    let guard = state.maintenance_lock.lock().await;
+    scheduler::step(&state, 1000).await.unwrap();
+    let running: Vec<String> =
+        sqlx::query_scalar("SELECT library_id FROM scan_schedule WHERE running")
+            .fetch_all(&state.db)
+            .await
+            .unwrap();
+    assert_eq!(running, ["manual"]);
+    drop(guard);
+    for _ in 0..200 {
+        let running: bool =
+            sqlx::query_scalar("SELECT running FROM scan_schedule WHERE library_id = 'manual'")
+                .fetch_one(&state.db)
+                .await
+                .unwrap();
+        if !running {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("claimed test batch did not finish");
 }
 
 fn file_work(path: &str, kind: scheduler::WorkKind) -> scheduler::Work {

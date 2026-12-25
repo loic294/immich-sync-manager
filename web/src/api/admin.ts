@@ -99,6 +99,7 @@ export function createAdmin(read: Pick<ApiClient, 'get'> = api) {
     /** Forgets the change-detection snapshot after a pause the administrator checked. */
     resetMappingWatch: (rootId: string) =>
       api.post<MappingView>(`${A}/mappings/${enc(rootId)}/watch/reset`),
+    syncMapping: (rootId: string) => api.post<MappingView>(`${A}/mappings/${enc(rootId)}/sync`),
 
     tokens: () => read.get<ClientTokenView[]>(`${A}/tokens`),
     createToken: (body: ClientTokenInput) => api.post<ClientTokenCreated>(`${A}/tokens`, { body }),

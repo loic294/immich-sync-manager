@@ -22,6 +22,8 @@ const MAPPING: MappingView = {
     watched: true,
     mode: 'auto',
     poll_interval_secs: 300,
+    subfolders: [],
+    sync_pending: false,
     effective_mode: 'poll',
     fs_type: 'smbfs',
     last_pass_at: '2024-01-01T00:00:00Z',
@@ -248,7 +250,57 @@ describe('ism-mappings-page', () => {
     form.dispatchEvent(new SubmitEvent('submit', { cancelable: true }));
     await vi.waitFor(() =>
       expect(put).toHaveBeenCalledWith('/api/admin/mappings/photos/watch', {
-        body: { mode: 'poll', poll_interval_secs: 900 },
+        body: { mode: 'poll', poll_interval_secs: 900, subfolders: [] },
+      }),
+    );
+  });
+  it('saves subfolder overrides and queues a manual sync', async () => {
+    vi.spyOn(api, 'get').mockImplementation(
+      async (path) => (path === '/api/admin/mappings' ? [MAPPING] : []) as never,
+    );
+    const put = vi.spyOn(api, 'put').mockResolvedValue(MAPPING as never);
+    const post = vi.spyOn(api, 'post').mockResolvedValue(MAPPING as never);
+    const page = await mount('ism-mappings-page');
+    await vi.waitFor(() => expect(page.loading).toBe(false));
+    page.querySelector<HTMLButtonElement>('button[aria-label="Sync Photos"]')?.click();
+    await vi.waitFor(() => expect(post).toHaveBeenCalledWith('/api/admin/mappings/photos/sync'));
+    await vi.waitFor(() => expect(page.busy).toBeUndefined());
+    page.querySelector<HTMLButtonElement>('button[aria-label="Change detection"]')?.click();
+    await page.updateComplete;
+    const rootMode = page.querySelector<HTMLSelectElement>('select[name="mode"]');
+    const rootMinutes = page.querySelector<HTMLInputElement>('input[name="poll_minutes"]');
+    if (!rootMode || !rootMinutes) throw new Error('root controls missing');
+    rootMode.value = 'poll';
+    rootMinutes.value = '15';
+    [...page.querySelectorAll<HTMLButtonElement>('button')]
+      .find((b) => b.textContent === 'Add subfolder rule')
+      ?.click();
+    await page.updateComplete;
+    const form = page.querySelector<HTMLInputElement>('input[name="path_0"]')?.form;
+    if (!form) throw new Error('subfolder form missing');
+    const path = form.querySelector<HTMLInputElement>('input[name="path_0"]');
+    const mode = form.querySelector<HTMLSelectElement>('select[name="mode_0"]');
+    const minutes = form.querySelector<HTMLInputElement>('input[name="minutes_0"]');
+    if (!path || !mode || !minutes) throw new Error('subfolder controls missing');
+    path.value = 'trip';
+    mode.value = 'native';
+    minutes.value = '30';
+    path.dispatchEvent(new Event('input'));
+    mode.dispatchEvent(new Event('change'));
+    minutes.dispatchEvent(new Event('input'));
+    page.requestUpdate();
+    await page.updateComplete;
+    expect(path.value).toBe('trip');
+    expect(mode.value).toBe('native');
+    expect(minutes.value).toBe('30');
+    form.dispatchEvent(new SubmitEvent('submit', { cancelable: true }));
+    await vi.waitFor(() =>
+      expect(put).toHaveBeenCalledWith('/api/admin/mappings/photos/watch', {
+        body: {
+          mode: 'poll',
+          poll_interval_secs: 900,
+          subfolders: [{ path: 'trip', mode: 'native', poll_interval_secs: 1800 }],
+        },
       }),
     );
   });

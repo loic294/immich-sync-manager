@@ -29,6 +29,18 @@ This reporting cache never authorizes file operations, which still verify the fo
 
 Set per mapping on the Mappings page (eye button):
 
+The main folder has its own mode and polling interval. Add explicit root-relative **Subfolder
+overrides** to use different polling intervals or **Watch** mode. Unconfigured descendants inherit
+their nearest configured ancestor. The most specific rule owns each path: a main-folder pass does
+not scan overridden subfolders early. Watch mode uses native events with a daily safety pass and
+falls back to polling with a warning if native events are unavailable.
+
+Every mapping has a **Sync** button. It durably queues a full mapping detection pass and prioritized
+scoped Immich synchronization, and wakes its peer shares for reconciliation. Active work is not
+interrupted and pending work is preserved. Later automatic changes cannot postpone the manual
+library batch. Maintenance barriers, mount verification, paused-detection safeguards, and allowed
+peer transfer hours still apply. A paused or failed detection request remains queued for retry.
+
 | Mode | Behavior |
 | --- | --- |
 | **Auto** (default) | Polling on network and VM-shared filesystems (SMB/CIFS, NFS, 9p, virtiofs as used by Docker Desktop, …, detected from the filesystem type), native events otherwise. |

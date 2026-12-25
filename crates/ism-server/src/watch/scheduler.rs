@@ -216,6 +216,24 @@ pub(crate) async fn request_work(
     request_work_at(state, server_id, library_id, reason, work, now_ms()).await
 }
 
+pub(crate) async fn request_priority_work(
+    state: &AppState,
+    server_id: &str,
+    library_id: &str,
+    work: &[Work],
+) -> AppResult<()> {
+    request_work_with_priority(
+        state,
+        server_id,
+        library_id,
+        "Manual mapping sync",
+        work,
+        now_ms(),
+        true,
+    )
+    .await
+}
+
 pub(crate) async fn request_work_at(
     state: &AppState,
     server_id: &str,
@@ -223,6 +241,18 @@ pub(crate) async fn request_work_at(
     reason: &str,
     work: &[Work],
     now_ms: i64,
+) -> AppResult<()> {
+    request_work_with_priority(state, server_id, library_id, reason, work, now_ms, false).await
+}
+
+async fn request_work_with_priority(
+    state: &AppState,
+    server_id: &str,
+    library_id: &str,
+    reason: &str,
+    work: &[Work],
+    now_ms: i64,
+    priority: bool,
 ) -> AppResult<()> {
     if work.is_empty() || work.iter().any(|w| !Path::new(&w.path).is_absolute()) {
         return Err(AppError::invalid_location(
@@ -257,14 +287,17 @@ pub(crate) async fn request_work_at(
         reasons.drain(..reasons.len() - MAX_REASONS);
     }
     sqlx::query(
-        "INSERT INTO scan_schedule (library_id, server_id, due_at, reasons_json) VALUES ($1, $2, $3, $4)
-         ON CONFLICT(library_id) DO UPDATE SET server_id = excluded.server_id, due_at = excluded.due_at,
+        "INSERT INTO scan_schedule (library_id, server_id, due_at, reasons_json, priority) VALUES ($1, $2, $3, $4, $5)
+         ON CONFLICT(library_id) DO UPDATE SET server_id = excluded.server_id,
+           due_at = CASE WHEN scan_schedule.priority OR excluded.priority THEN LEAST(scan_schedule.due_at, excluded.due_at) ELSE excluded.due_at END,
+           priority = scan_schedule.priority OR excluded.priority,
            reasons_json = excluded.reasons_json",
     )
     .bind(library_id)
     .bind(server_id)
-    .bind(now_ms.saturating_add(delay_ms(state)))
+    .bind(now_ms.saturating_add(if priority { 0 } else { delay_ms(state) }))
     .bind(serde_json::to_string(&reasons)?)
+    .bind(priority)
     .execute(&mut *tx)
     .await?;
     // Rows above `pending_after` are not yet claimed by a run and may be rewritten; claimed
@@ -606,7 +639,8 @@ async fn verify_recreated_files(
 /// Starts every due synchronization whose server allows it.
 pub(crate) async fn step(state: &AppState, now_ms: i64) -> AppResult<Option<i64>> {
     let due: Vec<(String, String, i64)> = sqlx::query_as(
-        "SELECT library_id, server_id, due_at FROM scan_schedule WHERE due_at IS NOT NULL AND NOT running",
+        "SELECT library_id, server_id, due_at FROM scan_schedule WHERE due_at IS NOT NULL AND NOT running
+         ORDER BY priority DESC, due_at, library_id",
     )
     .fetch_all(&state.db)
     .await?;
@@ -621,8 +655,17 @@ pub(crate) async fn step(state: &AppState, now_ms: i64) -> AppResult<Option<i64>
             // The barrier release wakes the scheduler.
             continue;
         }
+        let busy: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM scan_schedule WHERE server_id = $1 AND running)",
+        )
+        .bind(&server_id)
+        .fetch_one(&state.db)
+        .await?;
+        if busy {
+            continue;
+        }
         let started = sqlx::query(
-            "UPDATE scan_schedule SET due_at = NULL, running = TRUE, last_started_at = $1, last_error = NULL,
+            "UPDATE scan_schedule SET due_at = NULL, running = TRUE, priority = FALSE, last_started_at = $1, last_error = NULL,
              running_through = (SELECT MAX(id) FROM scan_work WHERE library_id = $2 AND id > scan_schedule.acked_through)
              WHERE library_id = $3 AND due_at = $4 AND NOT running",
         )

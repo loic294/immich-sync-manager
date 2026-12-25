@@ -19,7 +19,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use ism_core::dto::{WatchMode, WatchSettingsInput, WatchStatusView};
+use ism_core::dto::{SubfolderWatchSettings, WatchMode, WatchSettingsInput, WatchStatusView};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
@@ -94,16 +94,73 @@ pub async fn set_settings(
             "the polling interval must be between 60 and 86400 seconds",
         ));
     }
-    files::root(&state.db, root_id).await?;
+    let mut paths = BTreeSet::new();
+    if input.subfolders.len() > MAX_SCOPES {
+        return Err(AppError::bad_request(
+            "invalid_request",
+            "too many subfolder rules",
+        ));
+    }
+    let root = files::root(&state.db, root_id).await?;
+    for rule in &input.subfolders {
+        let rel = files::parse_rel(&rule.path)?;
+        if rel.as_str().is_empty()
+            || !paths.insert(rule.path.as_str())
+            || !(60..=86_400).contains(&rule.poll_interval_secs)
+            || ignore::ignored(&rule.path)
+        {
+            return Err(AppError::bad_request(
+                "invalid_request",
+                "subfolder rules need unique relative folders and intervals between 60 and 86400 seconds",
+            ));
+        }
+        let path = root.abs(&rel)?;
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_dir() => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Ok(_) => {
+                return Err(AppError::invalid_location(
+                    "subfolder rule must name a directory",
+                ));
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
     sqlx::query(
-        "INSERT INTO watch_settings (root_id, mode, poll_interval_secs) VALUES ($1, $2, $3)
-         ON CONFLICT(root_id) DO UPDATE SET mode = excluded.mode, poll_interval_secs = excluded.poll_interval_secs",
+        "INSERT INTO watch_settings (root_id, mode, poll_interval_secs, subfolders_json) VALUES ($1, $2, $3, $4)
+         ON CONFLICT(root_id) DO UPDATE SET mode = excluded.mode, poll_interval_secs = excluded.poll_interval_secs,
+         subfolders_json = excluded.subfolders_json",
     )
     .bind(root_id)
     .bind(mode_str(input.mode))
     .bind(i64::from(input.poll_interval_secs))
+    .bind(serde_json::to_string(&input.subfolders)?)
     .execute(&state.db)
     .await?;
+    state.watch_wake.notify_one();
+    state.emit(ServerEvent::WatchChanged);
+    Ok(())
+}
+
+async fn subfolders(state: &AppState, root_id: &str) -> AppResult<Vec<SubfolderWatchSettings>> {
+    let json: Option<String> =
+        sqlx::query_scalar("SELECT subfolders_json FROM watch_settings WHERE root_id = $1")
+            .bind(root_id)
+            .fetch_optional(&state.db)
+            .await?;
+    Ok(serde_json::from_str(json.as_deref().unwrap_or("[]"))?)
+}
+
+pub async fn request_sync(state: &AppState, root_id: &str) -> AppResult<()> {
+    files::root(&state.db, root_id).await?;
+    sqlx::query(
+        "INSERT INTO mapping_sync_requests(root_id) VALUES($1)
+         ON CONFLICT(root_id) DO UPDATE SET generation = mapping_sync_requests.generation + 1",
+    )
+    .bind(root_id)
+    .execute(&state.db)
+    .await?;
+    state.mapping_sync_wake.notify_waiters();
     state.watch_wake.notify_one();
     state.emit(ServerEvent::WatchChanged);
     Ok(())
@@ -194,10 +251,17 @@ async fn watched_roots(state: &AppState) -> AppResult<Vec<Root>> {
     let shared: Vec<String> = sqlx::query_scalar("SELECT DISTINCT root_id FROM shares")
         .fetch_all(&state.db)
         .await?;
+    let manual: Vec<String> = sqlx::query_scalar("SELECT root_id FROM mapping_sync_requests")
+        .fetch_all(&state.db)
+        .await?;
     Ok(files::load_roots(&state.db)
         .await?
         .into_iter()
-        .filter(|r| r.library_id.is_some() || shared.contains(&r.mapping.root_id))
+        .filter(|r| {
+            r.library_id.is_some()
+                || shared.contains(&r.mapping.root_id)
+                || manual.contains(&r.mapping.root_id)
+        })
         .collect())
 }
 
@@ -214,6 +278,13 @@ pub async fn status_view(
         watched,
         mode,
         poll_interval_secs,
+        subfolders: subfolders(state, &root.mapping.root_id).await?,
+        sync_pending: sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM mapping_sync_requests WHERE root_id = $1)",
+        )
+        .bind(&root.mapping.root_id)
+        .fetch_one(&state.db)
+        .await?,
         effective_mode: s.effective_mode.filter(|_| watched),
         fs_type: s.fs_type,
         last_pass_at: s.last_pass_at,
@@ -247,10 +318,20 @@ pub(crate) enum PassOutcome {
 }
 
 /// Walks `scope` (or the whole folder), diffs it against the snapshot and stores the result.
+#[cfg(test)]
 pub(crate) async fn pass(
     state: &AppState,
     root: &Root,
     scope: Option<&str>,
+) -> AppResult<PassOutcome> {
+    pass_excluding(state, root, scope, &[]).await
+}
+
+async fn pass_excluding(
+    state: &AppState,
+    root: &Root,
+    scope: Option<&str>,
+    excluded: &[String],
 ) -> AppResult<PassOutcome> {
     let task = crate::activity::Task::start(
         state,
@@ -260,7 +341,7 @@ pub(crate) async fn pass(
         Some("/mappings"),
     )
     .await?;
-    let result = pass_reporting(state, root, scope, &task).await;
+    let result = pass_reporting(state, root, scope, excluded, &task).await;
     let phase = match &result {
         Ok(PassOutcome::Paused(reason)) => {
             format!("Detection paused: {}", crate::error::redact(reason))
@@ -279,6 +360,7 @@ async fn pass_reporting(
     state: &AppState,
     root: &Root,
     scope: Option<&str>,
+    excluded: &[String],
     task: &crate::activity::Reporter,
 ) -> AppResult<PassOutcome> {
     task.phase("Checking root availability");
@@ -295,14 +377,24 @@ async fn pass_reporting(
             files::SENTINEL
         )));
     }
+    if let Some(scope) = scope {
+        let rel = files::parse_rel(scope)?;
+        if let Err(error) = root.abs(&rel) {
+            return Ok(PassOutcome::Paused(format!(
+                "cannot verify the subfolder ({}); detection paused",
+                error.message()
+            )));
+        }
+    }
     let walked = {
         let base = root.base();
         let scope = scope.map(str::to_owned);
+        let excluded = excluded.to_vec();
         let junk = state.junk_rules();
         task.phase("Enumerating files");
         let reporter = task.clone();
         tokio::task::spawn_blocking(move || {
-            poll::walk_reporting(&base, scope.as_deref(), &junk, |done| {
+            poll::walk_excluding(&base, scope.as_deref(), &junk, &excluded, |done| {
                 reporter.progress(done, None, "files discovered")
             })
         })
@@ -317,7 +409,8 @@ async fn pass_reporting(
         }
         Err(e) => return Err(AppError::internal(e)),
     };
-    let old = poll::load(state, root_id, scope).await?;
+    let mut old = poll::load(state, root_id, scope).await?;
+    old.retain(|path, _| !excluded.iter().any(|folder| within(path, folder)));
     task.phase("Comparing and saving the file snapshot");
     if scope.is_none() {
         let status = load_status(state, root_id).await?;
@@ -326,12 +419,17 @@ async fn pass_reporting(
             poll::store(state, root_id, &new, &all).await?;
             return Ok(PassOutcome::Baseline);
         }
-        if !old.is_empty() && new.is_empty() {
-            return Ok(PassOutcome::Paused(
-                "the folder is suddenly empty; detection paused (reset the baseline if this is intended)"
-                    .into(),
-            ));
-        }
+    }
+    let protected_folder = scope.is_none()
+        || subfolders(state, root_id)
+            .await?
+            .iter()
+            .any(|rule| Some(rule.path.as_str()) == scope);
+    if protected_folder && !old.is_empty() && new.is_empty() {
+        return Ok(PassOutcome::Paused(
+            "the folder is suddenly empty; detection paused (reset the baseline if this is intended)"
+                .into(),
+        ));
     }
     let changes = poll::diff(&old, &new);
     poll::store(state, root_id, &new, &changes).await?;
@@ -418,6 +516,7 @@ struct Spec {
     container_path: String,
     mode: WatchMode,
     interval: u32,
+    subfolders: Vec<SubfolderWatchSettings>,
 }
 
 /// Keeps one watcher task per watched folder, restarting it when its settings change.
@@ -463,6 +562,7 @@ async fn desired(state: &AppState) -> AppResult<HashMap<String, Spec>> {
                 container_path: root.mapping.container_path.clone(),
                 mode,
                 interval,
+                subfolders: subfolders(state, &root.mapping.root_id).await?,
             },
         );
     }
@@ -481,6 +581,68 @@ fn collapse(paths: &BTreeSet<String>) -> Vec<String> {
         out.push(p.clone());
     }
     out
+}
+
+fn within(path: &str, folder: &str) -> bool {
+    folder.is_empty()
+        || path == folder
+        || path
+            .strip_prefix(folder)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+struct ScopeSchedule {
+    path: String,
+    excluded: Vec<String>,
+    effective: WatchMode,
+    interval: Duration,
+    next: Instant,
+}
+
+fn schedules(spec: &Spec, network: bool) -> Vec<ScopeSchedule> {
+    let mut rules = vec![SubfolderWatchSettings {
+        path: String::new(),
+        mode: spec.mode,
+        poll_interval_secs: spec.interval,
+    }];
+    rules.extend(spec.subfolders.clone());
+    rules
+        .iter()
+        .map(|rule| ScopeSchedule {
+            path: rule.path.clone(),
+            excluded: rules
+                .iter()
+                .filter(|child| child.path != rule.path && within(&child.path, &rule.path))
+                .map(|child| child.path.clone())
+                .collect(),
+            effective: match rule.mode {
+                WatchMode::Auto if network => WatchMode::Poll,
+                WatchMode::Auto => WatchMode::Native,
+                mode => mode,
+            },
+            interval: Duration::from_secs(u64::from(rule.poll_interval_secs)),
+            next: Instant::now(),
+        })
+        .collect()
+}
+
+impl ScopeSchedule {
+    fn scope(&self) -> Option<&str> {
+        (!self.path.is_empty()).then_some(self.path.as_str())
+    }
+
+    fn owns(&self, path: &str) -> bool {
+        within(path, &self.path) && !self.excluded.iter().any(|folder| within(path, folder))
+    }
+
+    fn reschedule(&mut self) {
+        self.next = Instant::now()
+            + if self.effective == WatchMode::Native {
+                NATIVE_SAFETY_PASS
+            } else {
+                self.interval
+            };
+    }
 }
 
 fn rel_from_event(bases: &[PathBuf], path: &Path) -> Option<String> {
@@ -506,11 +668,19 @@ impl Task {
     }
 
     async fn run_pass(&mut self, scope: Option<&str>) -> AppResult<()> {
+        self.run_filtered_pass(scope, &[]).await
+    }
+
+    async fn run_filtered_pass(
+        &mut self,
+        scope: Option<&str>,
+        excluded: &[String],
+    ) -> AppResult<()> {
         if self.paused && scope.is_some() {
             return Ok(());
         }
         let root = self.root().await?;
-        let outcome = pass(&self.state, &root, scope).await?;
+        let outcome = pass_excluding(&self.state, &root, scope, excluded).await?;
         let mut status = load_status(&self.state, &self.root_id).await?;
         status.effective_mode = Some(mode_str(self.effective).to_owned());
         status.warnings = self.mode_warning.iter().cloned().collect();
@@ -546,12 +716,53 @@ impl Task {
         save_status(&self.state, &self.root_id, &status).await
     }
 
-    fn next_full_after(&self) -> Duration {
-        match (self.effective, self.paused) {
-            (WatchMode::Native, true) => PAUSED_RETRY.min(self.interval),
-            (WatchMode::Native, false) => NATIVE_SAFETY_PASS,
-            _ => self.interval,
+    async fn manual_sync(&mut self) -> AppResult<()> {
+        let generation: Option<i64> =
+            sqlx::query_scalar("SELECT generation FROM mapping_sync_requests WHERE root_id = $1")
+                .bind(&self.root_id)
+                .fetch_optional(&self.state.db)
+                .await?;
+        let Some(generation) = generation else {
+            return Ok(());
+        };
+        self.run_pass(None).await?;
+        if self.paused {
+            return Err(AppError::root_unavailable(&self.root_id));
         }
+        let root = self.root().await?;
+        if let (Some(server), Some(library)) = (&root.server_id, &root.library_id) {
+            let rel = files::parse_rel("")?;
+            let path = root
+                .immich_path(&rel)
+                .ok_or_else(|| AppError::invalid_location("mapping has no Immich import path"))?;
+            scheduler::request_priority_work(
+                &self.state,
+                server,
+                library,
+                &[scheduler::Work {
+                    path,
+                    kind: scheduler::WorkKind::Folder,
+                }],
+            )
+            .await?;
+        }
+        for share in crate::peers::shares(&self.state).await? {
+            if share.enabled && share.root_id == self.root_id {
+                self.state
+                    .share_changes
+                    .lock()
+                    .map_err(AppError::internal)?
+                    .insert(share.id, std::time::Instant::now());
+                self.state.share_wake.notify_one();
+            }
+        }
+        sqlx::query("DELETE FROM mapping_sync_requests WHERE root_id = $1 AND generation = $2")
+            .bind(&self.root_id)
+            .bind(generation)
+            .execute(&self.state.db)
+            .await?;
+        self.state.emit(ServerEvent::WatchChanged);
+        Ok(())
     }
 }
 
@@ -575,19 +786,26 @@ async fn root_task(state: AppState, root_id: String, spec: Spec) {
         mode_warning: None,
         paused: false,
     };
+    let mut scopes = schedules(&spec, network);
     if let Ok(mut status) = load_status(&state, &root_id).await {
         status.fs_type = fs_type;
         let _ = save_status(&state, &root_id, &status).await;
     }
     let (tx, mut rx) = mpsc::channel(4096);
     let mut watcher = None;
-    if task.effective == WatchMode::Native {
+    if scopes
+        .iter()
+        .any(|scope| scope.effective == WatchMode::Native)
+    {
         match native::start(&base, tx) {
             Ok(w) => watcher = Some(w),
             Err(e) => {
                 task.fallback(format!(
                     "native change events unavailable ({e}); polling instead"
                 ));
+                for scope in &mut scopes {
+                    scope.effective = WatchMode::Poll;
+                }
             }
         }
     }
@@ -598,18 +816,59 @@ async fn root_task(state: AppState, root_id: String, spec: Spec) {
     let gap = state.config.timing.full_pass_gap;
     let mut last_full: Option<Instant> = None;
     let mut next_full = Instant::now();
+    if let Err(e) = task.run_pass(None).await {
+        tracing::warn!(root = %root_id, "initial watch pass failed: {}", e.message());
+    }
+    for scope in &mut scopes {
+        scope.reschedule();
+    }
     loop {
-        if Instant::now() >= next_full {
-            if let Err(e) = task.run_pass(None).await {
-                tracing::warn!(root = %root_id, "watch pass failed: {}", e.message());
+        // Register before reading the durable request so a concurrent click cannot be lost.
+        let wake = state.mapping_sync_wake.notified();
+        tokio::pin!(wake);
+        wake.as_mut().enable();
+        let manual_failed = match task.manual_sync().await {
+            Ok(()) => false,
+            Err(e) => {
+                tracing::warn!(root = %root_id, "manual sync deferred: {}", e.message());
+                true
             }
-            last_full = Some(Instant::now());
-            next_full = Instant::now() + task.next_full_after();
+        };
+        if task.paused
+            && Instant::now() >= next_full
+            && let Err(e) = task.run_pass(None).await
+        {
+            tracing::warn!(root = %root_id, "watch pass failed: {}", e.message());
+        }
+        for scope in &mut scopes {
+            if !task.paused && Instant::now() >= scope.next {
+                if let Err(e) = task.run_filtered_pass(scope.scope(), &scope.excluded).await {
+                    tracing::warn!(root = %root_id, "watch pass failed: {}", e.message());
+                }
+                scope.reschedule();
+                if let Err(e) = task.manual_sync().await {
+                    tracing::warn!(root = %root_id, "manual sync deferred: {}", e.message());
+                }
+            }
+        }
+        last_full.get_or_insert_with(Instant::now);
+        next_full = if task.paused {
+            Instant::now() + PAUSED_RETRY.min(task.interval)
+        } else {
+            scopes
+                .iter()
+                .map(|scope| scope.next)
+                .min()
+                .unwrap_or_else(Instant::now)
+        };
+        if manual_failed {
+            next_full = next_full.min(Instant::now() + PAUSED_RETRY);
         }
         let mut pending = BTreeSet::new();
         let mut full = false;
         tokio::select! {
             () = tokio::time::sleep_until(next_full) => continue,
+            () = &mut wake => continue,
             event = rx.recv(), if watcher.is_some() => match event {
                 Some(event) => full |= task.collect(event, &bases, &mut pending, &mut watcher),
                 None => continue,
@@ -623,15 +882,41 @@ async fn root_task(state: AppState, root_id: String, spec: Spec) {
         full |= watcher
             .as_ref()
             .is_some_and(native::NativeWatcher::take_overflow);
-        let scopes = collapse(&pending);
-        if full || scopes.len() > MAX_SCOPES || scopes.iter().any(String::is_empty) {
+        if watcher.is_none() {
+            for scope in &mut scopes {
+                scope.effective = WatchMode::Poll;
+                scope.next = scope.next.min(Instant::now() + scope.interval);
+            }
+        }
+        let changed = collapse(&pending);
+        if full || changed.len() > MAX_SCOPES || changed.iter().any(String::is_empty) {
             let earliest = last_full.map_or_else(Instant::now, |t| t + gap);
-            next_full = next_full.min(earliest.max(Instant::now()));
+            for scope in &mut scopes {
+                if scope.effective == WatchMode::Native {
+                    scope.next = scope.next.min(earliest.max(Instant::now()));
+                }
+            }
+            last_full = Some(Instant::now());
             continue;
         }
-        for scope in scopes {
-            if let Err(e) = task.run_pass(Some(&scope)).await {
-                tracing::warn!(root = %root_id, "watch pass failed: {}", e.message());
+        for path in changed {
+            for scope in &scopes {
+                if scope.effective != WatchMode::Native {
+                    continue;
+                }
+                let path = if scope.owns(&path) {
+                    path.as_str()
+                } else if within(&scope.path, &path) {
+                    scope.path.as_str()
+                } else {
+                    continue;
+                };
+                if let Err(e) = task.run_filtered_pass(Some(path), &scope.excluded).await {
+                    tracing::warn!(root = %root_id, "watch pass failed: {}", e.message());
+                }
+                if let Err(e) = task.manual_sync().await {
+                    tracing::warn!(root = %root_id, "manual sync deferred: {}", e.message());
+                }
             }
         }
     }

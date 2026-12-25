@@ -68,6 +68,7 @@ pub fn router() -> Router<AppState> {
         )
         .route("/mappings/{root_id}/watch", put(put_mapping_watch))
         .route("/mappings/{root_id}/watch/reset", post(reset_mapping_watch))
+        .route("/mappings/{root_id}/sync", post(sync_mapping))
         .route("/tokens", get(list_tokens).post(create_token))
         .route("/tokens/{id}", delete(revoke_token))
         .route("/operations", get(list_operations))
@@ -903,6 +904,16 @@ async fn reset_mapping_watch(
 ) -> AppResult<Json<MappingView>> {
     crate::watch::reset_baseline(&state, &root_id).await?;
     db::audit(&state.db, &actor(&p), "mapping.watch_reset", &root_id).await;
+    Ok(Json(mapping_view_of(&state, &root_id).await?))
+}
+
+async fn sync_mapping(
+    State(state): State<AppState>,
+    Admin(p): Admin,
+    Path(root_id): Path<String>,
+) -> AppResult<Json<MappingView>> {
+    crate::watch::request_sync(&state, &root_id).await?;
+    db::audit(&state.db, &actor(&p), "mapping.sync", &root_id).await;
     Ok(Json(mapping_view_of(&state, &root_id).await?))
 }
 

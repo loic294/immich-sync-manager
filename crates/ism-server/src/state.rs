@@ -78,6 +78,7 @@ pub struct Inner {
     pub scan_collector: std::sync::Mutex<crate::watch::scheduler::Collector>,
     /// Wakes the watcher supervisor (mappings or watch settings changed).
     pub watch_wake: Notify,
+    pub mapping_sync_wake: Notify,
     /// Shares with locally detected changes and when to scan them (after files settle).
     pub share_changes: std::sync::Mutex<HashMap<String, std::time::Instant>>,
     /// Wakes the share scanner when `share_changes` gains an entry.
@@ -157,6 +158,7 @@ impl AppState {
             scan_wake: Notify::new(),
             scan_collector: std::sync::Mutex::default(),
             watch_wake: Notify::new(),
+            mapping_sync_wake: Notify::new(),
             share_changes: std::sync::Mutex::new(HashMap::new()),
             share_wake: Notify::new(),
             pg_pools: Mutex::new(HashMap::new()),

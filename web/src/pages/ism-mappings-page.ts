@@ -7,6 +7,7 @@ import type { LibraryView } from '@/api/generated/LibraryView';
 import type { MappingInput } from '@/api/generated/MappingInput';
 import type { MappingView } from '@/api/generated/MappingView';
 import type { MountView } from '@/api/generated/MountView';
+import type { SubfolderWatchSettings } from '@/api/generated/SubfolderWatchSettings';
 import type { WatchMode } from '@/api/generated/WatchMode';
 import { IsmPage } from '@/base/ism-page';
 import { confirmAction } from '@/components/confirm';
@@ -32,6 +33,7 @@ export class IsmMappingsPage extends IsmPage {
     libraryId: { state: true },
     containerPath: { state: true },
     watching: { state: true },
+    subfolders: { state: true },
   };
 
   declare mappings: MappingView[];
@@ -45,8 +47,11 @@ export class IsmMappingsPage extends IsmPage {
   declare containerPath: string;
   /** The mapping whose watch settings are being edited. */
   declare watching: MappingView | null;
+  declare subfolders: SubfolderWatchSettings[];
   private dialog = createRef<HTMLDialogElement>();
   private watchDialog = createRef<HTMLDialogElement>();
+  private watchMode: WatchMode = 'auto';
+  private pollMinutes = 5;
 
   constructor() {
     super();
@@ -60,6 +65,7 @@ export class IsmMappingsPage extends IsmPage {
     this.libraryId = '';
     this.containerPath = '';
     this.watching = null;
+    this.subfolders = [];
   }
 
   protected override async load() {
@@ -134,7 +140,10 @@ export class IsmMappingsPage extends IsmPage {
 
   private openWatch(mapping: MappingView) {
     this.watching = mapping;
-    this.watchDialog.value?.querySelector('form')?.reset();
+    this.subfolders = mapping.watch.subfolders.map((rule) => ({ ...rule }));
+    this.watchMode = mapping.watch.mode;
+    this.pollMinutes = mapping.watch.poll_interval_secs / 60;
+    this.requestUpdate();
     this.watchDialog.value?.showModal();
   }
 
@@ -144,16 +153,43 @@ export class IsmMappingsPage extends IsmPage {
     if (!mapping) return;
     const form = new FormData(event.target as HTMLFormElement);
     const minutes = Number(form.get('poll_minutes'));
+    const subfolders = this.subfolders.map((_, index) => ({
+      path: String(form.get(`path_${index}`) ?? '').trim(),
+      mode: String(form.get(`mode_${index}`)) as WatchMode,
+      poll_interval_secs: Math.round(Number(form.get(`minutes_${index}`)) * 60),
+    }));
     const ok = await this.act(
       'watch',
       () =>
         admin.setMappingWatch(mapping.root_id, {
           mode: String(form.get('mode')) as WatchMode,
           poll_interval_secs: Math.round(minutes * 60),
+          subfolders,
         }),
       'Watch settings saved.',
     );
     if (ok) this.watchDialog.value?.close();
+  }
+
+  private async sync(mapping: MappingView) {
+    await this.act(
+      `sync:${mapping.root_id}`,
+      () => admin.syncMapping(mapping.root_id),
+      'Sync queued with priority. Active work will finish first.',
+    );
+  }
+
+  private captureSubfolders() {
+    const form = this.watchDialog.value?.querySelector('form');
+    if (!form) return;
+    const data = new FormData(form);
+    this.watchMode = String(data.get('mode')) as WatchMode;
+    this.pollMinutes = Number(data.get('poll_minutes'));
+    this.subfolders = this.subfolders.map((rule, index) => ({
+      path: String(data.get(`path_${index}`) ?? rule.path),
+      mode: String(data.get(`mode_${index}`) ?? rule.mode) as WatchMode,
+      poll_interval_secs: Number(data.get(`minutes_${index}`)) * 60,
+    }));
   }
 
   private async resetWatch(mapping: MappingView) {
@@ -181,6 +217,8 @@ export class IsmMappingsPage extends IsmPage {
         ${w.effective_mode === 'poll' ? html`<span class="text-xs text-base-content/60">every ${Math.round(w.poll_interval_secs / 60)} min</span>` : nothing}
       </div>
       <div class="text-xs text-base-content/60">Last pass ${formatDate(w.last_pass_at)}</div>
+      ${w.subfolders.map((rule) => html`<div class="text-xs"><code>${rule.path}</code>: ${rule.mode === 'poll' ? `poll every ${rule.poll_interval_secs / 60} min` : humanize(rule.mode)}</div>`)}
+      ${w.sync_pending ? html`<span class="badge badge-info badge-soft">Sync queued</span>` : nothing}
       ${w.paused ? html`<span class="badge badge-warning badge-soft">Paused</span>` : nothing}
       ${w.warnings.map((warning) => html`<div class="text-xs text-warning">${warning}</div>`)}
       ${
@@ -197,17 +235,58 @@ export class IsmMappingsPage extends IsmPage {
     const w = this.watching?.watch;
     return html`
       <dialog class="modal" ${ref(this.watchDialog)}>
-        <div class="modal-box">
+        <div class="modal-box max-w-3xl">
           <h3 class="text-lg font-semibold">Change detection${this.watching ? ` for ${this.watching.name}` : ''}</h3>
           <form class="flex flex-col gap-1" @submit=${this.onWatchSubmit}>
             <fieldset class="fieldset">
               <legend class="fieldset-legend">Mode</legend>
-              <select name="mode" class="select w-full">
+              <select name="mode" class="select w-full" .value=${live(this.watchMode)}
+                @change=${(event: Event) => {
+                  this.watchMode = (event.target as HTMLSelectElement).value as WatchMode;
+                }}>
                 <option value="auto" ?selected=${w?.mode === 'auto'}>Automatic (polling on network shares)</option>
                 <option value="native" ?selected=${w?.mode === 'native'}>Change events (local disks)</option>
                 <option value="poll" ?selected=${w?.mode === 'poll'}>Polling</option>
               </select>
               <p class="label">Network shares (SMB, NFS) do not report changes reliably, so they are polled.</p>
+            </fieldset>
+            <fieldset class="fieldset">
+              <legend class="fieldset-legend">Subfolder overrides</legend>
+              <p class="text-sm text-base-content/70">Other folders inherit the main settings. The most specific rule applies to nested folders. Watch mode falls back to polling if change events are unavailable.</p>
+              ${this.subfolders.map(
+                (rule, index) => html`
+                <div class="grid grid-cols-1 gap-2 sm:grid-cols-4">
+                  <input name=${`path_${index}`} aria-label="Subfolder path" class="input w-full" required .value=${live(rule.path)} placeholder="2024/trip"
+                    @input=${(event: Event) => {
+                      rule.path = (event.target as HTMLInputElement).value;
+                    }} />
+                  <select name=${`mode_${index}`} aria-label="Subfolder mode" class="select w-full"
+                    @change=${(event: Event) => {
+                      rule.mode = (event.target as HTMLSelectElement).value as WatchMode;
+                    }}>
+                    <option value="poll" ?selected=${rule.mode === 'poll'}>Poll</option>
+                    <option value="native" ?selected=${rule.mode === 'native'}>Watch</option>
+                    <option value="auto" ?selected=${rule.mode === 'auto'}>Automatic</option>
+                  </select>
+                  <input name=${`minutes_${index}`} aria-label="Subfolder polling interval (minutes)" type="number" min="1" max="1440" required class="input w-full" .value=${live(String(rule.poll_interval_secs / 60))}
+                    @input=${(event: Event) => {
+                      rule.poll_interval_secs =
+                        Number((event.target as HTMLInputElement).value) * 60;
+                    }} />
+                  <button type="button" class="btn btn-ghost" @click=${() => {
+                    this.captureSubfolders();
+                    this.subfolders = this.subfolders.filter((_, i) => i !== index);
+                  }}>Remove rule</button>
+                </div>
+              `,
+              )}
+              <button type="button" class="btn btn-sm" @click=${() => {
+                this.captureSubfolders();
+                this.subfolders = [
+                  ...this.subfolders,
+                  { path: '', mode: 'poll', poll_interval_secs: 300 },
+                ];
+              }}>Add subfolder rule</button>
             </fieldset>
             <fieldset class="fieldset">
               <legend class="fieldset-legend">Polling interval (minutes)</legend>
@@ -218,7 +297,10 @@ export class IsmMappingsPage extends IsmPage {
                 required
                 min="1"
                 max="1440"
-                .value=${String(Math.round((w?.poll_interval_secs ?? 300) / 60))}
+                .value=${live(String(this.pollMinutes))}
+                @input=${(event: Event) => {
+                  this.pollMinutes = Number((event.target as HTMLInputElement).value);
+                }}
               />
             </fieldset>
             <div class="modal-action">
@@ -372,6 +454,9 @@ export class IsmMappingsPage extends IsmPage {
                               </td>
                               <td>${this.renderWatch(m)}</td>
                               <td class="whitespace-nowrap text-right">
+                                <button type="button" class="btn btn-sm" aria-label=${`Sync ${m.name}`}
+                                  ?disabled=${this.busy !== undefined || m.watch.sync_pending}
+                                  @click=${() => this.sync(m)}>${this.spin(`sync:${m.root_id}`)}Sync</button>
                                 ${
                                   m.watch.watched
                                     ? html`<button type="button" class="btn btn-ghost btn-sm btn-square" aria-label="Change detection" @click=${() => this.openWatch(m)}>

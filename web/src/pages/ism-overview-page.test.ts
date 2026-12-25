@@ -46,6 +46,8 @@ const OVERVIEW: Overview = {
       watched: true,
       mode: 'auto',
       poll_interval_secs: 300,
+      subfolders: [],
+      sync_pending: false,
       effective_mode: 'poll',
       fs_type: 'nfs',
       last_pass_at: '2024-01-01T00:00:00Z',

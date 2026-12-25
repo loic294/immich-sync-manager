@@ -29,6 +29,42 @@ struct Reply {
 }
 
 #[tokio::test]
+async fn mapping_watch_rules_and_manual_sync_require_admin_mutation_auth() {
+    let h = harness().await;
+    h.map_root().await;
+    let body = json!({
+        "mode": "poll",
+        "poll_interval_secs": 120,
+        "subfolders": [{"path": "trip", "mode": "native", "poll_interval_secs": 600}]
+    });
+    let watch = "/api/admin/mappings/photos/watch";
+    let sync = "/api/admin/mappings/photos/sync";
+    let reply = send(&h.app, json_req("POST", sync, &[], &json!({}))).await;
+    assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+    let auth = [("cookie", h.cookie.as_str()), ("x-ism-request", "1")];
+    let reply = send(&h.app, json_req("PUT", watch, &auth, &body)).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.json());
+    assert_eq!(reply.json()["watch"]["subfolders"], body["subfolders"]);
+    let reply = send(&h.app, json_req("POST", sync, &auth, &json!({}))).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.json());
+    assert_eq!(reply.json()["watch"]["sync_pending"], true);
+    let reply = send(
+        &h.app,
+        json_req(
+            "PUT",
+            watch,
+            &auth,
+            &json!({
+                "mode": "poll", "poll_interval_secs": 120, "subfolders": []
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_eq!(reply.json()["watch"]["subfolders"], json!([]));
+}
+
+#[tokio::test]
 async fn conflict_versions_batch_http_bounds_and_per_target_errors() {
     let h = harness().await;
     let auth = [("cookie", h.cookie.as_str()), ("x-ism-request", "1")];

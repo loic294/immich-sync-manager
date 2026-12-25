@@ -67,6 +67,17 @@ pub struct WatchSettingsInput {
     pub mode: WatchMode,
     /// Seconds between polling passes (60 to 86400).
     pub poll_interval_secs: u32,
+    #[serde(default)]
+    pub subfolders: Vec<SubfolderWatchSettings>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct SubfolderWatchSettings {
+    /// Root-relative folder. The most specific rule owns its descendants.
+    pub path: String,
+    pub mode: WatchMode,
+    pub poll_interval_secs: u32,
 }
 
 /// Change detection of one mapped folder.
@@ -79,6 +90,9 @@ pub struct WatchStatusView {
     pub watched: bool,
     pub mode: WatchMode,
     pub poll_interval_secs: u32,
+    pub subfolders: Vec<SubfolderWatchSettings>,
+    /// A durable manual detection/synchronization request is pending.
+    pub sync_pending: bool,
     /// `native` or `poll` once the watcher started.
     pub effective_mode: Option<String>,
     pub fs_type: Option<String>,

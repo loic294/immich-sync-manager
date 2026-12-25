@@ -49,13 +49,28 @@ pub fn walk(base: &Path, scope: Option<&str>, junk: &JunkRules) -> io::Result<Tr
     walk_reporting(base, scope, junk, |_| {})
 }
 
+#[cfg(test)]
 pub fn walk_reporting(
     base: &Path,
     scope: Option<&str>,
     junk: &JunkRules,
+    progress: impl FnMut(u64),
+) -> io::Result<Tree> {
+    walk_excluding(base, scope, junk, &[], progress)
+}
+
+pub fn walk_excluding(
+    base: &Path,
+    scope: Option<&str>,
+    junk: &JunkRules,
+    excluded: &[String],
     mut progress: impl FnMut(u64),
 ) -> io::Result<Tree> {
-    let skip = |rel: &str| ignore::ignored(rel) || junk.path_is_junk(rel);
+    let skip = |rel: &str| {
+        ignore::ignored(rel)
+            || junk.path_is_junk(rel)
+            || excluded.iter().any(|folder| super::within(rel, folder))
+    };
     let start = scope.map_or_else(|| base.to_path_buf(), |s| base.join(s));
     let mut tree = Tree::new();
     match std::fs::symlink_metadata(&start) {
@@ -74,7 +89,7 @@ pub fn walk_reporting(
     let walker = walkdir::WalkDir::new(&start)
         .follow_links(false)
         .into_iter()
-        .filter_entry(|e| e.depth() == 0 || e.file_name().to_str().is_some_and(|n| !skip(n)));
+        .filter_entry(|e| rel_of(base, e.path()).is_some_and(|rel| !skip(&rel)));
     for item in walker {
         let item = match item {
             Ok(item) => item,
