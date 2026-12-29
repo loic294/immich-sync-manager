@@ -41,15 +41,16 @@ than granting world-writable access or bypassing the barrier.
 
 ## Cutover from the former engine
 
-Old event, inbox, transfer, conflict and recovery execution has been removed. The migration
-fences those requests and preserves their records in an inactive `sync_archive` schema.
-This archive is diagnostic only; there is no legacy worker or recovery forwarding endpoint.
+The one-time fresh-start migration permanently deletes all previous operations and upload
+records, the former sync archive, queues, conflicts, inventories and scan bookkeeping. Old
+requests are not replayed, verified or marked successful, and cannot block the new engine.
+Current files are the source of the new baseline. Trash, staging files and configuration survive.
+Both instances must run the replacement protocol.
 
-Fresh sync waits for interrupted old library mutations to be verified using their generic
-operation journals. A blocked cutover identifies the remaining operations. Do not mark them
-successful or release their barriers merely to begin syncing: verify the files and Immich
-effects first. Completed verification permits a new filesystem baseline, not replay of the
-old sync history. Both instances must run the replacement protocol.
+The migration runs before workers start, with the previous process stopped. It clears the
+deleted operations' maintenance holders and recovery counts while preserving queue-pause
+ownership for normal resumption and retaining settings-drift checks. This reset runs only once.
+New operations retain normal restart recovery and verification.
 
 ## Generic operation safety
 

@@ -977,8 +977,7 @@ pub async fn run(state: AppState) {
     let mut active = HashMap::<tokio::task::Id, String>::new();
     loop {
         state.wait_logs.expire();
-        if super::cutover::ready(&state).await.unwrap_or(false) {
-            let ids:Result<Vec<String>,sqlx::Error>=sqlx::query_scalar(
+        let ids:Result<Vec<String>,sqlx::Error>=sqlx::query_scalar(
                 "SELECT id FROM (
                     SELECT w.id,w.updated_at,w.peer_id,
                         row_number() OVER(PARTITION BY w.peer_id ORDER BY w.updated_at,w.id) AS lane
@@ -987,21 +986,21 @@ pub async fn run(state: AppState) {
                     AND (w.depends_on IS NULL OR EXISTS(SELECT 1 FROM sync_work d WHERE d.id=w.depends_on AND d.phase='complete'))
                 ) work ORDER BY lane,updated_at,peer_id,id LIMIT 128",
             ).bind(db::now()).fetch_all(&state.db).await;
-            match ids {
-                Ok(ids) => {
-                    let running: HashSet<_> = active.values().cloned().collect();
-                    for id in ids.into_iter().filter(|id| !running.contains(id)) {
-                        if tasks.len() >= state.config.peer_transfer_concurrency {
-                            break;
-                        }
-                        let claim=sqlx::query("UPDATE sync_work SET next_attempt_at=$1 WHERE id=$2 AND next_attempt_at<=$3")
+        match ids {
+            Ok(ids) => {
+                let running: HashSet<_> = active.values().cloned().collect();
+                for id in ids.into_iter().filter(|id| !running.contains(id)) {
+                    if tasks.len() >= state.config.peer_transfer_concurrency {
+                        break;
+                    }
+                    let claim=sqlx::query("UPDATE sync_work SET next_attempt_at=$1 WHERE id=$2 AND next_attempt_at<=$3")
                             .bind(db::ts(chrono::Utc::now()+chrono::Duration::minutes(5))).bind(&id).bind(db::now())
                             .execute(&state.db).await;
-                        match claim {
-                            Ok(result) if result.rows_affected() == 1 => {
-                                let state = state.clone();
-                                let item = id.clone();
-                                let handle=tasks.spawn(async move{
+                    match claim {
+                        Ok(result) if result.rows_affected() == 1 => {
+                            let state = state.clone();
+                            let item = id.clone();
+                            let handle=tasks.spawn(async move{
                                     if let Err(error)=execute(&state,&item).await
                                         && let Err(save)=wait(&state,&item,&error).await{
                                             tracing::error!(work=%item,error=%save.message(),"cannot persist sync retry");
@@ -1011,15 +1010,14 @@ pub async fn run(state: AppState) {
                                         .bind(db::ts(chrono::Utc::now()+chrono::Duration::seconds(2))).bind(&item)
                                         .execute(&state.db).await{tracing::error!(work=%item,%error,"cannot schedule sync recheck");}
                                 });
-                                active.insert(handle.id(), id);
-                            }
-                            Ok(_) => {}
-                            Err(error) => tracing::error!(%error,"cannot claim sync work"),
+                            active.insert(handle.id(), id);
                         }
+                        Ok(_) => {}
+                        Err(error) => tracing::error!(%error,"cannot claim sync work"),
                     }
                 }
-                Err(error) => tracing::error!(%error,"cannot enumerate runnable sync work"),
             }
+            Err(error) => tracing::error!(%error,"cannot enumerate runnable sync work"),
         }
         tokio::select! {
             Some(result)=tasks.join_next_with_id(),if !tasks.is_empty()=>{

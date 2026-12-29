@@ -10,15 +10,15 @@ staging offset, managed operation and verified outcome.
 Upgrade both instances together. The signed peer protocol is `/api/peer/v2`; there is no
 compatibility worker or fallback to the old protocol.
 
-The migration fences unfinished old peer operations and moves former sync tables into
-`sync_archive`. These are inactive diagnostic records, not an execution source. Pairings, share
-definitions, settings, mappings, library files, ISM trash and staging files remain in place.
-Old event cursors, transfer queues, conflict choices and sync recovery jobs are not imported.
+The one-time reset permanently deletes all previous operation history, upload records, sync
+archives, queues, conflicts, inventories and scan bookkeeping. There is no retained legacy
+archive, verification pass or old-task startup gate. Pairings, share definitions, settings,
+accounts, mappings, library files, ISM trash and staging files remain in place.
 
-Before fresh sync starts, cutover checks interrupted mutations through the retained managed
-operation journals and verification. Existing uncertain Immich barriers remain held. If a
-mutation cannot be verified, the UI reports the blocked cutover; ISM does not replay an old
-request or treat it as successful. Keep a database backup and file backups before upgrading.
+Deploy with the previous ISM process stopped. The reset runs transactionally during migration,
+before any workers start. Old maintenance holders and recovery obligations are cleared; ownership
+of an ISM-paused Immich queue is retained so the normal controller can resume it. Settings-drift
+checks remain enforced. Later restarts do not repeat the reset or discard new work.
 
 Each instance builds a new inventory from the files actually present. The baseline unions
 both sides: missing files are copied, identical content merges causal versions, and absence

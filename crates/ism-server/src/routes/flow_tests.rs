@@ -842,10 +842,6 @@ async fn unconfigured_harness() -> Harness {
     let pool = crate::db::connect(dir.path()).await.unwrap();
     let secrets = SecretBox::open_or_create(dir.path()).unwrap();
     let state = AppState::new(config, pool, secrets).await.unwrap();
-    sqlx::query("UPDATE sync_cutover SET ready=TRUE,error=NULL")
-        .execute(&state.db)
-        .await
-        .unwrap();
     let app = super::router(state.clone());
     let root = dir.path().join("photos");
     std::fs::create_dir_all(root.join("2024")).unwrap();
@@ -1445,7 +1441,7 @@ async fn fresh_sync_activity_pages_verified_work_and_reports_unavailable_receive
 }
 
 #[tokio::test]
-async fn fresh_sync_reports_cutover_scan_and_schedule_blockers_without_blocking_management() {
+async fn fresh_sync_reports_scan_and_schedule_blockers_without_legacy_startup_gate() {
     let h = fresh_reporting_harness().await;
     fresh_reporting_work(&h, "remote.jpg", "queued", "fresh-peer").await;
     fresh_reporting_work(&h, "local.jpg", "queued", "fresh-peer").await;
@@ -1456,10 +1452,6 @@ async fn fresh_sync_reports_cutover_scan_and_schedule_blockers_without_blocking_
     crate::db::set_setting(&h.state.db, "sync_schedule", "unreadable")
         .await
         .unwrap();
-    sqlx::query("UPDATE sync_cutover SET ready=FALSE,error='Prior mutation requires verification'")
-        .execute(&h.state.db)
-        .await
-        .unwrap();
     sqlx::query("UPDATE sync_scans SET ready=FALSE,error='Shared folder is unavailable'")
         .execute(&h.state.db)
         .await
@@ -1468,11 +1460,7 @@ async fn fresh_sync_reports_cutover_scan_and_schedule_blockers_without_blocking_
         .await
         .json();
     let items = snapshot["items"].as_array().unwrap();
-    assert!(
-        items
-            .iter()
-            .any(|item| item["id"] == "sync-cutover" && item["blocks_work"] == true)
-    );
+    assert!(items.iter().all(|item| item["id"] != "sync-cutover"));
     assert!(
         items
             .iter()
@@ -1496,7 +1484,7 @@ async fn fresh_sync_reports_cutover_scan_and_schedule_blockers_without_blocking_
             .as_array()
             .unwrap()
             .iter()
-            .any(|warning| warning.as_str().unwrap().contains("previous mutations"))
+            .all(|warning| !warning.as_str().unwrap().contains("previous mutations"))
     );
     for obsolete in [
         "/api/admin/recovery/page",

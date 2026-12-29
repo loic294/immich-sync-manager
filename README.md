@@ -141,9 +141,10 @@ delays, transfer-hour restrictions and explicit dependencies defer individual fi
 share. Configure allowed hours and temporary overrides under **Hours & overrides**.
 
 This version requires a **fresh synchronization baseline on both instances**. It preserves files,
-trash, pairings, mappings and configuration, but does not resume the former event, transfer,
-conflict or recovery queues. Unfinished library mutations must pass cutover verification first.
-The inactive `sync_archive` schema is diagnostic history only. Upgrade both peers together:
+trash, pairings, mappings and configuration. The one-time reset permanently deletes all previous
+operations, uploads, sync archives, queues, conflicts, inventories and scan bookkeeping.
+Old tasks are neither replayed nor verified and cannot gate startup. Later restarts retain
+new-engine work normally. Upgrade both peers together:
 the replacement protocol is `/api/peer/v2`, with no legacy protocol fallback.
 
 Operations show background work, grouped blockers, and live per-action file and Immich steps.

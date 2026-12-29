@@ -459,30 +459,25 @@ pub async fn run(state: AppState) {
     let mut tasks = tokio::task::JoinSet::new();
     let mut active = HashMap::<String, (net::Peer, tokio::task::AbortHandle)>::new();
     loop {
-        if let Err(error) = super::cutover::advance(&state).await {
-            tracing::warn!(error=%error.message(),"fresh sync cutover remains blocked");
-        }
-        if super::cutover::ready(&state).await.unwrap_or(false) {
-            match net::peers(&state).await {
-                Ok(peers) => {
-                    active.retain(|id, (identity, handle)| {
-                        let keep = peers.iter().any(|peer| peer.id == *id && identity == peer);
-                        if !keep {
-                            handle.abort();
-                        }
-                        keep
-                    });
-                    for peer in peers {
-                        if !active.contains_key(&peer.id) {
-                            let id = peer.id.clone();
-                            let identity = peer.clone();
-                            let handle = tasks.spawn(peer_loop(state.clone(), peer));
-                            active.insert(id, (identity, handle));
-                        }
+        match net::peers(&state).await {
+            Ok(peers) => {
+                active.retain(|id, (identity, handle)| {
+                    let keep = peers.iter().any(|peer| peer.id == *id && identity == peer);
+                    if !keep {
+                        handle.abort();
+                    }
+                    keep
+                });
+                for peer in peers {
+                    if !active.contains_key(&peer.id) {
+                        let id = peer.id.clone();
+                        let identity = peer.clone();
+                        let handle = tasks.spawn(peer_loop(state.clone(), peer));
+                        active.insert(id, (identity, handle));
                     }
                 }
-                Err(error) => tracing::error!(error=%error.message(),"cannot load sync peers"),
             }
+            Err(error) => tracing::error!(error=%error.message(),"cannot load sync peers"),
         }
         tokio::select! {
             Some(result)=tasks.join_next_with_id(),if !tasks.is_empty()=>{

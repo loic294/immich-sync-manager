@@ -51,7 +51,6 @@ async fn instance(name: &str) -> Instance {
     let server = tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
     });
-    super::cutover::advance(&state).await.unwrap();
     Instance {
         _dir: dir,
         state,
@@ -499,6 +498,17 @@ async fn restart_resumes_verified_ranges_without_replacing_the_work_identity() {
     .execute(&b.state.db)
     .await
     .unwrap();
+    let reconnected = crate::db::connect(b._dir.path()).await.unwrap();
+    let retained: i64 = sqlx::query_scalar("SELECT count(*) FROM sync_work WHERE id=$1")
+        .bind(&id)
+        .fetch_one(&reconnected)
+        .await
+        .unwrap();
+    assert_eq!(
+        retained, 1,
+        "the reset must run only once, not on later restarts"
+    );
+    reconnected.close().await;
     workers(&mut b);
     drained(&b).await;
     assert_eq!(std::fs::read(b.shared.join("resume.jpg")).unwrap(), bytes);
@@ -792,7 +802,7 @@ async fn remapping_starts_a_baseline_instead_of_exporting_old_folder_deletions()
 }
 
 #[tokio::test]
-async fn upgrade_fences_old_execution_archives_old_failures_and_blocks_unverified_mutations() {
+async fn upgrade_deletes_all_old_work_preserves_files_trash_and_configuration_and_scans_fresh() {
     let me = instance("Upgrade").await;
     let database: String = sqlx::query_scalar("SELECT current_database()")
         .fetch_one(&me.state.db)
@@ -801,7 +811,7 @@ async fn upgrade_fences_old_execution_archives_old_failures_and_blocks_unverifie
     assert!(database.starts_with("ism_test_"));
     let mut connection = me.state.db.acquire().await.unwrap();
     sqlx::raw_sql(
-        "DROP SCHEMA sync_archive CASCADE; DROP SCHEMA public CASCADE; CREATE SCHEMA public;",
+        "DROP SCHEMA IF EXISTS sync_archive CASCADE; DROP SCHEMA public CASCADE; CREATE SCHEMA public;",
     )
     .execute(&mut *connection)
     .await
@@ -863,46 +873,124 @@ async fn upgrade_fences_old_execution_archives_old_failures_and_blocks_unverifie
         .execute(&mut *connection)
         .await
         .unwrap();
-    drop(connection);
-    let captured: Vec<String> =
-        sqlx::query_scalar("SELECT operation_id FROM sync_cutover_items ORDER BY operation_id")
-            .fetch_all(&me.state.db)
-            .await
-            .unwrap();
-    assert_eq!(captured, vec!["old-queued", "old-running"]);
-    let archived: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM sync_archive.background_activity WHERE id='sync-failure'",
+    sqlx::query(
+        "INSERT INTO mappings(root_id,name,container_path,created_at)
+        VALUES('photos','Photos',$1,$2)",
     )
-    .fetch_one(&me.state.db)
+    .bind(me.shared.parent().unwrap().to_str().unwrap())
+    .bind(crate::db::now())
+    .execute(&mut *connection)
     .await
     .unwrap();
-    assert_eq!(archived, 1);
-    let generic: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM background_activity WHERE id='normal-failure'")
-            .fetch_one(&me.state.db)
+    sqlx::raw_sql(
+        "INSERT INTO peers(id,name,url,instance_id,secret_enc,status,created_at)
+             VALUES('peer-retained','Retained','http://peer.example','peer-instance','synthetic','online','2026-01-01');
+         INSERT INTO shares(id,name,root_id,path,peer_ids_json,enabled)
+             VALUES('share-retained','Archive','photos','shared','[\"peer-retained\"]',TRUE);
+         INSERT INTO settings(key,value) VALUES('retained-setting','retained'),('inventory-verified:share-retained','2026-01-01');
+         INSERT INTO uploads(id,principal,request_json,status,operation_id,created_at)
+             VALUES('old-upload','peer:retired','{}','publishing','old-running','2026-01-01');
+         INSERT INTO trash(id,root_id,path,quarantine_rel,is_folder,size,trashed_at,operation_id)
+             VALUES('retained-trash','photos','removed.jpg','.ism-trash/retained/removed.jpg',FALSE,7,'2026-01-01','old-running');
+         INSERT INTO immich_servers(id,name,url,maintenance_json,created_at)
+             VALUES('retained-server','Immich','https://immich.example',
+                 '{\"phase\":\"recovery_required\",\"active_ops\":1,\"unresolved_recoveries\":1,\"queue_paused_by_ism\":true,\"message\":\"old operation\",\"drift\":\"retained drift\"}',
+                 '2026-01-01');
+         INSERT INTO sync_scans(share_id,generation,ready,mapping_json,epoch,updated_at)
+             VALUES('share-retained',10,TRUE,'old-mapping','old-epoch','2026-01-01');
+         INSERT INTO sync_files(share_id,rel_path,entry_json,generation)
+             VALUES('share-retained','obsolete.jpg','{}',10);",
+    ).execute(&mut *connection).await.unwrap();
+    write(&me.shared.join("fresh.jpg"), b"fresh file");
+    let trash_file = me
+        .shared
+        .parent()
+        .unwrap()
+        .join(".ism-trash/retained/removed.jpg");
+    write(&trash_file, b"trashed");
+    sqlx::raw_sql(include_str!("../../migrations/0005_delete_old_work.sql"))
+        .execute(&mut *connection)
+        .await
+        .unwrap();
+    for table in [
+        "operations",
+        "operation_items",
+        "operation_events",
+        "uploads",
+        "sync_work",
+        "sync_files",
+        "sync_scans",
+        "sync_inventory_versions",
+        "sync_inventory_readers",
+        "sync_cursors",
+        "sync_recorded_operations",
+        "background_activity",
+        "scan_work",
+        "scan_schedule",
+    ] {
+        let count: i64 =
+            sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT count(*) FROM {table}")))
+                .fetch_one(&mut *connection)
+                .await
+                .unwrap();
+        assert_eq!(
+            count, 0,
+            "old {table} must be deleted, not retained or archived"
+        );
+    }
+    let obsolete:bool=sqlx::query_scalar("SELECT to_regnamespace('sync_archive') IS NOT NULL
+        OR to_regclass('sync_cutover') IS NOT NULL OR to_regclass('sync_cutover_items') IS NOT NULL")
+        .fetch_one(&mut *connection).await.unwrap();
+    assert!(!obsolete);
+    let retained:(i64,i64,i64,i64)=sqlx::query_as(
+        "SELECT (SELECT count(*) FROM peers),(SELECT count(*) FROM shares),
+            (SELECT count(*) FROM mappings),(SELECT count(*) FROM trash WHERE operation_id IS NULL)",
+    ).fetch_one(&mut *connection).await.unwrap();
+    assert_eq!(retained, (1, 1, 1, 1));
+    drop(connection);
+    assert_eq!(
+        crate::db::get_setting(&me.state.db, "retained-setting")
             .await
-            .unwrap();
-    assert_eq!(generic, 1);
+            .unwrap()
+            .as_deref(),
+        Some("retained")
+    );
+    assert!(
+        crate::db::get_setting(&me.state.db, "inventory-verified:share-retained")
+            .await
+            .unwrap()
+            .is_none()
+    );
     crate::maintenance::recover_after_restart(&me.state)
         .await
         .unwrap();
-    let (status, cancelled): (String, bool) =
-        sqlx::query_as("SELECT status,cancel_requested FROM operations WHERE id='old-running'")
-            .fetch_one(&me.state.db)
+    let maintenance = crate::immich::registry::server(&me.state, "retained-server")
+        .await
+        .unwrap()
+        .maintenance;
+    assert_eq!(maintenance.phase, ism_core::maintenance::Phase::Resuming);
+    assert_eq!(maintenance.unresolved_recoveries, 0);
+    assert_eq!(maintenance.active_ops, 0);
+    assert!(maintenance.queue_paused_by_ism);
+    assert_eq!(maintenance.drift.as_deref(), Some("retained drift"));
+    scan(&me).await;
+    assert!(
+        inventory::get(&me.state, "share-retained", "fresh.jpg")
             .await
-            .unwrap();
-    assert_eq!(status, "recovery_required");
-    assert!(cancelled);
-    super::cutover::advance(&me.state).await.unwrap();
-    assert!(!super::cutover::ready(&me.state).await.unwrap());
-    let verified: bool = sqlx::query_scalar(
-        "SELECT verified FROM sync_cutover_items WHERE operation_id='old-queued'",
-    )
-    .fetch_one(&me.state.db)
-    .await
-    .unwrap();
-    assert!(verified);
-    assert!(me.shared.is_dir());
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        inventory::get(&me.state, "share-retained", "obsolete.jpg")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        std::fs::read(me.shared.join("fresh.jpg")).unwrap(),
+        b"fresh file"
+    );
+    assert_eq!(std::fs::read(trash_file).unwrap(), b"trashed");
 }
 
 #[tokio::test]

@@ -696,14 +696,6 @@ describe('background activity', () => {
       },
       {
         ...task,
-        id: 'state:cutover',
-        task_key: 'sync-cutover',
-        title: 'Sync initialization needs verification',
-        status: 'waiting',
-        phase: 'Uncertain prior mutations must be verified before fresh synchronization starts.',
-      },
-      {
-        ...task,
         id: 'state:receiver',
         task_key: 'receiver-unavailable:example',
         title: 'Receiver activity unavailable',
@@ -718,8 +710,6 @@ describe('background activity', () => {
       expect(page.textContent).toContain('Waiting for another file operation to finish'),
     );
     expect(page.textContent).toContain('Waiting for a complete inventory scan');
-    expect(page.textContent).toContain('Sync initialization needs verification');
-    expect(page.textContent).toContain('Uncertain prior mutations must be verified');
     expect(page.textContent).toContain(
       'The receiving instance has not supplied current execution evidence.',
     );

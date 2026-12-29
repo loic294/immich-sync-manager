@@ -18,27 +18,6 @@ pub async fn snapshot(state: &AppState) -> AppResult<AttentionSnapshot> {
     let template = crate::local_evidence::base(state, &name, &observed_at);
     let (mut items, mut warnings) =
         crate::local_evidence::snapshot(state, &name, &observed_at).await?;
-    let cutover: Option<(bool, Option<String>, String)> =
-        sqlx::query_as("SELECT ready,error,updated_at FROM sync_cutover WHERE singleton=TRUE")
-            .fetch_optional(&state.db)
-            .await?;
-    if cutover.as_ref().is_none_or(|(ready, _, _)| !ready) {
-        let mut item = template.clone();
-        item.id = "sync-cutover".into();
-        item.code = AttentionCode::OperationRecovery;
-        item.title = "Fresh sync is waiting for verified cutover".into();
-        item.message = "Previous mutations must be verified before fresh sync starts. Old queues and conflict decisions are never replayed.".into();
-        if let Some((_, error, at)) = cutover {
-            item.observed_at = at;
-            if let Some(error) = error {
-                item.message
-                    .push_str(&format!(" {}", crate::error::redact(&error)));
-            }
-        }
-        item.href = "/operations".into();
-        warnings.push(item.message.clone());
-        items.push(item);
-    }
     for row in sqlx::query(
         "SELECT id,status,handled_at,recovery_resolved,admitted_server_ids_json FROM operations
          WHERE (handled_at IS NULL AND status IN ('failed','partial','recovery_required'))

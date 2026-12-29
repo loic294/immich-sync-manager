@@ -667,10 +667,6 @@ mod tests {
         )
         .await
         .unwrap();
-        sqlx::query("UPDATE sync_cutover SET ready=TRUE,error=NULL")
-            .execute(&state.db)
-            .await
-            .unwrap();
         (dir, state)
     }
 

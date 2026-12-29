@@ -457,30 +457,12 @@ async fn read(
     let mut progress = progress(&mut tx, peer).await?;
     progress.bytes_per_second = state.sync_rates.lock().await.speed(peer, Instant::now());
     estimate(&mut progress);
-    let cutover: Option<(bool, Option<String>)> =
-        sqlx::query_as("SELECT ready,error FROM sync_cutover WHERE singleton=TRUE")
-            .fetch_optional(&mut *tx)
-            .await?;
-    let warnings = match cutover {
-        Some((true, _)) => Vec::new(),
-        Some((false, error)) => vec![format!(
-            "Fresh sync is blocked until previous mutations are verified. {}",
-            error
-                .map(|error| crate::error::redact(&error))
-                .unwrap_or_else(
-                    || "Verification is pending; no previous queues will be replayed.".into()
-                ),
-        )],
-        None => vec![
-            "Fresh sync initialization has not completed; no sync readiness is confirmed.".into(),
-        ],
-    };
     tx.commit().await?;
     Ok(SyncPage {
         rows,
         total,
         progress,
-        warnings,
+        warnings: Vec::new(),
     })
 }
 

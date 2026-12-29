@@ -22,10 +22,10 @@
 - **Peer sync compares current inventories, not historical events.** Managed file moves retain
   causal source lineage where it is still verifiable. Missing lineage or edits can require a copy
   instead; ISM does not invent an asset-preserving rename from a matching filename.
-- **Fresh cutover requires both peers to upgrade.** Old sync execution is removed, not supported
-  alongside the replacement. Existing files and configuration remain; old queues are an inactive
-  diagnostic archive. An unverifiable interrupted mutation blocks cutover rather than being
-  silently abandoned or replayed.
+- **The fresh-start upgrade permanently resets work history on both peers.** All previous
+  operations, uploads, sync archives, queues, conflicts, inventories and scan bookkeeping are
+  deleted once. Files, trash, staging and configuration remain. Old tasks do not gate startup;
+  subsequent restarts preserve new work normally.
 - **Concurrent file contents are preserved automatically.** Conflict-copy names contain the full
   checksum and require sufficient filename budget and disk space. An occupied preservation path
   with different content, file/directory disagreement, or concurrent deletion and edit requires

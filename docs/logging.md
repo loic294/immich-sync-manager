@@ -156,14 +156,14 @@ mirrored through the former recovery protocol.
 
 Queue reasons apply to individual work records or explicit dependencies. One unavailable file
 does not prove a whole share is blocked. Decisions, mounts, maintenance, compatibility gates,
-paused detection, failed scans and cutover verification have separate diagnostics. A saved claim
+paused detection and failed scans have separate diagnostics. A saved claim
 alone is not proof that its worker is alive. Unknown totals or unchecked conditions are not
 reported as measured progress or successful verification.
 
 Inventory comparison and work workers log interruptions and restart independently. Repeated
 equivalent work waits are deduplicated in logs; the durable work row retains its latest error,
-attempt count and next retry time. Fresh cutover archives background failures from the removed
-sync engine so they cannot remain current issues in the replacement.
+attempt count and next retry time. The one-time fresh-start reset deletes old background
+failures with the old operation and sync state, rather than retaining an archive or startup gate.
 
 Activity starts, progress, and outcomes are recorded in memory immediately, then persisted by a
 retrying background reporter. Database contention or recording failures do not delay the observed

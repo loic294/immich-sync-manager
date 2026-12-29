@@ -942,30 +942,28 @@ pub async fn run(state: AppState) {
     let mut tasks = tokio::task::JoinSet::new();
     let mut active = HashMap::<String, tokio::task::AbortHandle>::new();
     loop {
-        if super::cutover::ready(&state).await.unwrap_or(false) {
-            match super::shares(&state).await {
-                Ok(shares) => {
-                    let enabled: HashSet<_> = shares
-                        .into_iter()
-                        .filter(|share| share.enabled)
-                        .map(|share| share.id)
-                        .collect();
-                    active.retain(|id, handle| {
-                        let keep = enabled.contains(id);
-                        if !keep {
-                            handle.abort();
-                        }
-                        keep
-                    });
-                    for id in enabled {
-                        active
-                            .entry(id.clone())
-                            .or_insert_with(|| tasks.spawn(share_loop(state.clone(), id)));
+        match super::shares(&state).await {
+            Ok(shares) => {
+                let enabled: HashSet<_> = shares
+                    .into_iter()
+                    .filter(|share| share.enabled)
+                    .map(|share| share.id)
+                    .collect();
+                active.retain(|id, handle| {
+                    let keep = enabled.contains(id);
+                    if !keep {
+                        handle.abort();
                     }
+                    keep
+                });
+                for id in enabled {
+                    active
+                        .entry(id.clone())
+                        .or_insert_with(|| tasks.spawn(share_loop(state.clone(), id)));
                 }
-                Err(error) => {
-                    tracing::error!(error=%error.message(),"cannot enumerate sync shares")
-                }
+            }
+            Err(error) => {
+                tracing::error!(error=%error.message(),"cannot enumerate sync shares")
             }
         }
         tokio::select! {
