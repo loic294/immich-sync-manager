@@ -360,16 +360,25 @@ async fn hello(
     State(state): State<AppState>,
     PeerAuth(peer): PeerAuth,
 ) -> AppResult<Json<net::Hello>> {
-    let shares = peers::shares(&state)
+    let counts = peers::file_counts(&state).await?;
+    let shared = peers::shares(&state)
         .await?
         .into_iter()
         .filter(|s| s.includes(&peer.id))
-        .map(|s| s.name)
+        .collect::<Vec<_>>();
+    let shares = shared.iter().map(|s| s.name.clone()).collect();
+    let file_counts = shared
+        .into_iter()
+        .map(|s| {
+            let count = counts.get(&s.id).copied().unwrap_or(0);
+            (s.name, count)
+        })
         .collect();
     Ok(Json(net::Hello {
         instance_id: state.instance_id.clone(),
         name: state.instance_name().await,
         shares,
+        file_counts: Some(file_counts),
     }))
 }
 

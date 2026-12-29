@@ -59,6 +59,7 @@ pub struct Inner {
     pub peer_streams: crate::peers::notifications::Streams,
     pub(crate) peer_attention: crate::peers::attention::Cache,
     pub(crate) peer_evidence: Mutex<crate::peer_evidence::Cache>,
+    pub(crate) peer_file_counts: Mutex<HashMap<String, crate::peers::net::ShareFileCounts>>,
     pub(crate) worker_evidence: crate::worker_evidence::Registry,
     pub(crate) wait_logs: Arc<crate::wait_log::WaitLogs>,
     /// Bounds background root probes when a network mount stops responding.
@@ -147,6 +148,7 @@ impl AppState {
             peer_streams: crate::peers::notifications::Streams::default(),
             peer_attention: crate::peers::attention::Cache::default(),
             peer_evidence: Mutex::new(crate::peer_evidence::Cache::default()),
+            peer_file_counts: Mutex::new(HashMap::new()),
             worker_evidence: crate::worker_evidence::Registry::default(),
             wait_logs: Arc::new(crate::wait_log::WaitLogs::default()),
             queue_root_probes: Arc::new(Semaphore::new(crate::queue_evidence::ROOT_PROBE_LIMIT)),

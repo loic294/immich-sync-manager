@@ -210,11 +210,11 @@ export class IsmPeersPage extends IsmPage {
           </div>
           <div class="overflow-x-auto">
             <table class="table table-sm">
-              <thead><tr><th>Name</th><th>Local folder</th><th>Peers</th><th>Last scan</th><th></th></tr></thead>
+              <thead><tr><th>Name</th><th>Local folder</th><th>Peers</th><th title="File counts from replication inventories, including sidecars">Files</th><th>Last scan</th><th></th></tr></thead>
               <tbody>
                 ${
                   this.shares.length === 0
-                    ? html`<tr><td colspan="5" class="text-base-content/60">No share yet.</td></tr>`
+                    ? html`<tr><td colspan="6" class="text-base-content/60">No share yet.</td></tr>`
                     : this.shares.map(
                         (s) => html`<tr>
                           <td>
@@ -223,6 +223,16 @@ export class IsmPeersPage extends IsmPage {
                           </td>
                           <td class="break-all font-mono text-xs">${formatLocation(s.location)}</td>
                           <td>${s.peer_ids.length === 0 ? '—' : s.peer_ids.map(peerName).join(', ')}</td>
+                          <td class="whitespace-nowrap">
+                            <div>Local: ${s.file_count.toLocaleString()}</div>
+                            ${s.peer_ids.map((id) => {
+                              const report = s.peer_file_counts.find((p) => p.peer_id === id);
+                              return html`<div
+                                class="text-xs text-base-content/60"
+                                title=${report?.observed_at ? `Last reported: ${formatDate(report.observed_at)}` : 'No inventory reported yet'}
+                              >${peerName(id)}: ${report?.file_count?.toLocaleString() ?? 'Unavailable'}</div>`;
+                            })}
+                          </td>
                           <td class="whitespace-nowrap">${formatDate(s.last_scan_at)}</td>
                           <td class="whitespace-nowrap text-right">
                             <button type="button" class="btn btn-ghost btn-sm btn-square" aria-label="Edit" @click=${() => this.openShare(s)}>

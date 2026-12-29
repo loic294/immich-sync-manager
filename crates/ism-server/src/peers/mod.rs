@@ -129,6 +129,17 @@ pub async fn shares(state: &AppState) -> AppResult<Vec<Share>> {
         .collect()
 }
 
+/// Counts scanned, present content rather than tombstones or unhashed placeholders.
+pub(crate) async fn file_counts(state: &AppState) -> AppResult<HashMap<String, i64>> {
+    let counts: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT share_id, COUNT(*) FROM replica_files
+         WHERE NOT deleted AND sha256 IS NOT NULL GROUP BY share_id",
+    )
+    .fetch_all(&state.db)
+    .await?;
+    Ok(counts.into_iter().collect())
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EventData {
     /// The file or folder the event is about (the new path for moves).
@@ -2796,6 +2807,7 @@ async fn poll_peer_reporting(
     let hello: Result<net::Hello, String> = net::get_json(state, peer, "/api/peer/v1/hello").await;
     match hello {
         Ok(h) if peer.instance_id.as_deref() == Some(h.instance_id.as_str()) => {
+            net::record_file_counts(state, &peer.id, &h).await;
             net::mark(state, &peer.id, Ok(())).await;
             task.phase("Synchronizing shared settings");
             sync_settings(state, peer).await;

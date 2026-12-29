@@ -388,6 +388,18 @@ pub struct ShareView {
     pub peer_ids: Vec<String>,
     pub enabled: bool,
     pub last_scan_at: Option<String>,
+    /// Non-deleted files in the local replication inventory, including sidecars.
+    pub file_count: i64,
+    pub peer_file_counts: Vec<PeerShareFileCount>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct PeerShareFileCount {
+    pub peer_id: String,
+    /// None until the peer reports an inventory for this share.
+    pub file_count: Option<i64>,
+    pub observed_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]

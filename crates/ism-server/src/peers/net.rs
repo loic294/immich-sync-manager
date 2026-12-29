@@ -1,5 +1,7 @@
 //! Signed HTTP between paired instances.
 
+use std::collections::BTreeMap;
+
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
 
@@ -55,6 +57,35 @@ pub struct Hello {
     pub instance_id: String,
     pub name: String,
     pub shares: Vec<String>,
+    /// Optional so older peers remain compatible without implying an empty inventory.
+    #[serde(default)]
+    pub file_counts: Option<BTreeMap<String, i64>>,
+}
+
+pub(crate) struct ShareFileCounts {
+    pub counts: BTreeMap<String, i64>,
+    pub observed_at: String,
+}
+
+pub(super) async fn record_file_counts(state: &AppState, peer_id: &str, hello: &Hello) {
+    let mut cache = state.peer_file_counts.lock().await;
+    let changed = if let Some(counts) = &hello.file_counts {
+        let changed = cache.get(peer_id).is_none_or(|old| old.counts != *counts);
+        cache.insert(
+            peer_id.to_owned(),
+            ShareFileCounts {
+                counts: counts.clone(),
+                observed_at: crate::db::now(),
+            },
+        );
+        changed
+    } else {
+        cache.remove(peer_id).is_some()
+    };
+    drop(cache);
+    if changed {
+        state.emit_ui(ServerEvent::SyncChanged);
+    }
 }
 
 /// Sends a signed request; the path must start with `/api/peer/v1/`.

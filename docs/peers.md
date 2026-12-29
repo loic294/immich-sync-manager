@@ -92,6 +92,14 @@ A share is a folder replicated under the same name on each instance: pick the lo
 subfolder, then the peers. Create the share with the same name on the other instance, mapped to its
 own folder. Folders may sit at different paths on each machine.
 
+The **Peers & shares** page's **Shares** table shows **Files** for the local inventory and each
+selected peer separately. Counts include sidecars, exclude deleted files and unhashed placeholders,
+and reflect the replication inventory rather than an on-demand filesystem scan. Peer counts come
+from the latest successful identity-verified connection; hover over a count for its report time.
+Offline peers retain their last reported counts. **Unavailable** means the peer has not reported
+this share, runs an older version without counts, or has not been contacted since this instance
+restarted. Equal counts do not guarantee identical content.
+
 Local failed share scans stay in the existing attention banners on Overview, Operations and Sync.
 They name the affected share and configured root/subfolder, show up to five paths that could not
 be checked relative to that folder, and link to **Peers**. A permission warning means ISM was
