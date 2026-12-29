@@ -1417,9 +1417,10 @@ async fn trash_assets(
         return Ok((None, Vec::new()));
     };
     let api = ctx.library_api(server, root).await?;
+    let owner_api = registry::api_as_user(ctx.state, server, &api.owner_id).await?;
     let mut found = Vec::new();
     for id in &row.asset_ids {
-        if let Some(a) = api.asset_by_id(id).await? {
+        if let Some(a) = crate::immich::files::asset_by_id(&owner_api, id).await? {
             found.push(a);
         }
     }

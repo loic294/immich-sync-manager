@@ -4325,6 +4325,46 @@ async fn linked_trash_keeps_asset_identity_instead_of_removing_the_asset() {
 }
 
 #[tokio::test]
+async fn admin_reference_reads_do_not_require_the_library_owners_credentials() {
+    let h = harness().await;
+    h.map_root().await;
+    let (server, _) = crate::maintenance::tests::fake_server(&h.state).await;
+    sqlx::query("INSERT INTO immich_libraries(id,server_id,name,owner_user_id,import_paths_json,refreshed_at)
+        VALUES('lib1','s1','Synthetic library','unconnected-owner','[\"/library/photos\"]',$1)")
+        .bind(crate::db::now()).execute(&h.state.db).await.unwrap();
+    sqlx::query("UPDATE mappings SET server_id='s1',library_id='lib1',immich_import_path='/library/photos' WHERE root_id='photos'")
+        .execute(&h.state.db).await.unwrap();
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path(
+            "/api/libraries/lib1/files/references",
+        ))
+        .and(wiremock::matchers::header("x-api-key", "test-key"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(json!({
+            "assets":[{"id":"asset-1","ownerId":"unconnected-owner","libraryId":"lib1",
+                "originalPath":"/library/photos/2024/a.jpg","isTrashed":false}],
+            "sidecars":[],"nextCursor":null
+        })))
+        .with_priority(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+    let bearer = h.token(&["read"]).await;
+    let response = send(
+        &h.app,
+        get(
+            "/api/v1/assets?root_id=photos&path=2024",
+            &[("authorization", &bearer)],
+        ),
+    )
+    .await;
+    assert_eq!(response.status, StatusCode::OK, "{:?}", response.json());
+    assert_eq!(
+        response.json()["assets"],
+        json!([{"asset_id":"asset-1","path":"2024/a.jpg"}])
+    );
+}
+
+#[tokio::test]
 async fn restore_rejects_missing_quarantined_original() {
     let h = harness().await;
     h.map_root().await;

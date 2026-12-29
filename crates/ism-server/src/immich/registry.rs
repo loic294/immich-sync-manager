@@ -256,7 +256,6 @@ pub async fn library_api(
             .into_iter()
             .map(|candidate| candidate.api)
             .collect(),
-        owner_api: api_as_user(state, server, &owner).await?,
         library_id: library_id.to_owned(),
         owner_id: owner,
     })

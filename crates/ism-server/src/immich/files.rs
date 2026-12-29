@@ -71,7 +71,6 @@ fn required_cursor<'de, D: serde::Deserializer<'de>>(
 
 pub struct LibraryApi {
     pub apis: Vec<Api>,
-    pub owner_api: Api,
     pub library_id: String,
     pub owner_id: String,
 }
@@ -173,19 +172,19 @@ impl LibraryApi {
         }
         Ok(references)
     }
+}
 
-    pub async fn asset_by_id(&self, id: &str) -> Result<Option<Asset>, ApiError> {
-        match self.owner_api.asset(id).await {
-            Ok(value) => {
-                let mut value = value;
-                value["stackId"] = value["stack"]["id"].clone();
-                serde_json::from_value(value)
-                    .map(Some)
-                    .map_err(|error| ApiError::Decode(error.to_string()))
-            }
-            Err(ApiError::Status { status: 404, .. }) => Ok(None),
-            Err(error) => Err(error),
+pub async fn asset_by_id(api: &Api, id: &str) -> Result<Option<Asset>, ApiError> {
+    match api.asset(id).await {
+        Ok(value) => {
+            let mut value = value;
+            value["stackId"] = value["stack"]["id"].clone();
+            serde_json::from_value(value)
+                .map(Some)
+                .map_err(|error| ApiError::Decode(error.to_string()))
         }
+        Err(ApiError::Status { status: 404, .. }) => Ok(None),
+        Err(error) => Err(error),
     }
 }
 
@@ -207,8 +206,7 @@ mod tests {
     fn api(server: &MockServer) -> LibraryApi {
         let api = Api::new(reqwest::Client::new(), &server.uri(), "key".into());
         LibraryApi {
-            apis: vec![api.clone()],
-            owner_api: api,
+            apis: vec![api],
             library_id: "library-1".into(),
             owner_id: "owner-1".into(),
         }
