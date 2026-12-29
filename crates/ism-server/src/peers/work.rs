@@ -1,6 +1,6 @@
 //! One durable identity from desired revision through verified publication.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -203,6 +203,9 @@ pub async fn validate_operation(state: &AppState, id: &str) -> AppResult<()> {
     let publishing: Vec<(String, String)> = sqlx::query_as(
         "SELECT share_id,rel_path FROM sync_work WHERE operation_id IS NOT NULL
          AND phase NOT IN ('complete','superseded')
+         AND operation_id IS DISTINCT FROM $1
+         UNION SELECT share_id,source_path FROM sync_work WHERE kind='move'
+         AND operation_id IS NOT NULL AND phase NOT IN ('complete','superseded')
          AND operation_id IS DISTINCT FROM $1",
     )
     .bind(id)
@@ -422,18 +425,17 @@ async fn download(state: &AppState, work: &Work, share: &Share, root: &Root) -> 
     if !tokio::fs::try_exists(&path).await? {
         tokio::fs::File::create(&path).await?.sync_all().await?;
     }
-    if hash(path.clone()).await?.as_str() != desired.sha256.as_deref().unwrap_or("") {
-        quarantine(&path).await?;
-        return Err(AppError::conflict(
-            "checksum_mismatch",
-            "download checksum failed; unverified staging was retained separately",
-        ));
-    }
-    let file = std::fs::OpenOptions::new().write(true).open(&path)?;
-    if desired.mtime_ns >= 0 {
-        file.set_modified(UNIX_EPOCH + Duration::from_nanos(desired.mtime_ns as u64))?;
-    }
-    file.sync_all()?;
+    let staging = path.clone();
+    tokio::task::spawn_blocking(move || -> AppResult<()> {
+        let file = std::fs::OpenOptions::new().write(true).open(staging)?;
+        if desired.mtime_ns >= 0 {
+            file.set_modified(UNIX_EPOCH + Duration::from_nanos(desired.mtime_ns as u64))?;
+        }
+        file.sync_all()?;
+        Ok(())
+    })
+    .await
+    .map_err(AppError::internal)??;
     sqlx::query("UPDATE sync_work SET bytes_done=$1,phase='staged',updated_at=$2 WHERE id=$3")
         .bind(desired.size as i64)
         .bind(db::now())
@@ -522,8 +524,22 @@ async fn submit(
                 .parent()
                 .unwrap_or_else(ism_core::paths::RelPath::root);
             let expected = work.expected()?;
-            let current =
-                files::replacement_fingerprint(&root.abs(&share.root_rel(&work.rel_path)?)?)?;
+            let current = match tokio::fs::symlink_metadata(
+                root.abs(&share.root_rel(&work.rel_path)?)?,
+            )
+            .await
+            {
+                Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {
+                    Some(files::revision(&metadata))
+                }
+                Ok(_) => {
+                    return Err(AppError::invalid_location(
+                        "replacement target is not a regular file",
+                    ));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error.into()),
+            };
             let role = match companion_role(&name, &state.sidecar_extensions()) {
                 Some(CompanionRole::Sidecar) => FileRole::Sidecar,
                 Some(CompanionRole::Companion) => FileRole::Companion,
@@ -545,7 +561,7 @@ async fn submit(
                         .sha256
                         .clone()
                         .ok_or_else(|| AppError::internal("copy has no checksum"))?,
-                    expected_revision: current.as_ref().map(|(revision, _)| revision.clone()),
+                    expected_revision: current.clone(),
                     expected_sha256: expected
                         .as_ref()
                         .filter(|entry| !entry.deleted)
@@ -585,12 +601,56 @@ async fn submit(
                     path.ok_or_else(|| AppError::internal("verified staging is missing"))?;
                 tokio::fs::rename(source, &destination).await?;
             }
-            if hash(destination).await?.as_str() != desired.sha256.as_deref().unwrap_or("") {
+            let cached: Option<String> =
+                sqlx::query_scalar("SELECT staging_verification_json FROM sync_work WHERE id=$1")
+                    .bind(&work.id)
+                    .fetch_one(&state.db)
+                    .await?;
+            let cached: Option<files::FileVerification> =
+                cached.as_deref().map(serde_json::from_str).transpose()?;
+            let wanted = desired
+                .sha256
+                .clone()
+                .ok_or_else(|| AppError::internal("copy has no checksum"))?;
+            let file = destination.clone();
+            let proof = tokio::task::spawn_blocking(move || -> AppResult<_> {
+                let metadata = std::fs::symlink_metadata(&file)?;
+                if let Some(proof) = cached.filter(|proof| proof.matches(&metadata, &wanted)) {
+                    return Ok(proof);
+                }
+                if !metadata.is_file() || metadata.file_type().is_symlink() {
+                    return Err(AppError::invalid_location(
+                        "upload staging is not a regular file",
+                    ));
+                }
+                let sha256 = files::sha256_file(&file)?;
+                let after = std::fs::symlink_metadata(&file)?;
+                if files::FileStamp::read(&metadata) != files::FileStamp::read(&after) {
+                    return Err(AppError::conflict(
+                        "staging_changed",
+                        "upload staging changed during verification",
+                    ));
+                }
+                Ok(files::FileVerification {
+                    stamp: files::FileStamp::read(&after),
+                    sha256,
+                    verified_at: db::now(),
+                })
+            })
+            .await
+            .map_err(AppError::internal)??;
+            if Some(&proof.sha256) != desired.sha256.as_ref() {
+                quarantine(&destination).await?;
                 return Err(AppError::conflict(
-                    "staging_changed",
-                    "upload staging no longer matches desired content",
+                    "checksum_mismatch",
+                    "download checksum failed; unverified staging was retained separately",
                 ));
             }
+            sqlx::query("UPDATE sync_work SET staging_verification_json=$1 WHERE id=$2")
+                .bind(serde_json::to_string(&proof)?)
+                .bind(&work.id)
+                .execute(&state.db)
+                .await?;
             upload = Some(id.clone());
             OperationAction::PublishUpload { upload_id: id }
         }
@@ -642,13 +702,54 @@ async fn submit(
     Ok(())
 }
 
-async fn complete(state: &AppState, work: &Work, share: &Share, root: &Root) -> AppResult<()> {
+async fn complete(
+    state: &AppState,
+    work: &Work,
+    share: &Share,
+    root: &Root,
+    verified: &[(ism_core::dto::Location, files::FileVerification)],
+) -> AppResult<()> {
     let desired = work.desired()?;
-    let actual = inventory::observed(root, share, &work.rel_path, Some(&desired), true).await?;
+    let location = share.location(&work.rel_path)?;
+    let proof = verified
+        .iter()
+        .find(|(at, _)| at == &location)
+        .map(|(_, proof)| proof);
+    let cached: Option<files::FileVerification> = if proof.is_none() {
+        let raw: Option<Option<String>> = sqlx::query_scalar(
+            "SELECT verification_json FROM sync_files WHERE share_id=$1 AND rel_path=$2",
+        )
+        .bind(&share.id)
+        .bind(&work.rel_path)
+        .fetch_optional(&state.db)
+        .await?;
+        raw.flatten()
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()?
+    } else {
+        None
+    };
+    let cached = cached.filter(|proof| {
+        db::parse_ts(&proof.verified_at).is_some_and(|at| {
+            let age = chrono::Utc::now().signed_duration_since(at).num_seconds();
+            age >= 0 && age < i64::try_from(state.config.verify_interval_secs).unwrap_or(i64::MAX)
+        })
+    });
+    let actual = inventory::observe(
+        root,
+        share,
+        &work.rel_path,
+        Some(&desired),
+        true,
+        proof.or(cached.as_ref()),
+        None,
+    )
+    .await?;
     if !(desired.deleted && actual.is_none()
         || actual
             .as_ref()
-            .is_some_and(|entry| entry.same_content(&desired)))
+            .is_some_and(|found| found.entry.same_content(&desired)))
     {
         return Err(AppError::conflict(
             "postcondition_failed",
@@ -657,28 +758,55 @@ async fn complete(state: &AppState, work: &Work, share: &Share, root: &Root) -> 
     }
     let _gate = state.replication_operation_lock.lock_scoped().await;
     context(state, work).await?;
-    let current = inventory::observed(root, share, &work.rel_path, actual.as_ref(), false).await?;
-    if current
-        .as_ref()
-        .map(|entry| (entry.mtime_ns, entry.size, entry.kind))
-        != actual
-            .as_ref()
-            .map(|entry| (entry.mtime_ns, entry.size, entry.kind))
-    {
+    let path = root.abs(&share.root_rel(&work.rel_path)?)?;
+    let current = match std::fs::symlink_metadata(path) {
+        Ok(metadata) if !metadata.file_type().is_symlink() => {
+            Some(files::FileStamp::read(&metadata))
+        }
+        Ok(_) => return Err(AppError::invalid_location("publication became a symlink")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
+    if current.as_ref() != actual.as_ref().map(|found| &found.stamp) {
         return Err(AppError::conflict(
             "postcondition_failed",
             "library changed before recording the verified revision",
         ));
+    }
+    if work.kind == "move" {
+        let source = root.abs(&share.root_rel(&work.source_path)?)?;
+        match std::fs::symlink_metadata(source) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+            Ok(_) => {
+                return Err(AppError::conflict(
+                    "postcondition_failed",
+                    "move source reappeared before recording the verified revision",
+                ));
+            }
+        }
     }
     let mut tx = db::begin_write(&state.db, &format!("inventory:{}", share.id)).await?;
     let mut saved = desired.clone();
     if let Some(previous) = inventory::get(state, &share.id, &work.rel_path).await? {
         saved.vv.merge(&previous.vv);
     }
-    if let Some(actual) = actual {
-        saved.mtime_ns = actual.mtime_ns;
+    if let Some(actual) = &actual {
+        saved.mtime_ns = actual.entry.mtime_ns;
     }
     inventory::put_in(&mut tx, &share.id, &saved, 0).await?;
+    sqlx::query("UPDATE sync_files SET verification_json=$1 WHERE share_id=$2 AND rel_path=$3")
+        .bind(
+            actual
+                .as_ref()
+                .and_then(|found| found.verification.as_ref())
+                .map(serde_json::to_string)
+                .transpose()?,
+        )
+        .bind(&share.id)
+        .bind(&work.rel_path)
+        .execute(&mut *tx)
+        .await?;
     if work.kind == "move" {
         let mut deleted = desired;
         deleted.path = work.source_path.clone();
@@ -700,7 +828,7 @@ async fn complete(state: &AppState, work: &Work, share: &Share, root: &Root) -> 
     Ok(())
 }
 
-async fn execute(state: &AppState, id: &str) -> AppResult<()> {
+pub(super) async fn execute(state: &AppState, id: &str) -> AppResult<()> {
     let work = load(state, id).await?;
     let (share, root) = context(state, &work).await?;
     if let Some(operation) = &work.operation_id {
@@ -708,13 +836,14 @@ async fn execute(state: &AppState, id: &str) -> AppResult<()> {
         use ism_core::dto::OperationStatus;
         match operation_state.status {
             OperationStatus::Completed => {
-                ops::exec::verify_completed(state, operation).await?;
-                return complete(state, &work, &share, &root).await;
+                set_phase(state, &work.id, "verifying").await?;
+                let verified = ops::exec::verify_completed(state, operation).await?;
+                return complete(state, &work, &share, &root, &verified).await;
             }
             OperationStatus::RecoveryRequired | OperationStatus::Partial => {
                 if ops::exec::recover_bookkeeping(state, operation).await? {
-                    ops::exec::verify_completed(state, operation).await?;
-                    return complete(state, &work, &share, &root).await;
+                    let verified = ops::exec::verify_completed(state, operation).await?;
+                    return complete(state, &work, &share, &root, &verified).await;
                 }
                 return Err(AppError::conflict(
                     "operation_unverified",
@@ -723,8 +852,8 @@ async fn execute(state: &AppState, id: &str) -> AppResult<()> {
             }
             OperationStatus::Failed => {
                 if ops::exec::recover_bookkeeping(state, operation).await? {
-                    ops::exec::verify_completed(state, operation).await?;
-                    return complete(state, &work, &share, &root).await;
+                    let verified = ops::exec::verify_completed(state, operation).await?;
+                    return complete(state, &work, &share, &root, &verified).await;
                 }
                 verify_expected(state, &work, &share, &root, false).await?;
                 if ops::exec::retry_untouched(state, operation).await? {
@@ -758,7 +887,7 @@ async fn execute(state: &AppState, id: &str) -> AppResult<()> {
             .as_ref()
             .is_some_and(|actual| actual.same_content(&desired))
     {
-        return complete(state, &work, &share, &root).await;
+        return complete(state, &work, &share, &root, &[]).await;
     }
     if work.kind == "adopt" {
         return Err(AppError::conflict(
@@ -974,24 +1103,42 @@ pub async fn run(state: AppState) {
         return;
     }
     let mut tasks = tokio::task::JoinSet::new();
-    let mut active = HashMap::<tokio::task::Id, String>::new();
+    let mut active = HashMap::<tokio::task::Id, (String, i32)>::new();
     loop {
         state.wait_logs.expire();
-        let ids:Result<Vec<String>,sqlx::Error>=sqlx::query_scalar(
-                "SELECT id FROM (
-                    SELECT w.id,w.updated_at,w.peer_id,
-                        row_number() OVER(PARTITION BY w.peer_id ORDER BY w.updated_at,w.id) AS lane
-                    FROM sync_work w WHERE w.phase NOT IN ('complete','superseded','decision')
+        let running: Vec<String> = active.values().map(|(id, _)| id.clone()).collect();
+        let ids:Result<Vec<(String,i32)>,sqlx::Error>=sqlx::query_as(
+                "WITH eligible AS (
+                    SELECT w.*,CASE WHEN w.operation_id IS NOT NULL THEN 1
+                        WHEN w.kind='copy' THEN 0 ELSE 2 END AS execution_lane
+                    FROM sync_work w LEFT JOIN operations o ON o.id=w.operation_id
+                    WHERE w.phase NOT IN ('complete','superseded','decision')
                     AND w.next_attempt_at<=$1
+                    AND NOT (w.id=ANY($2))
+                    AND (o.id IS NULL OR o.status NOT IN ('queued','running','waiting_maintenance'))
                     AND (w.depends_on IS NULL OR EXISTS(SELECT 1 FROM sync_work d WHERE d.id=w.depends_on AND d.phase='complete'))
-                ) work ORDER BY lane,updated_at,peer_id,id LIMIT 128",
-            ).bind(db::now()).fetch_all(&state.db).await;
+                ), ranked AS (
+                    SELECT id,execution_lane,updated_at,peer_id,
+                        row_number() OVER(PARTITION BY execution_lane,peer_id ORDER BY updated_at,id) AS position
+                    FROM eligible
+                ) SELECT id,execution_lane FROM ranked
+                  WHERE position<=128 ORDER BY position,updated_at,peer_id,id LIMIT 512",
+            ).bind(db::now()).bind(&running).fetch_all(&state.db).await;
         match ids {
             Ok(ids) => {
-                let running: HashSet<_> = active.values().cloned().collect();
-                for id in ids.into_iter().filter(|id| !running.contains(id)) {
-                    if tasks.len() >= state.config.peer_transfer_concurrency {
-                        break;
+                for (id, lane) in ids {
+                    let capacity = match lane {
+                        1 => state.config.peer_transfer_concurrency.clamp(1, 4),
+                        2 => state.config.peer_transfer_concurrency.clamp(1, 2),
+                        _ => state.config.peer_transfer_concurrency.max(1),
+                    };
+                    if active
+                        .values()
+                        .filter(|(_, active_lane)| *active_lane == lane)
+                        .count()
+                        >= capacity
+                    {
+                        continue;
                     }
                     let claim=sqlx::query("UPDATE sync_work SET next_attempt_at=$1 WHERE id=$2 AND next_attempt_at<=$3")
                             .bind(db::ts(chrono::Utc::now()+chrono::Duration::minutes(5))).bind(&id).bind(db::now())
@@ -1010,7 +1157,7 @@ pub async fn run(state: AppState) {
                                         .bind(db::ts(chrono::Utc::now()+chrono::Duration::seconds(2))).bind(&item)
                                         .execute(&state.db).await{tracing::error!(work=%item,%error,"cannot schedule sync recheck");}
                                 });
-                            active.insert(handle.id(), id);
+                            active.insert(handle.id(), (id, lane));
                         }
                         Ok(_) => {}
                         Err(error) => tracing::error!(%error,"cannot claim sync work"),
@@ -1024,7 +1171,7 @@ pub async fn run(state: AppState) {
                 match result{
                     Ok((task,()))=>{active.remove(&task);}
                     Err(error)=>{
-                        if let Some(id)=active.remove(&error.id()){
+                        if let Some((id,_))=active.remove(&error.id()){
                             let failure=AppError::conflict("worker_interrupted","sync worker stopped; its durable state will be rechecked");
                             if let Err(save)=wait(&state,&id,&failure).await{tracing::error!(%save,"cannot recover stopped sync worker");}
                         }

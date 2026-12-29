@@ -183,6 +183,7 @@ describe('ism-sync-page', () => {
 
   it('shows measured bidirectional totals, throughput and ETA, but does not claim completion with unavailable receivers', async () => {
     const progress: SyncProgress = {
+      inventory_complete: true,
       files_total: 8,
       files_completed: 2,
       bytes_total: 10 * 1024 * 1024,
@@ -210,7 +211,7 @@ describe('ism-sync-page', () => {
     expect(page.textContent).toContain('6 sec remaining');
     expect(
       page.querySelector<HTMLProgressElement>('[aria-label="Total sync progress"]')?.value,
-    ).toBe(40);
+    ).toBe(25);
 
     progress.bytes_per_second = 0;
     progress.eta_seconds = null;
@@ -222,6 +223,15 @@ describe('ism-sync-page', () => {
     expect(page.textContent).not.toContain('6 sec remaining');
 
     warnings = [];
+    progress.inventory_complete = false;
+    progress.files_completed = progress.files_total;
+    await page.reload();
+    await page.updateComplete;
+    expect(page.textContent).toContain('Discovering inventory');
+    expect(page.textContent).not.toContain('100%');
+    expect(page.querySelector('[aria-label="Total sync progress"]')).toBeNull();
+    expect(page.querySelector('a[href="/operations"]')).not.toBeNull();
+    progress.inventory_complete = true;
     progress.bytes_done = progress.bytes_total;
     progress.files_completed = 7;
     progress.publishing = 1;

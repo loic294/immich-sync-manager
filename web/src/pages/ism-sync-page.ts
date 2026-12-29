@@ -135,39 +135,40 @@ export class IsmSyncPage extends IsmPage {
     const p = this.progress;
     if (!p) return nothing;
     const uncertain = this.warnings.length > 0;
-    const complete = !uncertain && p.files_total > 0 && p.files_completed === p.files_total;
-    const value =
-      p.bytes_total > 0
-        ? percent(p.bytes_done, p.bytes_total)
-        : percent(p.files_completed, p.files_total);
+    const discovering = !p.inventory_complete;
+    const complete =
+      !uncertain && !discovering && p.files_total > 0 && p.files_completed === p.files_total;
+    const value = percent(p.files_completed, p.files_total);
     const eta = uncertain
       ? 'Check the message below'
-      : complete
-        ? 'Complete'
-        : p.eta_seconds !== null
-          ? `${formatDuration(p.eta_seconds)} remaining`
-          : p.publishing > 0 && p.bytes_done === p.bytes_total
-            ? 'Finishing publication'
-            : p.files_total === 0
-              ? 'No transfers queued'
-              : p.failed > 0 && p.running === 0 && p.queued === 0
-                ? 'Needs attention'
-                : 'Waiting for transfer speed';
+      : discovering
+        ? 'Discovering inventory — total work is not known yet'
+        : complete
+          ? 'Complete'
+          : p.eta_seconds !== null
+            ? `${formatDuration(p.eta_seconds)} remaining`
+            : p.publishing > 0 && p.bytes_done === p.bytes_total
+              ? 'Finishing publication'
+              : p.files_total === 0
+                ? 'No transfers queued'
+                : p.failed > 0 && p.running === 0 && p.queued === 0
+                  ? 'Needs attention'
+                  : 'Waiting for transfer speed';
     return html`<section class="rounded-box border border-base-300 bg-base-100 p-4" aria-labelledby="sync-progress-title">
       <div class="flex flex-wrap items-baseline justify-between gap-x-6 gap-y-1">
         <h2 id="sync-progress-title" class="text-base font-semibold">${uncertain ? 'Reported sync progress' : 'Current sync'}</h2>
-        <span class="text-sm tabular-nums">${p.files_completed.toLocaleString()} of ${p.files_total.toLocaleString()} items completed</span>
+        <span class="text-sm tabular-nums">${p.files_completed.toLocaleString()} of ${p.files_total.toLocaleString()} ${discovering ? 'discovered ' : ''}items completed</span>
       </div>
       ${
-        uncertain
-          ? nothing
+        uncertain || discovering
+          ? html`<p class="my-3 text-sm text-base-content/70">Inventory progress is available in <a class="link" href="/operations">Operations → Background activity</a>.</p>`
           : html`<div class="my-3 flex items-center gap-3">
         <progress class="progress progress-primary flex-1" aria-label="Total sync progress" value=${value} max="100"></progress>
         <span class="min-w-10 text-right text-sm tabular-nums">${value}%</span>
       </div>`
       }
       <div class="flex flex-wrap items-baseline justify-between gap-x-6 gap-y-2 text-sm tabular-nums">
-        <span>${formatBytes(p.bytes_done)} of ${formatBytes(p.bytes_total)}</span>
+        <span>${formatBytes(p.bytes_done)} of ${formatBytes(p.bytes_total)} downloaded${discovering ? ' (discovered work)' : ''}</span>
         <span>${formatBitRate(p.bytes_per_second)} <span class="text-base-content/70">(last minute)</span></span>
         <span>${eta}</span>
       </div>
@@ -266,6 +267,8 @@ export class IsmSyncPage extends IsmPage {
               <td class="text-xs"><div>${t.source}</div><div>→ ${t.destination}</div></td>
               <td class="whitespace-nowrap">${formatBytes(t.size)}</td>
               <td class="min-w-32"><span class=${statusBadge(t.status)}>${humanize(t.status)}</span>
+                ${t.phase ? html`<div class="text-xs text-base-content/70">${t.phase}</div>` : nothing}
+                ${t.updated_at ? html`<div class="text-xs text-base-content/60">Updated ${formatDate(t.updated_at)}</div>` : nothing}
                 ${t.status === 'running' ? html`<div><progress class="progress progress-primary w-24" aria-label="Transfer progress" value=${percent(t.bytes_done, t.size)} max="100"></progress> <span class="text-xs">${percent(t.bytes_done, t.size)}%</span></div>` : nothing}
               </td>
               ${this.view === 'completed' ? html`<td class="whitespace-nowrap">${formatDate(t.finished_at)}</td>` : nothing}

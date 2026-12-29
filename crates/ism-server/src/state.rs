@@ -46,6 +46,8 @@ pub struct Inner {
     pub events: broadcast::Sender<ServerEvent>,
     pub(crate) peer_file_counts: Mutex<HashMap<String, crate::peers::net::ShareFileCounts>>,
     pub(crate) sync_rates: Mutex<crate::peers::activity::ReceiveRates>,
+    /// Background checksums cannot consume transfer/publication read capacity.
+    pub(crate) inventory_reads: Arc<Semaphore>,
     pub(crate) worker_evidence: crate::worker_evidence::Registry,
     pub(crate) wait_logs: Arc<crate::wait_log::WaitLogs>,
     /// Bounds background root probes when a network mount stops responding.
@@ -125,6 +127,7 @@ impl AppState {
             events,
             peer_file_counts: Mutex::new(HashMap::new()),
             sync_rates: Mutex::new(crate::peers::activity::ReceiveRates::default()),
+            inventory_reads: Arc::new(Semaphore::new(2)),
             worker_evidence: crate::worker_evidence::Registry::default(),
             wait_logs: Arc::new(crate::wait_log::WaitLogs::default()),
             queue_root_probes: Arc::new(Semaphore::new(crate::queue_evidence::ROOT_PROBE_LIMIT)),

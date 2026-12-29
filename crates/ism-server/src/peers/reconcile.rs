@@ -76,13 +76,23 @@ pub(crate) async fn enqueue(
     share: &Share,
     intent: Intent<'_>,
 ) -> AppResult<String> {
+    let mapping = mapping(state, share).await?;
+    enqueue_bound(state, peer, share, intent, &mapping).await
+}
+
+async fn enqueue_bound(
+    state: &AppState,
+    peer: &net::Peer,
+    share: &Share,
+    intent: Intent<'_>,
+    mapping: &str,
+) -> AppResult<String> {
     intent
         .desired
         .validate()
         .map_err(|error| AppError::conflict("invalid_inventory", error))?;
     let desired = serde_json::to_string(intent.desired)?;
     let expected = intent.expected.map(serde_json::to_string).transpose()?;
-    let mapping = mapping(state, share).await?;
     let identity = serde_json::to_string(&(
         &peer.id,
         &share.id,
@@ -114,6 +124,7 @@ async fn materialize(
     share: &Share,
     entry: &Entry,
     local: Option<&Entry>,
+    mapping: &str,
 ) -> AppResult<()> {
     if entry.deleted && entry.move_to.is_some() && entry.kind == Kind::File {
         // A rename or verified destination copy must finish before its source can disappear.
@@ -151,7 +162,7 @@ async fn materialize(
         kind = "move";
         source = from;
     }
-    enqueue(
+    enqueue_bound(
         state,
         peer,
         share,
@@ -163,16 +174,46 @@ async fn materialize(
             expected: local,
             dependency: None,
         },
+        mapping,
     )
     .await?;
     Ok(())
 }
 
-pub(crate) async fn entry(
+struct Comparison {
+    blocked: Vec<String>,
+    local: HashMap<String, Entry>,
+    mapping: String,
+}
+
+impl Comparison {
+    async fn load(state: &AppState, share: &Share, entries: &[Entry]) -> AppResult<Self> {
+        inventory::require_binding(state, share).await?;
+        let paths: Vec<&str> = entries.iter().map(|entry| entry.path.as_str()).collect();
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT rel_path,entry_json FROM sync_files WHERE share_id=$1 AND rel_path=ANY($2)",
+        )
+        .bind(&share.id)
+        .bind(&paths)
+        .fetch_all(&state.db)
+        .await?;
+        Ok(Self {
+            blocked: super::blocked_footprints(state, share).await?,
+            local: rows
+                .into_iter()
+                .map(|(path, raw)| Ok((path, serde_json::from_str(&raw)?)))
+                .collect::<AppResult<_>>()?,
+            mapping: mapping(state, share).await?,
+        })
+    }
+}
+
+async fn entry_with_evidence(
     state: &AppState,
     peer: &net::Peer,
     share: &Share,
     remote: &Entry,
+    evidence: &Comparison,
 ) -> AppResult<()> {
     remote
         .validate()
@@ -181,29 +222,27 @@ pub(crate) async fn entry(
         return Ok(());
     }
     share.root_rel(&remote.path)?;
-    let _gate = state.replication_operation_lock.lock_scoped().await;
-    inventory::require_binding(state, share).await?;
-    if super::blocked_footprints(state, share)
-        .await?
+    if evidence
+        .blocked
         .iter()
         .any(|blocked| crate::ops::footprints::overlaps(blocked, &remote.path))
     {
         return Ok(());
     }
-    let local = inventory::get(state, &share.id, &remote.path).await?;
+    let local = evidence.local.get(&remote.path);
     sqlx::query("UPDATE sync_work SET phase='superseded',finished_at=$1,updated_at=$1
         WHERE peer_id=$2 AND share_id=$3 AND rel_path=$4 AND phase='decision' AND operation_id IS NULL
         AND (expected_json IS DISTINCT FROM $5 OR desired_json<>$6)")
         .bind(db::now()).bind(&peer.id).bind(&share.id).bind(&remote.path)
-        .bind(local.as_ref().map(serde_json::to_string).transpose()?)
+        .bind(local.map(serde_json::to_string).transpose()?)
         .bind(serde_json::to_string(remote)?).execute(&state.db).await?;
     let limit = usize::from(state.shared_settings().settings.files.name_max_len);
-    let plan = compare(local.as_ref(), remote, limit).unwrap_or_else(Plan::Decision);
+    let plan = compare(local, remote, limit).unwrap_or_else(Plan::Decision);
     match plan {
         Plan::Unchanged => {}
         Plan::Adopt(merged) => {
-            if local.as_ref() != Some(&merged) {
-                enqueue(
+            if local != Some(&merged) {
+                enqueue_bound(
                     state,
                     peer,
                     share,
@@ -212,18 +251,19 @@ pub(crate) async fn entry(
                         source: &remote.path,
                         local: true,
                         desired: &merged,
-                        expected: local.as_ref(),
+                        expected: local,
                         dependency: None,
                     },
+                    &evidence.mapping,
                 )
                 .await?;
             }
         }
         Plan::Materialize(wanted) => {
-            materialize(state, peer, share, &wanted, local.as_ref()).await?
+            materialize(state, peer, share, &wanted, local, &evidence.mapping).await?
         }
         Plan::Decision(reason) => {
-            let id = enqueue(
+            let id = enqueue_bound(
                 state,
                 peer,
                 share,
@@ -232,9 +272,10 @@ pub(crate) async fn entry(
                     source: &remote.path,
                     local: false,
                     desired: remote,
-                    expected: local.as_ref(),
+                    expected: local,
                     dependency: None,
                 },
+                &evidence.mapping,
             )
             .await?;
             sqlx::query("UPDATE sync_work SET error=$1 WHERE id=$2 AND phase='decision'")
@@ -252,7 +293,7 @@ pub(crate) async fn entry(
                 .as_ref()
                 .is_some_and(|entry| !entry.same_content(&preserved))
             {
-                let id = enqueue(
+                let id = enqueue_bound(
                     state,
                     peer,
                     share,
@@ -261,16 +302,17 @@ pub(crate) async fn entry(
                         source: &remote.path,
                         local: false,
                         desired: remote,
-                        expected: local.as_ref(),
+                        expected: local,
                         dependency: None,
                     },
+                    &evidence.mapping,
                 )
                 .await?;
                 sqlx::query("UPDATE sync_work SET error='deterministic conflict-copy path is occupied by different content' WHERE id=$1")
                     .bind(id).execute(&state.db).await?;
                 return Ok(());
             }
-            let preserve_id = enqueue(
+            let preserve_id = enqueue_bound(
                 state,
                 peer,
                 share,
@@ -284,12 +326,13 @@ pub(crate) async fn entry(
                     expected: existing.as_ref(),
                     dependency: None,
                 },
+                &evidence.mapping,
             )
             .await?;
             let canonical_is_local = local
                 .as_ref()
                 .is_some_and(|entry| entry.sha256 == canonical.sha256);
-            enqueue(
+            enqueue_bound(
                 state,
                 peer,
                 share,
@@ -298,9 +341,10 @@ pub(crate) async fn entry(
                     source: &remote.path,
                     local: canonical_is_local,
                     desired: &canonical,
-                    expected: local.as_ref(),
+                    expected: local,
                     dependency: Some(&preserve_id),
                 },
+                &evidence.mapping,
             )
             .await?;
         }
@@ -308,7 +352,11 @@ pub(crate) async fn entry(
     Ok(())
 }
 
-async fn compare_share(state: &AppState, peer: &net::Peer, share: &Share) -> AppResult<()> {
+pub(super) async fn compare_share(
+    state: &AppState,
+    peer: &net::Peer,
+    share: &Share,
+) -> AppResult<()> {
     let cursor: Option<(Option<i64>, Option<String>, String)> = sqlx::query_as(
         "SELECT generation,after_path,next_at FROM sync_cursors WHERE peer_id=$1 AND share_id=$2",
     )
@@ -374,11 +422,16 @@ async fn compare_share(state: &AppState, peer: &net::Peer, share: &Share) -> App
         }
     }
     let mut errors = Vec::new();
-    for candidate in &page.entries {
-        if let Err(error) = entry(state, peer, share, candidate).await {
-            tracing::warn!(peer=%peer.name,share=%share.name,path=%candidate.path,error=%error.message(),"inventory item cannot yet reconcile");
-            if errors.len() < 3 {
-                errors.push(error.message().to_owned());
+    for batch in page.entries.chunks(32) {
+        let _gate = state.replication_operation_lock.lock_scoped().await;
+        let evidence = Comparison::load(state, share, batch).await?;
+        for candidate in batch {
+            if let Err(error) = entry_with_evidence(state, peer, share, candidate, &evidence).await
+            {
+                tracing::warn!(peer=%peer.name,share=%share.name,path=%candidate.path,error=%error.message(),"inventory item cannot yet reconcile");
+                if errors.len() < 3 {
+                    errors.push(error.message().to_owned());
+                }
             }
         }
     }

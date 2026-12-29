@@ -147,7 +147,9 @@ pub async fn blocked_footprints(state: &AppState, share: &Share) -> AppResult<Ve
     }
     let publishing: Vec<String> = sqlx::query_scalar(
         "SELECT rel_path FROM sync_work WHERE share_id=$1 AND operation_id IS NOT NULL
-         AND phase NOT IN ('complete','superseded')",
+         AND phase NOT IN ('complete','superseded')
+         UNION SELECT source_path FROM sync_work WHERE share_id=$1 AND kind='move'
+         AND operation_id IS NOT NULL AND phase NOT IN ('complete','superseded')",
     )
     .bind(&share.id)
     .fetch_all(&state.db)

@@ -218,6 +218,56 @@ pub fn revision(meta: &Metadata) -> String {
     format!("{}-{}", meta.len(), mtime_ns(meta))
 }
 
+/// Local verification evidence: unlike a wire revision, detects same-size/mtime replacements.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct FileStamp {
+    pub size: u64,
+    pub mtime_ns: i64,
+    #[cfg(unix)]
+    device: u64,
+    #[cfg(unix)]
+    inode: u64,
+    #[cfg(unix)]
+    ctime: i64,
+    #[cfg(unix)]
+    ctime_ns: i64,
+}
+
+impl FileStamp {
+    pub(crate) fn read(meta: &Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            size: meta.len(),
+            mtime_ns: mtime_ns(meta),
+            #[cfg(unix)]
+            device: meta.dev(),
+            #[cfg(unix)]
+            inode: meta.ino(),
+            #[cfg(unix)]
+            ctime: meta.ctime(),
+            #[cfg(unix)]
+            ctime_ns: meta.ctime_nsec(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct FileVerification {
+    pub stamp: FileStamp,
+    pub sha256: String,
+    pub verified_at: String,
+}
+
+impl FileVerification {
+    pub(crate) fn matches(&self, metadata: &Metadata, sha256: &str) -> bool {
+        metadata.is_file()
+            && !metadata.file_type().is_symlink()
+            && self.stamp == FileStamp::read(metadata)
+            && self.sha256 == sha256
+    }
+}
+
 pub fn modified_rfc3339(meta: &Metadata) -> Option<String> {
     let ns = mtime_ns(meta);
     chrono::DateTime::from_timestamp(ns / 1_000_000_000, (ns % 1_000_000_000) as u32).map(db::ts)

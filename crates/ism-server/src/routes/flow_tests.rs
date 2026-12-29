@@ -195,7 +195,7 @@ async fn share_scan_failure_is_visible_in_attention_and_background_http() {
     assert_eq!(item["share_name"], "Archive");
     assert_eq!(item["blocks_work"], true);
     assert_eq!(item["attention"], "action_required");
-    assert_eq!(item["href"], "/peers");
+    assert_eq!(item["href"], "/operations");
     assert!(!item["message"].as_str().unwrap().contains("permission"));
     let message = item["message"].as_str().unwrap();
     assert!(message.contains("shared folder is unavailable"));
@@ -212,8 +212,8 @@ async fn share_scan_failure_is_visible_in_attention_and_background_http() {
         .iter()
         .find(|item| item["task_key"] == format!("share-scan:{}", share.id))
         .unwrap();
-    assert_eq!(evidence["phase"], item["message"]);
-    assert_eq!(evidence["page"], "/peers");
+    assert_eq!(evidence["error"], item["message"]);
+    assert_eq!(evidence["page"], "/operations");
     std::fs::create_dir(h.root.join("2024")).unwrap();
     let awaiting_scan = send(&h.app, get("/api/admin/attention", &auth))
         .await
@@ -323,7 +323,16 @@ async fn attention_covers_standalone_local_conditions_and_clears_resolved_source
     assert!(reply.body.len() < 20_000);
     let snapshot = reply.json();
     assert_eq!(snapshot["completeness"], "partial");
+    assert!(
+        snapshot["warnings"].as_array().unwrap().is_empty(),
+        "unobserved receiver coverage must not fabricate a connection error"
+    );
     let items = snapshot["items"].as_array().unwrap();
+    assert!(
+        !items
+            .iter()
+            .any(|item| item["code"] == "peer_attention_unavailable")
+    );
     for (id, code, href) in [
         ("maintenance:server", "maintenance_blocked", "/servers"),
         ("compatibility:server", "maintenance_blocked", "/servers"),

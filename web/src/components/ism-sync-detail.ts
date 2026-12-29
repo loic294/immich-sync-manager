@@ -106,6 +106,8 @@ export class IsmSyncDetail extends IsmPage {
             <dt class="font-medium">Destination folder</dt><dd class="break-all">${t.destination_path.split('/').slice(0, -1).join('/')}</dd>
             <dt class="font-medium">Destination file</dt><dd class="break-all">${t.destination_path}</dd>
             <dt class="font-medium">Queued</dt><dd>${formatDate(t.queued_at)}</dd>
+            ${t.phase ? html`<dt class="font-medium">Current step</dt><dd>${t.phase}</dd>` : nothing}
+            ${t.updated_at ? html`<dt class="font-medium">Last update</dt><dd>${formatDate(t.updated_at)}</dd>` : nothing}
             <dt class="font-medium">Finished</dt><dd>${formatDate(t.finished_at)}</dd>
           </dl>
           ${t.error ? html`<details class="my-3 text-xs"><summary class="cursor-pointer">Technical details</summary><p class="mt-1 break-all">${t.error}</p></details>` : nothing}

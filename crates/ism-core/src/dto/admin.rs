@@ -634,6 +634,12 @@ pub struct SyncActivity {
     pub queued_at: String,
     pub finished_at: Option<String>,
     pub operation_id: Option<String>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub phase: Option<String>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub updated_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -648,6 +654,8 @@ pub struct SyncPage {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct SyncProgress {
+    #[serde(default)]
+    pub inventory_complete: bool,
     pub files_total: u64,
     pub files_completed: u64,
     pub bytes_total: u64,

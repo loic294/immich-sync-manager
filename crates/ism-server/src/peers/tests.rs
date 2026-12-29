@@ -115,25 +115,25 @@ async fn scan(me: &Instance) {
 async fn compare(me: &Instance) {
     let peer = net::peers(&me.state).await.unwrap().remove(0);
     let share = super::shares(&me.state).await.unwrap().remove(0);
-    let mut after: Option<String> = None;
-    let mut generation: Option<i64> = None;
+    sqlx::query("UPDATE sync_cursors SET next_at=$1 WHERE peer_id=$2 AND share_id=$3")
+        .bind(crate::db::now())
+        .bind(&peer.id)
+        .bind(&share.id)
+        .execute(&me.state.db)
+        .await
+        .unwrap();
     loop {
-        let mut path = "/api/peer/v2/inventory?share=Archive".to_owned();
-        if let Some(after) = after {
-            path.push_str(&format!(
-                "&after={}&generation={}",
-                reconcile::encode(&after),
-                generation.unwrap()
-            ));
-        }
-        let page: inventory::Page = net::get_json(&me.state, &peer, &path).await.unwrap();
-        for entry in &page.entries {
-            reconcile::entry(&me.state, &peer, &share, entry)
-                .await
-                .unwrap();
-        }
-        generation = Some(page.generation);
-        after = page.next;
+        reconcile::compare_share(&me.state, &peer, &share)
+            .await
+            .unwrap();
+        let after: Option<String> = sqlx::query_scalar(
+            "SELECT after_path FROM sync_cursors WHERE peer_id=$1 AND share_id=$2",
+        )
+        .bind(&peer.id)
+        .bind(&share.id)
+        .fetch_one(&me.state.db)
+        .await
+        .unwrap();
         if after.is_none() {
             break;
         }
@@ -165,6 +165,303 @@ async fn drained(me: &Instance) {
     .await
     .unwrap();
     panic!("sync did not converge: {diagnostics:?}");
+}
+
+#[tokio::test]
+async fn completed_publication_does_not_wait_for_an_unrelated_mutating_operation() {
+    let (a, b) = pair().await;
+    write(&a.shared.join("independent.jpg"), b"verified publication");
+    scan(&a).await;
+    scan(&b).await;
+    compare(&b).await;
+    let id: String = sqlx::query_scalar("SELECT id FROM sync_work WHERE kind='copy'")
+        .fetch_one(&b.state.db)
+        .await
+        .unwrap();
+    work::execute(&b.state, &id).await.unwrap();
+    let operation: String = sqlx::query_scalar("SELECT operation_id FROM sync_work WHERE id=$1")
+        .bind(&id)
+        .fetch_one(&b.state.db)
+        .await
+        .unwrap();
+    crate::ops::exec::run_operation(&b.state, &operation)
+        .await
+        .unwrap();
+    let admitted = b
+        .state
+        .replication_operation_lock
+        .lock_operation("unrelated")
+        .await;
+    let registration = b
+        .state
+        .replication_operation_lock
+        .register(&admitted, "unrelated");
+    drop(admitted);
+    registration.begin_mutating().await;
+    tokio::time::timeout(Duration::from_secs(2), work::execute(&b.state, &id))
+        .await
+        .expect("unrelated mutation blocked completed publication")
+        .unwrap();
+    let phase: String = sqlx::query_scalar("SELECT phase FROM sync_work WHERE id=$1")
+        .bind(&id)
+        .fetch_one(&b.state.db)
+        .await
+        .unwrap();
+    assert_eq!(phase, "complete");
+}
+
+#[tokio::test]
+async fn real_inventory_reports_progress_reuses_verified_files_and_keeps_its_epoch() {
+    let me = instance("Archive").await;
+    admin::create_share(
+        &me.state,
+        ShareInput {
+            name: "Archive".into(),
+            location: Location {
+                root_id: "photos".into(),
+                path: "shared".into(),
+            },
+            peer_ids: Vec::new(),
+            enabled: true,
+        },
+    )
+    .await
+    .unwrap();
+    write(&me.shared.join("photo.jpg"), b"unchanged");
+    let held = me
+        .state
+        .inventory_reads
+        .clone()
+        .acquire_many_owned(2)
+        .await
+        .unwrap();
+    let state = me.state.clone();
+    let scanning = tokio::spawn(async move {
+        let share = super::shares(&state).await.unwrap().remove(0);
+        inventory::scan_share(&state, &share).await
+    });
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let page = crate::activity::page(&me.state, 100, 0).await.unwrap();
+            let rows: Vec<_> = page
+                .current
+                .iter()
+                .filter(|row| row.task_key.starts_with("share-scan:"))
+                .collect();
+            if rows
+                .iter()
+                .any(|row| row.phase == "Waiting for inventory I/O capacity")
+            {
+                assert_eq!(
+                    rows.len(),
+                    1,
+                    "scan and attention projection duplicated the live row"
+                );
+                assert_eq!(rows[0].done, 1);
+                assert_eq!(rows[0].total, None);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("actual scanner did not report its wait in Operations");
+    drop(held);
+    scanning.await.unwrap().unwrap();
+    let first = crate::activity::page(&me.state, 100, 0).await.unwrap();
+    let scan_activity = first
+        .current
+        .iter()
+        .chain(&first.history)
+        .find(|row| {
+            row.task_key.starts_with("share-scan:")
+                && row.status == ism_core::dto::BackgroundStatus::Completed
+        })
+        .expect("real scanner did not report an Operations activity");
+    assert_eq!(
+        scan_activity.status,
+        ism_core::dto::BackgroundStatus::Completed
+    );
+    assert_eq!(scan_activity.done, 1);
+    assert!(scan_activity.examples.iter().any(
+        |example| example.resource == "Bytes hashed" && example.detail.as_deref() == Some("9")
+    ));
+    let epoch: String = sqlx::query_scalar("SELECT epoch FROM sync_scans")
+        .fetch_one(&me.state.db)
+        .await
+        .unwrap();
+    // Simulate a restart before the whole scan's completion timestamp was saved.
+    sqlx::query("DELETE FROM settings WHERE key LIKE 'inventory-verified:%'")
+        .execute(&me.state.db)
+        .await
+        .unwrap();
+    let restarted = AppState::new(
+        me.state.config.clone(),
+        me.state.db.clone(),
+        SecretBox::open_or_create(me._dir.path()).unwrap(),
+    )
+    .await
+    .unwrap();
+    let share = super::shares(&restarted).await.unwrap().remove(0);
+    inventory::scan_share(&restarted, &share).await.unwrap();
+    let second = crate::activity::page(&restarted, 100, 0).await.unwrap();
+    let resumed = second
+        .current
+        .iter()
+        .chain(&second.history)
+        .find(|row| {
+            row.task_key.starts_with("share-scan:")
+                && row.status == ism_core::dto::BackgroundStatus::Completed
+        })
+        .unwrap();
+    assert!(resumed.examples.iter().any(
+        |example| example.resource == "Bytes hashed" && example.detail.as_deref() == Some("0")
+    ));
+    let next_epoch: String = sqlx::query_scalar("SELECT epoch FROM sync_scans")
+        .fetch_one(&me.state.db)
+        .await
+        .unwrap();
+    assert_eq!(epoch, next_epoch, "ordinary scans changed causal identity");
+    // Same-size edits with the old mtime must invalidate the durable hash checkpoint.
+    let path = me.shared.join("photo.jpg");
+    let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+    std::fs::write(&path, b"new bytes").unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(mtime)
+        .unwrap();
+    inventory::scan_share(&restarted, &share).await.unwrap();
+    let edited = inventory::get(&restarted, &share.id, "photo.jpg")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        edited.sha256.as_deref(),
+        Some(crate::crypto::sha256_hex(b"new bytes").as_str())
+    );
+}
+
+#[tokio::test]
+async fn blocked_transfer_does_not_consume_the_adoption_lane() {
+    let (a, mut b) = pair().await;
+    write(&a.shared.join("download.jpg"), b"remote content");
+    write(&a.shared.join("same.jpg"), b"same content");
+    write(&b.shared.join("same.jpg"), b"same content");
+    scan(&a).await;
+    scan(&b).await;
+    compare(&b).await;
+    let mut config = b.state.config.clone();
+    config.peer_transfer_concurrency = 1;
+    let state = AppState::new(
+        config,
+        b.state.db.clone(),
+        SecretBox::open_or_create(b._dir.path()).unwrap(),
+    )
+    .await
+    .unwrap();
+    let mut lock = b.state.db.begin().await.unwrap();
+    sqlx::query("LOCK TABLE uploads IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    b.tasks.push(tokio::spawn(work::run(state)));
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let complete: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM sync_work WHERE kind='adopt' AND phase='complete')",
+            )
+            .fetch_one(&b.state.db)
+            .await
+            .unwrap();
+            if complete {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("transfer wait consumed the adoption lane");
+    assert!(!b.shared.join("download.jpg").exists());
+    lock.rollback().await.unwrap();
+}
+
+#[tokio::test]
+async fn publication_reserves_both_move_paths_until_inventory_commit() {
+    let (_a, b) = pair().await;
+    write(&b.shared.join("start.jpg"), b"move content");
+    scan(&b).await;
+    let share = super::shares(&b.state).await.unwrap().remove(0);
+    let peer = net::peers(&b.state).await.unwrap().remove(0);
+    let source = inventory::get(&b.state, &share.id, "start.jpg")
+        .await
+        .unwrap()
+        .unwrap();
+    let mut desired = source.clone();
+    desired.path = "finish.jpg".into();
+    desired.move_from = Some("start.jpg".into());
+    desired.move_vv = Some(source.vv.clone());
+    desired.vv.increment("remote:epoch");
+    let id = reconcile::enqueue(
+        &b.state,
+        &peer,
+        &share,
+        reconcile::Intent {
+            kind: "move",
+            source: "start.jpg",
+            local: false,
+            desired: &desired,
+            expected: None,
+            dependency: None,
+        },
+    )
+    .await
+    .unwrap();
+    work::execute(&b.state, &id).await.unwrap();
+    let operation: String = sqlx::query_scalar("SELECT operation_id FROM sync_work WHERE id=$1")
+        .bind(&id)
+        .fetch_one(&b.state.db)
+        .await
+        .unwrap();
+    crate::ops::exec::run_operation(&b.state, &operation)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE sync_work SET phase='waiting' WHERE id=$1")
+        .bind(&id)
+        .execute(&b.state.db)
+        .await
+        .unwrap();
+    let blocked = super::blocked_footprints(&b.state, &share).await.unwrap();
+    assert!(blocked.iter().any(|path| path == "start.jpg"));
+    assert!(blocked.iter().any(|path| path == "finish.jpg"));
+    let mut tx = b.state.db.begin().await.unwrap();
+    let conflicting = crate::ops::insert_in(
+        &mut tx,
+        &crate::auth::Principal::Admin {
+            username: "operator".into(),
+        },
+        &ism_core::dto::OperationRequest {
+            idempotency_key: "overlapping-source".into(),
+            label: None,
+            actions: vec![ism_core::dto::OperationAction::CreateFolder {
+                target: share.location("start.jpg").unwrap(),
+            }],
+            allow_owner_transfer: false,
+            allow_partial: false,
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    let error = work::validate_operation(&b.state, &conflicting.operation_id)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), "path_busy");
+    work::execute(&b.state, &id).await.unwrap();
+    assert!(b.shared.join("finish.jpg").is_file());
+    assert!(!b.shared.join("start.jpg").exists());
 }
 
 #[tokio::test]
@@ -912,6 +1209,12 @@ async fn upgrade_deletes_all_old_work_preserves_files_trash_and_configuration_an
         .execute(&mut *connection)
         .await
         .unwrap();
+    sqlx::raw_sql(include_str!(
+        "../../migrations/0006_verification_checkpoints.sql"
+    ))
+    .execute(&mut *connection)
+    .await
+    .unwrap();
     for table in [
         "operations",
         "operation_items",

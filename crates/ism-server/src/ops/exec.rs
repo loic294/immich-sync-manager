@@ -1054,8 +1054,20 @@ pub async fn retire_untouched(state: &AppState, id: &str) -> AppResult<bool> {
 
 /// Read-only verification of the retained file, Immich and managed-bookkeeping postconditions.
 /// Replica inventory is committed by the owning sync worker only after this succeeds.
-pub async fn verify_completed(state: &AppState, id: &str) -> AppResult<()> {
-    let _guard = state.replication_operation_lock.lock().await;
+pub(crate) async fn verify_completed(
+    state: &AppState,
+    id: &str,
+) -> AppResult<Vec<(ism_core::dto::Location, files::FileVerification)>> {
+    let guard = state.replication_operation_lock.lock_scoped().await;
+    let reserved = publication_reserved(state, id).await?;
+    drop(guard);
+    // Generic recovery callers have no durable sync footprint and still need exclusive
+    // admission. Normal publications use their reservation instead.
+    let _exclusive = if reserved {
+        None
+    } else {
+        Some(state.replication_operation_lock.lock().await)
+    };
     let (operation, _) = super::load(state, id).await?;
     if operation.status != OperationStatus::Completed
         || operation.items.is_empty()
@@ -1068,7 +1080,28 @@ pub async fn verify_completed(state: &AppState, id: &str) -> AppResult<()> {
             "operation has not completed all of its items",
         ));
     }
-    verify_completion(state, id, false).await
+    // The durable publication row fences overlapping managed mutations, not unrelated files.
+    // Never own the global gate during filesystem reads or Immich HTTP calls.
+    let verified = verify_completion(state, id, false).await?;
+    if reserved {
+        let _guard = state.replication_operation_lock.lock_scoped().await;
+        if !publication_reserved(state, id).await? {
+            return Err(recovery_changed(
+                "publication no longer owns its file footprint",
+            ));
+        }
+    }
+    Ok(verified)
+}
+
+async fn publication_reserved(state: &AppState, id: &str) -> AppResult<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM sync_work WHERE operation_id=$1
+         AND phase NOT IN ('complete','superseded','decision'))",
+    )
+    .bind(id)
+    .fetch_one(&state.db)
+    .await?)
 }
 
 async fn recover_bookkeeping_locked(state: &AppState, id: &str) -> AppResult<bool> {
@@ -1432,10 +1465,15 @@ fn reject_unsupported_recovery(journal: &serde_json::Value) -> AppResult<()> {
 }
 
 async fn verify_recovery_completion(state: &AppState, id: &str) -> AppResult<()> {
-    verify_completion(state, id, true).await
+    verify_completion(state, id, true).await.map(|_| ())
 }
 
-async fn verify_completion(state: &AppState, id: &str, recovering: bool) -> AppResult<()> {
+async fn verify_completion(
+    state: &AppState,
+    id: &str,
+    recovering: bool,
+) -> AppResult<Vec<(ism_core::dto::Location, files::FileVerification)>> {
+    let mut verified = Vec::new();
     let items: Vec<(i64, String, String, String)> = sqlx::query_as(
         "SELECT idx,action_json,journal_json,progress_json FROM operation_items WHERE operation_id=$1",
     )
@@ -1464,13 +1502,35 @@ async fn verify_completion(state: &AppState, id: &str, recovering: bool) -> AppR
             .as_array()
             .ok_or_else(|| recovery_changed("final inventory is missing"))?
         {
-            let location = serde_json::from_value(check["location"].clone())?;
+            let location: ism_core::dto::Location =
+                serde_json::from_value(check["location"].clone())?;
             let (_, _, path) = files::locate(&state.db, &location).await?;
-            if RecoveryContent::read(&path)?.as_ref() != Some(&RecoveryContent::from_check(check)?)
-            {
+            let (content, proof) = tokio::task::spawn_blocking(move || -> AppResult<_> {
+                let before = fs::symlink_metadata(&path)?;
+                let content = RecoveryContent::read(&path)?;
+                let after = fs::symlink_metadata(&path)?;
+                if files::FileStamp::read(&before) != files::FileStamp::read(&after) {
+                    return Err(recovery_changed("destination changed during verification"));
+                }
+                let proof = match &content {
+                    Some(RecoveryContent::File { sha256, .. }) => Some(files::FileVerification {
+                        stamp: files::FileStamp::read(&after),
+                        sha256: sha256.clone(),
+                        verified_at: db::now(),
+                    }),
+                    _ => None,
+                };
+                Ok((content, proof))
+            })
+            .await
+            .map_err(AppError::internal)??;
+            if content.as_ref() != Some(&RecoveryContent::from_check(check)?) {
                 return Err(recovery_changed(
                     "final destination content is not verified",
                 ));
+            }
+            if let Some(proof) = proof {
+                verified.push((location, proof));
             }
         }
         verify_bookkeeping_postconditions(state, id, &action, &journal, &progress).await?;
@@ -1483,7 +1543,9 @@ async fn verify_completion(state: &AppState, id: &str, recovering: bool) -> AppR
             for file in progress.files {
                 if let Some(from) = file.from {
                     let (_, _, path) = files::locate(&state.db, &from).await?;
-                    let content = RecoveryContent::read(&path)?;
+                    let content = tokio::task::spawn_blocking(move || RecoveryContent::read(&path))
+                        .await
+                        .map_err(AppError::internal)??;
                     if !file.copy && content.is_some() {
                         return Err(recovery_changed("final move source is not absent"));
                     }
@@ -1525,7 +1587,11 @@ async fn verify_completion(state: &AppState, id: &str, recovering: bool) -> AppR
                     archive.record.quarantine_rel, archive.record.path,
                 ))
                 .map_err(AppError::internal)?;
-                if RecoveryContent::read(&root.abs(&quarantine)?)?.as_ref()
+                let path = root.abs(&quarantine)?;
+                if tokio::task::spawn_blocking(move || RecoveryContent::read(&path))
+                    .await
+                    .map_err(AppError::internal)??
+                    .as_ref()
                     != Some(&archive.content)
                 {
                     return Err(recovery_changed("retained recovery trash changed"));
@@ -1569,7 +1635,7 @@ async fn verify_completion(state: &AppState, id: &str, recovering: bool) -> AppR
             }
         }
     }
-    Ok(())
+    Ok(verified)
 }
 
 async fn verify_trash_record(

@@ -200,6 +200,24 @@ impl Reporter {
             a.unit = unit.into();
         });
     }
+
+    pub(crate) fn inventory_progress(&self, visited: u64, verified: u64, bytes: u64, path: &str) {
+        self.update(|a| {
+            a.done = visited;
+            a.unit = "entries visited".into();
+            a.examples = [
+                ("Files verified", verified.to_string()),
+                ("Bytes hashed", bytes.to_string()),
+                ("Current path", path.to_owned()),
+            ]
+            .into_iter()
+            .map(|(resource, detail)| ism_core::dto::ActivityExample {
+                resource: resource.into(),
+                detail: Some(detail),
+            })
+            .collect();
+        });
+    }
 }
 
 pub async fn observe<T, F: std::future::Future<Output = AppResult<T>>>(

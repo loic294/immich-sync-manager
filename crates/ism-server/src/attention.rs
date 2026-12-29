@@ -16,8 +16,7 @@ pub async fn snapshot(state: &AppState) -> AppResult<AttentionSnapshot> {
     let observed_at = db::now();
     let name = state.instance_name().await;
     let template = crate::local_evidence::base(state, &name, &observed_at);
-    let (mut items, mut warnings) =
-        crate::local_evidence::snapshot(state, &name, &observed_at).await?;
+    let (mut items, warnings) = crate::local_evidence::snapshot(state, &name, &observed_at).await?;
     for row in sqlx::query(
         "SELECT id,status,handled_at,recovery_resolved,admitted_server_ids_json FROM operations
          WHERE (handled_at IS NULL AND status IN ('failed','partial','recovery_required'))
@@ -96,12 +95,13 @@ pub async fn snapshot(state: &AppState) -> AppResult<AttentionSnapshot> {
         item.id = format!("share-scan:{id}");
         item.code = AttentionCode::ShareScanFailed;
         item.state = if error.is_some() { AttentionState::Failed } else { AttentionState::Waiting };
-        item.attention = if error.is_some() { AttentionLevel::ActionRequired } else { AttentionLevel::Notice };
+        item.attention = if error.is_some() { AttentionLevel::ActionRequired } else { AttentionLevel::None };
+        item.blocks_work = error.is_some();
         item.share_id = Some(id);
         item.share_name = Some(name.clone());
         item.title = format!("Shared inventory is not ready: {name}");
-        item.message = error.unwrap_or_else(|| "Waiting for a complete inventory scan. Absence from an unfinished inventory never deletes files.".into());
-        item.href = "/peers".into();
+        item.message = error.unwrap_or_else(|| "Discovering and verifying the inventory. Independent files can sync now; absence never deletes files before enumeration completes. See scan progress in Operations.".into());
+        item.href = "/operations".into();
         if let Some(at) = row.try_get::<Option<String>, _>("updated_at")? { item.observed_at = at; }
         items.push(item);
     }
@@ -113,23 +113,6 @@ pub async fn snapshot(state: &AppState) -> AppResult<AttentionSnapshot> {
         let id: String = row.try_get("id")?;
         let name: String = row.try_get("name")?;
         let status: String = row.try_get("status")?;
-        let mut item = template.clone();
-        item.id = format!("receiver-unavailable:{id}");
-        item.code = AttentionCode::PeerAttentionUnavailable;
-        item.state = AttentionState::Unavailable;
-        item.attention = AttentionLevel::None;
-        item.blocks_work = false;
-        item.owner = AttentionOwner::Receiver;
-        item.instance_id = None;
-        item.instance_name = Some(name.clone());
-        item.peer_id = Some(id.clone());
-        item.count = 0;
-        item.total_count = None;
-        item.unresolved = None;
-        item.completeness = AttentionCompleteness::Unavailable;
-        item.title = format!("Receiver activity unavailable: {name}");
-        item.message = "This instance reports incoming work. Open Sync on the receiving instance to inspect outgoing progress and receiver blockers.".into();
-        item.href = "/sync".into();
         for code in [
             AttentionCode::ReceiverTransferFailed,
             AttentionCode::MaintenanceBlocked,
@@ -147,10 +130,6 @@ pub async fn snapshot(state: &AppState) -> AppResult<AttentionSnapshot> {
                 peer_id: Some(id.clone()),
             });
         }
-        items.push(item);
-        warnings.push(format!(
-            "Receiver-owned activity for {name} has not been observed."
-        ));
         if status != "online" {
             let mut item = template.clone();
             item.id = format!("peer:{id}");
@@ -252,6 +231,9 @@ pub async fn snapshot(state: &AppState) -> AppResult<AttentionSnapshot> {
         });
     }
     let completeness = if warnings.is_empty()
+        && coverage
+            .iter()
+            .all(|scope| scope.completeness == AttentionCompleteness::Complete)
         && items
             .iter()
             .all(|item| item.completeness == AttentionCompleteness::Complete)

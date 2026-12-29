@@ -68,16 +68,18 @@ impl ReceiveRates {
 
 fn estimate(progress: &mut SyncProgress) {
     let remaining = progress.bytes_total.saturating_sub(progress.bytes_done);
-    progress.eta_seconds =
-        (remaining > 0 && progress.bytes_per_second > 0.0 && progress.running > 0)
-            .then(|| (remaining as f64 / progress.bytes_per_second).ceil() as u64);
+    progress.eta_seconds = (progress.inventory_complete
+        && remaining > 0
+        && progress.bytes_per_second > 0.0
+        && progress.running > 0)
+        .then(|| (remaining as f64 / progress.bytes_per_second).ceil() as u64);
 }
 
 fn status(phase: &str) -> &str {
     match phase {
         "complete" => "completed",
         "downloading" => "running",
-        "staged" | "publishing" | "verifying" => "publishing",
+        "staged" | "publishing" => "publishing",
         other => other,
     }
 }
@@ -108,9 +110,10 @@ async fn select(
     .await?;
     let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT w.*, {SIZE} AS size, p.name AS peer_name, s.name AS share_name,
-            s.root_id,s.path AS share_path,m.container_path
+            s.root_id,s.path AS share_path,m.container_path,o.status AS operation_status
          FROM sync_work w LEFT JOIN peers p ON p.id=w.peer_id
          LEFT JOIN shares s ON s.id=w.share_id LEFT JOIN mappings m ON m.root_id=s.root_id
+         LEFT JOIN operations o ON o.id=w.operation_id
          WHERE {predicate}
          ORDER BY CASE w.phase WHEN 'downloading' THEN 0 WHEN 'staged' THEN 1
                   WHEN 'publishing' THEN 1 WHEN 'verifying' THEN 1 WHEN 'decision' THEN 2
@@ -176,6 +179,22 @@ async fn select(
                 queued_at: row.try_get("created_at")?,
                 finished_at: row.try_get("finished_at")?,
                 operation_id: row.try_get("operation_id")?,
+                phase: Some(match row.try_get::<String, _>("phase")?.as_str() {
+                    "verifying" => "Verifying files and Immich effects".into(),
+                    "publishing" => match row
+                        .try_get::<Option<String>, _>("operation_status")?
+                        .as_deref()
+                    {
+                        Some("queued") => "Queued for managed publication".into(),
+                        Some("running") => "Publishing through managed operation".into(),
+                        Some("waiting_maintenance") => "Waiting for maintenance admission".into(),
+                        Some("completed") => "Waiting for final verification".into(),
+                        _ => "Checking managed publication".into(),
+                    },
+                    "staged" => "Preparing managed publication".into(),
+                    phase => phase.replace('_', " "),
+                }),
+                updated_at: Some(row.try_get("updated_at")?),
             })
         })
         .collect::<Result<Vec<_>, sqlx::Error>>()?;
@@ -183,6 +202,14 @@ async fn select(
 }
 
 async fn progress(conn: &mut PgConnection, peer: Option<&str>) -> AppResult<SyncProgress> {
+    let inventory_complete: bool = sqlx::query_scalar(
+        "SELECT NOT EXISTS(SELECT 1 FROM shares s LEFT JOIN sync_scans c ON c.share_id=s.id
+         WHERE s.enabled AND ($1::text IS NULL OR s.peer_ids_json::jsonb ? $1)
+         AND (c.ready IS DISTINCT FROM TRUE OR c.error IS NOT NULL))",
+    )
+    .bind(peer)
+    .fetch_one(&mut *conn)
+    .await?;
     let row = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT COUNT(*) AS files_total,
             COUNT(*) FILTER (WHERE w.phase='complete') AS files_completed,
@@ -202,6 +229,7 @@ async fn progress(conn: &mut PgConnection, peer: Option<&str>) -> AppResult<Sync
     .fetch_one(&mut *conn)
     .await?;
     Ok(SyncProgress {
+        inventory_complete,
         files_total: row.try_get::<i64, _>("files_total")?.max(0) as u64,
         files_completed: row.try_get::<i64, _>("files_completed")?.max(0) as u64,
         bytes_total: row.try_get::<i64, _>("bytes_total")?.max(0) as u64,
@@ -342,7 +370,7 @@ fn compare(a: &SyncActivity, b: &SyncActivity) -> Ordering {
     fn rank(status: &str) -> u8 {
         match status {
             "running" => 0,
-            "publishing" => 1,
+            "publishing" | "verifying" => 1,
             "decision" => 2,
             "waiting" => 3,
             "queued" => 4,
@@ -359,6 +387,7 @@ fn compare(a: &SyncActivity, b: &SyncActivity) -> Ordering {
 }
 
 fn add_progress(total: &mut SyncProgress, page: &SyncProgress) {
+    total.inventory_complete &= page.inventory_complete;
     total.files_total += page.files_total;
     total.files_completed += page.files_completed;
     total.bytes_total += page.bytes_total;
@@ -497,6 +526,7 @@ mod tests {
     #[test]
     fn eta_uses_combined_outstanding_bytes_and_requires_running_transfers() {
         let mut progress = SyncProgress {
+            inventory_complete: true,
             bytes_total: 1_000,
             bytes_done: 600,
             bytes_per_second: 80.0,
@@ -504,6 +534,7 @@ mod tests {
             ..Default::default()
         };
         let other = SyncProgress {
+            inventory_complete: true,
             bytes_total: 2_000,
             bytes_done: 1_400,
             bytes_per_second: 120.0,
@@ -525,7 +556,7 @@ mod tests {
     #[test]
     fn phases_remain_distinguishable() {
         assert_eq!(super::status("downloading"), "running");
-        assert_eq!(super::status("verifying"), "publishing");
+        assert_eq!(super::status("verifying"), "verifying");
         assert_eq!(super::status("waiting"), "waiting");
         assert_eq!(super::status("decision"), "decision");
         assert_eq!(super::status("complete"), "completed");

@@ -11,6 +11,15 @@ enumeration, checksum verification, and reconciliation progress. It also shows p
 file-settling delays, and library batches waiting for maintenance or Immich queue completion.
 An unknown scan total stays unknown until enumeration provides one.
 
+Each shared-inventory run reports entries visited, files verified, bytes actually hashed,
+the current path, and the last progress time. Long hashes update progress during the read;
+waiting to commit inventory is shown separately. Failed and interrupted runs remain recorded.
+Per-file hash checkpoints are committed with inventory batches. Restart repeats enumeration,
+but reuses unexpired verification only when the root binding, checksum and local file identity
+(including change time on Unix) still match. Periodic verification still rehashes expired evidence.
+Watcher events and manual Sync requests wake shared inventories; the independent full-inventory
+safety pass uses the verification interval rather than polling every share again every five minutes.
+
 After the initial Background activity snapshot, a new task must keep the same sync status for
 **15 seconds** before its row appears. A row is removed only after the task has remained absent for
 15 seconds; reappearing cancels removal. Status, progress and details of visible tasks update

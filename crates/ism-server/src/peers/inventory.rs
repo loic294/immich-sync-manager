@@ -1,6 +1,10 @@
 //! Observed state, complete-scan deletion evidence, and revision-fenced inventory pages.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 use std::time::Duration;
 
 use axum::http::HeaderMap;
@@ -15,7 +19,7 @@ use crate::files::{self, Root};
 use crate::state::{AppState, ServerEvent};
 
 const PAGE: i64 = 500;
-const BATCH: usize = 64;
+const BATCH: usize = 8;
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -132,11 +136,63 @@ pub(crate) async fn observed(
     previous: Option<&Entry>,
     force_hash: bool,
 ) -> AppResult<Option<Entry>> {
-    root.ensure_available()?;
-    let absolute = root.abs(&share.root_rel(path)?)?;
+    Ok(observe(root, share, path, previous, force_hash, None, None)
+        .await?
+        .map(|found| found.entry))
+}
+
+pub(crate) struct Observation {
+    pub entry: Entry,
+    pub stamp: files::FileStamp,
+    pub verification: Option<files::FileVerification>,
+}
+
+#[derive(Clone)]
+pub(crate) struct ScanProgress {
+    reporter: crate::activity::Reporter,
+    visited: u64,
+    verified: u64,
+    bytes: Arc<AtomicU64>,
+    reads: Arc<tokio::sync::Semaphore>,
+}
+
+pub(crate) async fn observe(
+    root: &Root,
+    share: &Share,
+    path: &str,
+    previous: Option<&Entry>,
+    force_hash: bool,
+    verified: Option<&files::FileVerification>,
+    progress: Option<&ScanProgress>,
+) -> AppResult<Option<Observation>> {
+    let root = root.clone();
+    let relative = share.root_rel(path)?;
     let path = path.to_owned();
     let previous = previous.cloned();
+    let verified = verified.cloned();
+    let progress = progress.cloned();
+    let permit = if let Some(progress) = &progress {
+        let admission = progress.reads.clone().acquire_owned();
+        tokio::pin!(admission);
+        let permit = tokio::select! {
+            permit = &mut admission => permit,
+            () = tokio::time::sleep(Duration::from_secs(1)) => {
+                progress.reporter.waiting("Waiting for inventory I/O capacity");
+                admission.await
+            }
+        }
+        .map_err(AppError::internal)?;
+        progress
+            .reporter
+            .phase(&format!("Enumerating and verifying: {path}"));
+        Some(permit)
+    } else {
+        None
+    };
     tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        root.ensure_available()?;
+        let absolute = root.abs(&relative)?;
         let before = match std::fs::symlink_metadata(&absolute) {
             Ok(meta) => meta,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -157,8 +213,19 @@ pub(crate) async fn observed(
         } else {
             0
         };
+        let cached = verified.filter(|proof| {
+            proof.matches(
+                &before,
+                previous
+                    .as_ref()
+                    .and_then(|entry| entry.sha256.as_deref())
+                    .unwrap_or(""),
+            )
+        });
         let sha256 = if kind == Kind::Directory {
             None
+        } else if let Some(proof) = &cached {
+            Some(proof.sha256.clone())
         } else if !force_hash
             && previous.as_ref().is_some_and(|entry| {
                 !entry.deleted
@@ -169,26 +236,55 @@ pub(crate) async fn observed(
         {
             previous.as_ref().and_then(|entry| entry.sha256.clone())
         } else {
-            Some(files::sha256_file(&absolute)?)
+            let mut last = std::time::Instant::now();
+            let mut reported = 0;
+            let sha256 = files::sha256_reporting(&absolute, |done| {
+                if let Some(progress) = &progress {
+                    progress.bytes.fetch_add(done - reported, Ordering::Relaxed);
+                    reported = done;
+                    if last.elapsed() >= Duration::from_millis(250) {
+                        progress.reporter.inventory_progress(
+                            progress.visited,
+                            progress.verified,
+                            progress.bytes.load(Ordering::Relaxed),
+                            &path,
+                        );
+                        last = std::time::Instant::now();
+                    }
+                }
+            })?;
+            Some(sha256)
         };
         let after = std::fs::symlink_metadata(&absolute)?;
-        if files::revision(&before) != files::revision(&after) || after.file_type().is_symlink() {
+        let stamp = files::FileStamp::read(&after);
+        if files::FileStamp::read(&before) != stamp || after.file_type().is_symlink() {
             return Err(AppError::conflict(
                 "file_changing",
                 "file changed while inventory was being verified",
             ));
         }
-        Ok(Some(Entry {
-            path,
-            kind,
-            sha256,
-            size,
-            mtime_ns,
-            deleted: false,
-            vv: VersionVector::default(),
-            move_from: None,
-            move_to: None,
-            move_vv: None,
+        let verification = sha256.as_ref().map(|sha256| files::FileVerification {
+            stamp: stamp.clone(),
+            sha256: sha256.clone(),
+            verified_at: cached
+                .as_ref()
+                .map_or_else(db::now, |proof| proof.verified_at.clone()),
+        });
+        Ok(Some(Observation {
+            stamp,
+            verification,
+            entry: Entry {
+                path,
+                kind,
+                sha256,
+                size,
+                mtime_ns,
+                deleted: false,
+                vv: VersionVector::default(),
+                move_from: None,
+                move_to: None,
+                move_vv: None,
+            },
         }))
     })
     .await
@@ -344,84 +440,156 @@ async fn scan_batch(
     root: &Root,
     paths: &[String],
     generation: i64,
-    force: bool,
+    progress: &mut ScanProgress,
 ) -> AppResult<()> {
-    let old: Vec<(String, String)> = sqlx::query_as(
+    let rows: Vec<(String, String, Option<String>)> = sqlx::query_as(
+        "SELECT rel_path,entry_json,verification_json FROM sync_files WHERE share_id=$1 AND rel_path=ANY($2)",
+    )
+    .bind(&share.id)
+    .bind(paths)
+    .fetch_all(&state.db)
+    .await?;
+    let mut verified = HashMap::new();
+    let old: HashMap<String, Entry> = rows
+        .into_iter()
+        .map(|(path, raw, proof)| {
+            if let Some(proof) = proof {
+                let proof: files::FileVerification = serde_json::from_str(&proof)?;
+                if db::parse_ts(&proof.verified_at).is_some_and(|at| {
+                    let age = chrono::Utc::now().signed_duration_since(at).num_seconds();
+                    age >= 0
+                        && age
+                            < i64::try_from(state.config.verify_interval_secs).unwrap_or(i64::MAX)
+                }) {
+                    verified.insert(path.clone(), proof);
+                }
+            }
+            Ok((path, serde_json::from_str(&raw)?))
+        })
+        .collect::<AppResult<_>>()?;
+    let blocked = super::blocked_footprints(state, share).await?;
+    let origin = origin(state, &share.id).await?;
+    let mut found_entries = Vec::with_capacity(paths.len());
+    for path in paths {
+        progress.visited += 1;
+        progress
+            .reporter
+            .phase(&format!("Enumerating and verifying: {path}"));
+        progress.reporter.inventory_progress(
+            progress.visited,
+            progress.verified,
+            progress.bytes.load(Ordering::Relaxed),
+            path,
+        );
+        if blocked
+            .iter()
+            .any(|blocked| crate::ops::footprints::overlaps(blocked, path))
+        {
+            continue;
+        }
+        let Some(found) = observe(
+            root,
+            share,
+            path,
+            old.get(path),
+            true,
+            verified.get(path),
+            Some(progress),
+        )
+        .await?
+        else {
+            continue;
+        };
+        if found.entry.kind == Kind::File {
+            let now = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(i64::MAX);
+            if found.entry.mtime_ns > now.saturating_sub(super::SETTLE_SECS * 1_000_000_000) {
+                continue;
+            }
+            progress.verified += 1;
+        }
+        found_entries.push((path, found));
+    }
+    let admission = state.replication_operation_lock.lock_share_scan(&share.id);
+    tokio::pin!(admission);
+    let _gate = tokio::select! {
+        guard = &mut admission => guard,
+        () = tokio::time::sleep(Duration::from_secs(1)) => {
+            progress.reporter.waiting("Waiting to record verified inventory");
+            admission.await
+        }
+    };
+    progress.reporter.phase("Recording verified inventory");
+    verify_mapping(state, share, root).await?;
+    let blocked = super::blocked_footprints(state, share).await?;
+    let current: Vec<(String, String)> = sqlx::query_as(
         "SELECT rel_path,entry_json FROM sync_files WHERE share_id=$1 AND rel_path=ANY($2)",
     )
     .bind(&share.id)
     .bind(paths)
     .fetch_all(&state.db)
     .await?;
-    let old: HashMap<String, Entry> = old
+    let current: HashMap<String, Entry> = current
         .into_iter()
         .map(|(path, raw)| Ok((path, serde_json::from_str(&raw)?)))
         .collect::<AppResult<_>>()?;
-    let blocked = super::blocked_footprints(state, share).await?;
-    let origin = origin(state, &share.id).await?;
-    let mut found_entries = Vec::with_capacity(paths.len());
-    for path in paths {
+    let mut tx = db::begin_write(&state.db, &format!("inventory:{}", share.id)).await?;
+    for (path, observation) in found_entries {
         if blocked
             .iter()
             .any(|blocked| crate::ops::footprints::overlaps(blocked, path))
         {
             continue;
         }
-        let Some(found) = observed(root, share, path, old.get(path), force).await? else {
-            continue;
-        };
-        if found.kind == Kind::File {
-            let now = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(i64::MAX);
-            if found.mtime_ns > now.saturating_sub(super::SETTLE_SECS * 1_000_000_000) {
-                continue;
-            }
-        }
-        found_entries.push((path, found));
-    }
-    let _gate = state
-        .replication_operation_lock
-        .lock_share_scan(&share.id)
-        .await;
-    verify_mapping(state, share, root).await?;
-    let blocked = super::blocked_footprints(state, share).await?;
-    for (path, mut found) in found_entries {
-        if blocked
-            .iter()
-            .any(|blocked| crate::ops::footprints::overlaps(blocked, path))
-        {
+        let previous = current.get(path);
+        if previous != old.get(path) {
             continue;
         }
-        let current = get(state, &share.id, path).await?;
-        if current.as_ref() != old.get(path) {
-            continue;
-        }
+        let mut found = observation.entry;
         let absolute = root.abs(&share.root_rel(path)?)?;
         let metadata = std::fs::symlink_metadata(&absolute)?;
         if metadata.file_type().is_symlink()
-            || (found.kind == Kind::File
-                && (metadata.len() != found.size || files::mtime_ns(&metadata) != found.mtime_ns))
+            || (found.kind == Kind::File && files::FileStamp::read(&metadata) != observation.stamp)
         {
             return Err(AppError::conflict(
                 "file_changing",
                 "file changed before inventory publication",
             ));
         }
-        if let Some(previous) = current {
+        if let Some(previous) = previous {
             found.vv = previous.vv.clone();
             if previous.same_content(&found) {
-                found.move_from = previous.move_from;
-                found.move_to = previous.move_to;
-                found.move_vv = previous.move_vv;
+                found.move_from = previous.move_from.clone();
+                found.move_to = previous.move_to.clone();
+                found.move_vv = previous.move_vv.clone();
             } else {
                 increment(&mut found, &origin)?;
             }
         } else {
             increment(&mut found, &origin)?;
         }
-        let mut tx = db::begin_write(&state.db, &format!("inventory:{}", share.id)).await?;
         put_in(&mut tx, &share.id, &found, generation).await?;
-        tx.commit().await?;
+        sqlx::query("UPDATE sync_files SET verification_json=$1 WHERE share_id=$2 AND rel_path=$3")
+            .bind(
+                observation
+                    .verification
+                    .as_ref()
+                    .map(serde_json::to_string)
+                    .transpose()?,
+            )
+            .bind(&share.id)
+            .bind(path)
+            .execute(&mut *tx)
+            .await?;
     }
+    tx.commit().await?;
+    progress.reporter.phase("Enumerating and verifying");
+    progress.reporter.inventory_progress(
+        progress.visited,
+        progress.verified,
+        progress.bytes.load(Ordering::Relaxed),
+        paths.last().map_or("", String::as_str),
+    );
+    state.announce_replication();
     Ok(())
 }
 
@@ -449,7 +617,26 @@ async fn verify_mapping(state: &AppState, share: &Share, root: &Root) -> AppResu
 }
 
 pub async fn scan_share(state: &AppState, share: &Share) -> AppResult<()> {
-    let result = scan_share_inner(state, share).await;
+    let result = crate::activity::observe(
+        state,
+        format!("share-scan:{}", share.id),
+        "Shared inventory",
+        &share.name,
+        Some("/operations"),
+        |reporter| async move {
+            let mut progress = ScanProgress {
+                reporter,
+                visited: 0,
+                verified: 0,
+                bytes: Arc::new(AtomicU64::new(0)),
+                reads: state.inventory_reads.clone(),
+            };
+            progress.reporter.phase("Enumerating and verifying");
+            progress.reporter.inventory_progress(0, 0, 0, "");
+            scan_share_inner(state, share, &mut progress).await
+        },
+    )
+    .await;
     if let Err(error) = &result {
         sqlx::query(
             "INSERT INTO sync_scans(share_id,generation,ready,error,updated_at) VALUES($1,1,FALSE,$2,$3)
@@ -461,7 +648,11 @@ pub async fn scan_share(state: &AppState, share: &Share) -> AppResult<()> {
     result
 }
 
-async fn scan_share_inner(state: &AppState, share: &Share) -> AppResult<()> {
+async fn scan_share_inner(
+    state: &AppState,
+    share: &Share,
+    progress: &mut ScanProgress,
+) -> AppResult<()> {
     let root = files::root(&state.db, &share.root_id).await?;
     root.ensure_available()?;
     let base = root.abs(&share.path)?;
@@ -477,13 +668,14 @@ async fn scan_share_inner(state: &AppState, share: &Share) -> AppResult<()> {
                 .bind(&share.id)
                 .fetch_optional(&mut *tx)
                 .await?;
-        if previous
+        let remapped = previous
             .flatten()
-            .is_some_and(|previous| previous != identity)
-        {
+            .is_some_and(|previous| previous != identity);
+        if remapped {
             let publishing: bool = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM sync_work
-                WHERE share_id=$1 AND phase IN ('publishing','verifying'))",
+                WHERE share_id=$1 AND operation_id IS NOT NULL
+                AND phase NOT IN ('complete','superseded'))",
             )
             .bind(&share.id)
             .fetch_one(&mut *tx)
@@ -510,6 +702,11 @@ async fn scan_share_inner(state: &AppState, share: &Share) -> AppResult<()> {
             sqlx::query("UPDATE sync_work SET phase='superseded',finished_at=$1,updated_at=$1
                 WHERE share_id=$2 AND operation_id IS NULL AND phase NOT IN ('complete','superseded')")
                 .bind(db::now()).bind(&share.id).execute(&mut *tx).await?;
+            sqlx::query("UPDATE sync_scans SET epoch=$1,ready=FALSE WHERE share_id=$2")
+                .bind(crate::crypto::new_id("epoch"))
+                .bind(&share.id)
+                .execute(&mut *tx)
+                .await?;
         }
         sqlx::query(
             "INSERT INTO sync_scans(share_id,mapping_json,updated_at) VALUES($1,$2,$3)
@@ -520,7 +717,7 @@ async fn scan_share_inner(state: &AppState, share: &Share) -> AppResult<()> {
         .bind(db::now())
         .execute(&mut *tx)
         .await?;
-        sqlx::query("UPDATE sync_scans SET epoch=$1 WHERE share_id=$2")
+        sqlx::query("UPDATE sync_scans SET epoch=$1 WHERE share_id=$2 AND epoch=''")
             .bind(crate::crypto::new_id("epoch"))
             .bind(&share.id)
             .execute(&mut *tx)
@@ -529,21 +726,9 @@ async fn scan_share_inner(state: &AppState, share: &Share) -> AppResult<()> {
     }
     let generation: i64 = sqlx::query_scalar(
         "INSERT INTO sync_scans(share_id,generation,ready,updated_at) VALUES($1,1,FALSE,$2)
-         ON CONFLICT(share_id) DO UPDATE SET generation=sync_scans.generation+1,ready=FALSE,updated_at=excluded.updated_at
+         ON CONFLICT(share_id) DO UPDATE SET generation=sync_scans.generation+1,error=NULL,updated_at=excluded.updated_at
          RETURNING generation",
     ).bind(&share.id).bind(db::now()).fetch_one(&state.db).await?;
-    let last_verified: Option<String> =
-        sqlx::query_scalar("SELECT value FROM settings WHERE key=$1")
-            .bind(format!("inventory-verified:{}", share.id))
-            .fetch_optional(&state.db)
-            .await?;
-    let force = last_verified
-        .as_deref()
-        .and_then(db::parse_ts)
-        .is_none_or(|last| {
-            chrono::Utc::now().signed_duration_since(last).num_seconds()
-                >= i64::try_from(state.config.verify_interval_secs).unwrap_or(i64::MAX)
-        });
     let (send, mut receive) = tokio::sync::mpsc::channel::<Result<String, String>>(BATCH);
     let junk = share.junk.clone();
     let walker = tokio::task::spawn_blocking(move || {
@@ -586,7 +771,8 @@ async fn scan_share_inner(state: &AppState, share: &Share) -> AppResult<()> {
             }
         }
         if batch.len() == BATCH {
-            if let Err(error) = scan_batch(state, share, &root, &batch, generation, force).await {
+            if let Err(error) = scan_batch(state, share, &root, &batch, generation, progress).await
+            {
                 failure.get_or_insert_with(|| error.message().to_owned());
             }
             batch.clear();
@@ -594,7 +780,7 @@ async fn scan_share_inner(state: &AppState, share: &Share) -> AppResult<()> {
     }
     walker.await.map_err(AppError::internal)?;
     if !batch.is_empty()
-        && let Err(error) = scan_batch(state, share, &root, &batch, generation, force).await
+        && let Err(error) = scan_batch(state, share, &root, &batch, generation, progress).await
     {
         failure.get_or_insert_with(|| error.message().to_owned());
     }
@@ -603,6 +789,9 @@ async fn scan_share_inner(state: &AppState, share: &Share) -> AppResult<()> {
     }
     let mut after = String::new();
     let origin = origin(state, &share.id).await?;
+    progress
+        .reporter
+        .phase("Reconciling complete enumeration and checking missing paths");
     loop {
         let candidates: Vec<(String, String)> = sqlx::query_as(
             "SELECT rel_path,entry_json FROM sync_files WHERE share_id=$1 AND generation!=$2
@@ -664,14 +853,6 @@ async fn scan_share_inner(state: &AppState, share: &Share) -> AppResult<()> {
         .bind(&share.id)
         .execute(&state.db)
         .await?;
-    if force {
-        db::set_setting(
-            &state.db,
-            &format!("inventory-verified:{}", share.id),
-            &db::now(),
-        )
-        .await?;
-    }
     let mut tx = db::begin_write(&state.db, &format!("inventory:{}", share.id)).await?;
     sqlx::query("DELETE FROM sync_inventory_readers WHERE share_id=$1 AND expires_at<=$2")
         .bind(&share.id)
@@ -895,7 +1076,7 @@ pub async fn record_operation(
 }
 
 async fn share_loop(state: AppState, id: String) {
-    let mut last = None::<std::time::Instant>;
+    let mut last = None::<(std::time::Instant, bool)>;
     loop {
         match super::shares(&state).await {
             Ok(shares) => {
@@ -919,14 +1100,25 @@ async fn share_loop(state: AppState, id: String) {
                     due
                 };
                 if due
-                    || last.is_none_or(|last| {
-                        last.elapsed() >= Duration::from_secs(state.config.scan_interval_secs)
+                    || last.is_none_or(|(last, successful)| {
+                        // Watchers own change-detection schedules. This is a safety pass, not
+                        // a second full-root poll every five minutes.
+                        last.elapsed()
+                            >= Duration::from_secs(if successful {
+                                state
+                                    .config
+                                    .verify_interval_secs
+                                    .max(state.config.scan_interval_secs)
+                            } else {
+                                15
+                            })
                     })
                 {
-                    if let Err(error) = scan_share(&state, &share).await {
+                    let result = scan_share(&state, &share).await;
+                    if let Err(error) = &result {
                         tracing::warn!(share=%share.name,error=%error.message(),"inventory scan failed; independent shares remain eligible");
                     }
-                    last = Some(std::time::Instant::now());
+                    last = Some((std::time::Instant::now(), result.is_ok()));
                 }
             }
             Err(error) => tracing::error!(error=%error.message(),"cannot reload sync share"),

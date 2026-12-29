@@ -49,6 +49,10 @@ Progress includes both directions. Transfer speed measures actual received netwo
 the last minute (or time since transfers began if shorter), not resumed staging bytes or local
 preservation copies. Remaining time is estimated from outstanding network bytes and measured
 speed; it is unavailable when receivers cannot be checked or no transfer is running.
+During initial inventory discovery, counts describe discovered work, not the whole library:
+there is no overall percentage or ETA. After discovery, the main progress bar counts completed
+publications, not downloaded bytes. Each active row shows its current publication step and last
+update. Detailed inventory progress appears in **Operations -> Background activity**.
 
 Thumbnails can come from the peer before publication and from the local destination afterward.
 Transfer details show current source files and related sidecars. These previews describe the
@@ -104,6 +108,14 @@ an applicable explicit override permits the transfer. `ISM_PEER_TRANSFER_CONCURR
 simultaneous work (default 3, range 1-32). Stalled files have their own retry times; they do not
 become a queue-head prerequisite for unrelated paths. Awaiting a managed operation does not
 hold a download slot.
+
+Downloads, publication verification, and local metadata/adoption work have separately bounded
+lanes. Downloads use that limit; verification is capped at four and local work at two.
+Background inventory checksums have a separate two-read budget. Comparisons load stable share evidence once per bounded
+batch, then revalidate at mutation admission. Completed-publication verification holds its durable
+file footprint, never the global gate during hashing or Immich HTTP calls. Revision-bound checksum
+evidence is reused between verification and the short inventory commit; changed evidence is
+rehashed or rejected, never trusted silently.
 
 Publication keeps the same work row and links its upload and operation atomically. Restart
 reclaims work and resumes verified staging. Interrupted operations must pass generic journal,
