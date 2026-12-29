@@ -726,7 +726,7 @@ async fn scan_share_inner(
     }
     let generation: i64 = sqlx::query_scalar(
         "INSERT INTO sync_scans(share_id,generation,ready,updated_at) VALUES($1,1,FALSE,$2)
-         ON CONFLICT(share_id) DO UPDATE SET generation=sync_scans.generation+1,error=NULL,updated_at=excluded.updated_at
+         ON CONFLICT(share_id) DO UPDATE SET generation=sync_scans.generation+1,ready=FALSE,error=NULL,updated_at=excluded.updated_at
          RETURNING generation",
     ).bind(&share.id).bind(db::now()).fetch_one(&state.db).await?;
     let (send, mut receive) = tokio::sync::mpsc::channel::<Result<String, String>>(BATCH);
