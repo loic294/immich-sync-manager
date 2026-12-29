@@ -499,6 +499,44 @@ mod tests {
     use std::time::Duration;
     use tracing::instrument::WithSubscriber;
 
+    #[tokio::test]
+    async fn read_snapshot_after_cancelled_begin() {
+        use sqlx::Connection;
+        use std::future::Future;
+        use std::task::Poll;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = super::connect(dir.path()).await.unwrap();
+        let pool = PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with(db.connect_options().as_ref().clone())
+            .await
+            .unwrap();
+        let mut conn = pool.acquire().await.unwrap();
+        {
+            // Cancel with BEGIN in flight, before the driver receives its acknowledgement.
+            let mut begin = Box::pin(conn.begin());
+            std::future::poll_fn(|cx| match begin.as_mut().poll(cx) {
+                Poll::Pending => Poll::Ready(()),
+                Poll::Ready(_) => panic!("BEGIN unexpectedly completed without yielding"),
+            })
+            .await;
+        }
+        sqlx::query("SELECT 1").execute(&mut *conn).await.unwrap();
+        drop(conn);
+        let mut tx = super::begin_read_snapshot(&pool).await.unwrap();
+        let settings: (String, String) = sqlx::query_as(
+            "SELECT current_setting('transaction_isolation'), current_setting('transaction_read_only')",
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        assert_eq!(settings, ("repeatable read".into(), "on".into()));
+        tx.rollback().await.unwrap();
+        pool.close().await;
+        db.close().await;
+    }
+
     fn classify(pool_ms: u64, begin_ms: u64, body_ms: u64, commit_ms: u64) -> String {
         let ms = Duration::from_millis;
         let mut clock = WriterClock::start("test_threshold", 2);
