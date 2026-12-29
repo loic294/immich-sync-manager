@@ -32,6 +32,29 @@ scan completions, plus warnings and failures from workers, operations and peer t
 include operation, library or transfer IDs where available so they can be matched to the UI.
 ANSI terminal color sequences are disabled so exported logs remain readable.
 
+Failed share scans log the error code, underlying redacted error, share ID, root ID,
+share-relative folder path and any failed-path examples. Up to five distinct unreadable-path
+examples per scan include the failed stage and filesystem error. `mapped root unavailable` warnings
+include the configured root path, selected marker path (including root-specific markers), error
+kind and OS error number when available. They distinguish filesystem failures from symlinked,
+non-file, oversized or mismatched markers without logging marker contents. Watcher availability
+checks report the same diagnostics. These details stay in server logs; public error responses
+remain unchanged. A missing marker does not establish whether the NAS is offline or the marker
+alone is missing; inspect the logged path and mount before repairing it. Never create a marker
+in an unverified or empty mount just to clear the error.
+
+The **Shared files could not be checked** banner represents a saved share-scan failure, not a
+fresh root probe. It survives restarts and clears only after a complete successful scan of that
+same enabled share. Root availability, an Immich library scan, or a partial share scan is not
+proof of recovery. Active operation/recovery exclusions, unsettled files, or files changing
+during enumeration can prevent a complete scan even without a new error. Look for
+`share scan recovered after a complete scan`; absence of new errors does not prove clearance.
+The warning names this full shared-file scan and explains that large libraries and ongoing
+file changes or operations can delay it. Library synchronization failures distinguish scheduled
+retries from requests retained until the next library change. Peer event and inventory warnings
+also explain that related transfers, conflict resolutions or file operations may need to finish
+before a retry can proceed; these warnings are not evidence that waiting alone fixes every error.
+
 Conflict diagnostics at `info` record new conflicts, requested resolutions, and accepted peer
 resolutions with conflict, peer and share IDs, the share-relative path, version vectors, and
 the incoming event sequence when available. Failed managed resolutions warn before reopening

@@ -16,6 +16,7 @@ pub struct AppError {
     code: Cow<'static, str>,
     message: String,
     io_kind: Option<std::io::ErrorKind>,
+    diagnostic: Option<String>,
 }
 
 impl AppError {
@@ -25,6 +26,7 @@ impl AppError {
             code: Cow::Borrowed(code),
             message: message.into(),
             io_kind: None,
+            diagnostic: None,
         }
     }
 
@@ -62,6 +64,7 @@ impl AppError {
             code: Cow::Owned(code),
             message,
             io_kind: None,
+            diagnostic: None,
         }
     }
 
@@ -81,12 +84,14 @@ impl AppError {
 
     /// 500. The cause is logged, never sent to the client.
     pub fn internal(cause: impl fmt::Display) -> Self {
-        tracing::error!(error = %redact(&cause.to_string()), "internal error");
-        Self::new(
+        let error = Self::new(
             StatusCode::INTERNAL_SERVER_ERROR,
             "internal",
             "internal server error",
         )
+        .with_diagnostic(cause);
+        tracing::error!(error = %error.diagnostic(), "internal error");
+        error
     }
 
     pub fn status(&self) -> StatusCode {
@@ -103,6 +108,16 @@ impl AppError {
 
     pub(crate) fn io_kind(&self) -> Option<std::io::ErrorKind> {
         self.io_kind
+    }
+
+    pub(crate) fn with_diagnostic(mut self, cause: impl fmt::Display) -> Self {
+        self.diagnostic = Some(redact(&cause.to_string()));
+        self
+    }
+
+    /// Server-only detail; HTTP responses and public error messages remain unchanged.
+    pub(crate) fn diagnostic(&self) -> &str {
+        self.diagnostic.as_deref().unwrap_or(&self.message)
     }
 }
 
@@ -201,7 +216,20 @@ impl From<serde_json::Error> for AppError {
 
 #[cfg(test)]
 mod tests {
-    use super::redact;
+    use super::{AppError, redact};
+
+    #[test]
+    fn internal_diagnostics_preserve_redacted_causes_without_changing_public_errors() {
+        let error = AppError::internal("connect postgres://user:secret@db.example/photos failed");
+        assert_eq!(
+            error.diagnostic(),
+            "connect postgres://***@db.example/photos failed"
+        );
+        assert_eq!(error.message(), "internal server error");
+        assert_eq!(error.to_string(), "500 (internal): internal server error");
+        let error = AppError::bad_request("scan_incomplete", "the folder could not be checked");
+        assert_eq!(error.diagnostic(), error.message());
+    }
 
     #[test]
     fn redacts_url_credentials() {

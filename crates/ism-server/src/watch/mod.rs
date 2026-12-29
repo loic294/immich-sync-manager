@@ -367,7 +367,7 @@ async fn pass_reporting(
     let root_id = root.mapping.root_id.as_str();
     let available = {
         let root = root.clone();
-        tokio::task::spawn_blocking(move || root.available())
+        tokio::task::spawn_blocking(move || root.ensure_available().is_ok())
             .await
             .unwrap_or(false)
     };

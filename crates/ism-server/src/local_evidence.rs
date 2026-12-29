@@ -211,15 +211,16 @@ pub(crate) async fn selected_snapshot(
             };
             item.message = if reason == "permission" {
                 format!(
-                    "Permission was denied while checking shared folder '{folder}'. On the NAS, give the account running ISM permission to read the affected files and to read and traverse their folders. Check file ownership and ACLs if access is still denied. ISM retries automatically."
+                    "Permission was denied while checking shared folder '{folder}'. On the NAS, give the account running ISM permission to read the affected files and to read and traverse their folders. Check file ownership and ACLs if access is still denied."
                 )
             } else if reason == "other" {
-                format!(
-                    "Check folder '{folder}' in Peers and review server logs. ISM retries automatically."
-                )
+                format!("Check folder '{folder}' in Peers and review server logs.")
             } else {
-                "The share scan failed. Check server logs; ISM retries automatically.".into()
+                "The share scan failed. Check server logs.".into()
             };
+            item.message.push_str(
+                " Waiting for a full shared-file scan to finish successfully before this warning clears. Large libraries, files still changing, or ongoing file operations can delay completion; ISM retries automatically.",
+            );
             let paths: Vec<String> = serde_json::from_str(&paths_json)?;
             if !paths.is_empty() {
                 item.message.push_str(&format!(
@@ -422,7 +423,10 @@ pub(crate) async fn selected_snapshot(
         } else {
             "No synchronization requests are waiting.".to_owned()
         };
-        item.message = format!("{kept} {}", crate::error::redact(&scan.last_error));
+        item.message = format!(
+            "{kept} Library synchronization can take time once started, especially with a large library or pending file operations. Follow its progress in Operations. {}",
+            crate::error::redact(&scan.last_error)
+        );
         if let Some(at) = scan.last_finished_at {
             item.observed_at = at;
         }
@@ -432,7 +436,10 @@ pub(crate) async fn selected_snapshot(
         {
             item.state = AttentionState::Waiting;
             item.attention = AttentionLevel::Notice;
-            item.message = "The last library synchronization failed; another attempt is scheduled. Review the library in Mappings if it fails again.".into();
+            item.message = format!(
+                "The last library synchronization failed; waiting for the scheduled library sync. Large libraries or pending file operations can delay completion. Follow its progress in Operations; review the library in Mappings if it fails again. {}",
+                crate::error::redact(&scan.last_error)
+            );
             item.next_at = Some(db::ts(at));
             if at > chrono::Utc::now() {
                 item.recheck_at = item.next_at.clone();

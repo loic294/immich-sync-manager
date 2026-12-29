@@ -40,17 +40,53 @@ impl Root {
     }
 
     pub fn available(&self) -> bool {
-        let marker = marker_path(&self.mapping);
-        fs::symlink_metadata(&marker).is_ok_and(|meta| meta.is_file() && meta.len() <= 128)
-            && fs::read_to_string(marker).is_ok_and(|owner| owner.trim() == self.mapping.root_id)
+        self.check_marker(&marker_path(&self.mapping)).is_ok()
+    }
+
+    fn check_marker(&self, marker: &Path) -> io::Result<()> {
+        let metadata = fs::symlink_metadata(marker)?;
+        if metadata.file_type().is_symlink() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "marker is a symlink",
+            ));
+        }
+        if !metadata.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "marker is not a regular file",
+            ));
+        }
+        if metadata.len() > 128 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "marker exceeds 128 bytes",
+            ));
+        }
+        let owner = fs::read_to_string(marker)?;
+        if owner.trim() != self.mapping.root_id {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "marker does not match the root ID",
+            ));
+        }
+        Ok(())
     }
 
     pub fn ensure_available(&self) -> AppResult<()> {
-        if self.available() {
-            Ok(())
-        } else {
-            Err(AppError::root_unavailable(&self.mapping.root_id))
-        }
+        let marker = marker_path(&self.mapping);
+        self.check_marker(&marker).map_err(|error| {
+            tracing::warn!(
+                root_id = %self.mapping.root_id,
+                root_path = %self.base().display(),
+                marker_path = %marker.display(),
+                error = %crate::error::redact(&error.to_string()),
+                error_kind = ?error.kind(),
+                raw_os_error = ?error.raw_os_error(),
+                "mapped root unavailable"
+            );
+            AppError::root_unavailable(&self.mapping.root_id).with_diagnostic(error)
+        })
     }
 
     /// The absolute path of `rel`, refusing symlinks in existing path components.
@@ -367,6 +403,59 @@ mod tests {
     }
 
     #[test]
+    fn availability_logs_the_failed_marker_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = root_at(dir.path());
+        let marker = dir.path().join(SENTINEL);
+        for (contents, reason) in [
+            (None, "NotFound"),
+            (
+                Some("private-marker-contents"),
+                "marker does not match the root ID",
+            ),
+            (Some(""), "marker does not match the root ID"),
+            (Some(&"x".repeat(129)), "marker exceeds 128 bytes"),
+        ] {
+            if let Some(contents) = contents {
+                fs::write(&marker, contents).unwrap();
+            }
+            let (logs, dispatch) = crate::test_support::logs();
+            let error = tracing::dispatcher::with_default(&dispatch, || {
+                root.ensure_available().unwrap_err()
+            });
+            let logs = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+            assert_eq!(error.code(), "root_unavailable");
+            assert!(!error.message().contains(&*dir.path().to_string_lossy()));
+            for expected in [
+                "mapped root unavailable",
+                "root_id=r",
+                "root_path=",
+                "marker_path=",
+                marker.to_str().unwrap(),
+                reason,
+            ] {
+                assert!(logs.contains(expected), "missing {expected}: {logs}");
+            }
+            assert!(!logs.contains("private-marker-contents"), "{logs}");
+        }
+        fs::remove_file(&marker).unwrap();
+        fs::create_dir(&marker).unwrap();
+        let (logs, dispatch) = crate::test_support::logs();
+        tracing::dispatcher::with_default(&dispatch, || {
+            assert!(root.ensure_available().is_err());
+        });
+        let logs = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+        assert!(logs.contains("marker is not a regular file"), "{logs}");
+        fs::remove_dir(&marker).unwrap();
+        fs::write(&marker, "r\n").unwrap();
+        let (logs, dispatch) = crate::test_support::logs();
+        tracing::dispatcher::with_default(&dispatch, || {
+            root.ensure_available().unwrap();
+        });
+        assert!(logs.lock().unwrap().is_empty());
+    }
+
+    #[test]
     fn shared_root_marker_is_independent_and_fail_closed() {
         let dir = tempfile::tempdir().unwrap();
         let root = root_at(dir.path());
@@ -387,6 +476,32 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn availability_logs_marker_read_permissions_and_os_error() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join(SENTINEL);
+        fs::write(&marker, "r\n").unwrap();
+        let permissions = fs::metadata(&marker).unwrap().permissions();
+        fs::set_permissions(&marker, fs::Permissions::from_mode(0o000)).unwrap();
+        let read_error = fs::read_to_string(&marker).unwrap_err();
+        let (logs, dispatch) = crate::test_support::logs();
+        let result =
+            tracing::dispatcher::with_default(&dispatch, || root_at(dir.path()).ensure_available());
+        fs::set_permissions(&marker, permissions).unwrap();
+        assert_eq!(read_error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(result.unwrap_err().code(), "root_unavailable");
+        let logs = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+        assert!(logs.contains(&read_error.to_string()), "{logs}");
+        assert!(logs.contains("error_kind=PermissionDenied"), "{logs}");
+        assert!(
+            logs.contains(&format!("raw_os_error={:?}", read_error.raw_os_error())),
+            "{logs}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn availability_rejects_a_symlinked_sentinel() {
         let dir = tempfile::tempdir().unwrap();
         let marker = dir.path().join("actual-marker");
@@ -397,6 +512,13 @@ mod tests {
         fs::write(dir.path().join(SENTINEL), "r\n").unwrap();
         std::os::unix::fs::symlink(&marker, dir.path().join(".ism-root-r")).unwrap();
         assert!(!root_at(dir.path()).available());
+        let (logs, dispatch) = crate::test_support::logs();
+        tracing::dispatcher::with_default(&dispatch, || {
+            assert!(root_at(dir.path()).ensure_available().is_err());
+        });
+        let logs = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+        assert!(logs.contains(".ism-root-r"), "{logs}");
+        assert!(logs.contains("marker is a symlink"), "{logs}");
     }
 
     #[cfg(unix)]

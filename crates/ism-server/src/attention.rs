@@ -354,12 +354,12 @@ pub async fn snapshot(state: &AppState) -> AppResult<AttentionSnapshot> {
                 Kind::Inventory => (
                     AttentionCode::PeerInventoryFailed,
                     "Peer inventory needs review",
-                    "ISM retries these inventory entries automatically. Review their reported errors in Background activity; check the peer connection and server logs if failures persist.",
+                    "ISM retries these inventory entries automatically when their prerequisites are ready. Related file transfers, conflict resolutions, or file operations may need to finish first and can take time. Review their reported errors and waiting reasons in Background activity; check the peer connection and server logs if failures persist.",
                 ),
                 Kind::Event => (
                     AttentionCode::PeerInboxFailed,
                     "Peer changes need review",
-                    "ISM retries these changes automatically. Review their reported errors in Background activity; check the peer connection and server logs if failures persist.",
+                    "ISM retries these changes automatically when their prerequisites are ready. Related file transfers, conflict resolutions, or file operations may need to finish first and can take time. Review their reported errors and waiting reasons in Background activity; check the peer connection and server logs if failures persist.",
                 ),
             }
         };

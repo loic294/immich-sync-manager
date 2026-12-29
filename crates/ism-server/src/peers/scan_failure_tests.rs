@@ -28,6 +28,38 @@ async fn failure(state: &AppState, id: &str) -> Option<serde_json::Value> {
         .cloned()
 }
 
+#[tokio::test]
+async fn share_scan_failure_logs_the_error_and_folder_context() {
+    use tracing::instrument::WithSubscriber;
+
+    let (local, share) = fixture().await;
+    std::fs::remove_dir(&local.shared).unwrap();
+    let cause = std::fs::read_dir(&local.shared).unwrap_err().to_string();
+    let (logs, dispatch) = crate::test_support::logs();
+    let error = super::super::scan_share(&local.state, &share)
+        .with_subscriber(dispatch)
+        .await
+        .unwrap_err();
+    let logs = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+    let scan_log = logs
+        .lines()
+        .find(|line| line.contains("share scan failed; incomplete paths remain protected"))
+        .unwrap();
+    for expected in [
+        share.id.as_str(),
+        &format!("root_id={}", share.root_id),
+        &format!("share_path={}", share.path),
+        error.code(),
+        &cause,
+    ] {
+        assert!(
+            scan_log.contains(expected),
+            "missing {expected}: {scan_log}"
+        );
+    }
+    assert!(!scan_log.contains("internal server error"), "{scan_log}");
+}
+
 #[cfg(unix)]
 struct Denied(std::path::PathBuf, std::fs::Permissions);
 
@@ -45,6 +77,32 @@ impl Denied {
 impl Drop for Denied {
     fn drop(&mut self) {
         std::fs::set_permissions(&self.0, self.1.clone()).unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn share_scan_logs_unreadable_path_examples_and_their_filesystem_errors() {
+    use tracing::instrument::WithSubscriber;
+
+    let (local, share) = fixture().await;
+    let locked = local.shared.join("locked");
+    write_old(&locked.join("photo.jpg"), b"original");
+    let denied = Denied::new(&locked);
+    let cause = std::fs::read_dir(&locked).unwrap_err().to_string();
+    let (logs, dispatch) = crate::test_support::logs();
+    let result = super::super::scan_share(&local.state, &share)
+        .with_subscriber(dispatch)
+        .await;
+    drop(denied);
+    assert_eq!(result.unwrap_err().code(), "share_scan_permission_denied");
+    let logs = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+    let path_log = logs
+        .lines()
+        .find(|line| line.contains("share scan path could not be checked"))
+        .unwrap_or_else(|| panic!("missing filesystem diagnostics: {logs}"));
+    for expected in [share.id.as_str(), "locked", "stage=\"enumerate\"", &cause] {
+        assert!(path_log.contains(expected), "missing {expected}: {logs}");
     }
 }
 
@@ -186,6 +244,8 @@ async fn share_scan_failure_hash_permission_does_not_stop_independent_files() {
 #[cfg(unix)]
 #[tokio::test]
 async fn share_scan_failure_bounds_denied_path_examples() {
+    use tracing::instrument::WithSubscriber;
+
     let (local, share) = fixture().await;
     let mut denied = Vec::new();
     for index in 0..7 {
@@ -193,10 +253,20 @@ async fn share_scan_failure_bounds_denied_path_examples() {
         write_old(&path, b"private");
         denied.push(Denied::new(&path));
     }
+    let (logs, dispatch) = crate::test_support::logs();
     assert!(
         super::super::scan_share(&local.state, &share)
+            .with_subscriber(dispatch)
             .await
             .is_err()
+    );
+    let logs = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+    assert_eq!(
+        logs.lines()
+            .filter(|line| line.contains("share scan path could not be checked"))
+            .count(),
+        5,
+        "{logs}"
     );
     let item = failure(&local.state, &share.id).await.unwrap();
     let examples = item["examples"].as_array().unwrap();

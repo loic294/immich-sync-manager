@@ -809,7 +809,7 @@ pub async fn get(state: &AppState) -> AppResult<(Vec<BackgroundActivity>, Vec<St
                     format!("{phase}. Review server logs for this folder change.")
                 } else {
                     format!(
-                        "{}. ISM retries automatically; check the peer connection and server logs if this persists.",
+                        "{}. ISM retries automatically when prerequisites are ready; related file transfers, conflict resolutions, or file operations may need to finish first and can take time. Check the peer connection and server logs if this persists.",
                         group.error.as_deref().unwrap_or(phase)
                     )
                 }

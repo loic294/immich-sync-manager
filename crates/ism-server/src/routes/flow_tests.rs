@@ -370,6 +370,9 @@ async fn share_scan_failure_is_visible_in_attention_and_background_http() {
     assert_eq!(item["attention"], "action_required");
     assert_eq!(item["href"], "/peers");
     assert!(!item["message"].as_str().unwrap().contains("permission"));
+    let message = item["message"].as_str().unwrap();
+    assert!(message.contains("Waiting for a full shared-file scan"));
+    assert!(message.contains("ongoing file operations"));
     assert!(!item.to_string().contains(&*h.root.to_string_lossy()));
     let background = send(&h.app, get("/api/admin/operations/background", &auth)).await;
     assert_eq!(background.status, StatusCode::OK);
@@ -386,6 +389,17 @@ async fn share_scan_failure_is_visible_in_attention_and_background_http() {
     assert_eq!(evidence["phase"], item["message"]);
     assert_eq!(evidence["page"], "/peers");
     std::fs::create_dir(h.root.join("2024")).unwrap();
+    let awaiting_scan = send(&h.app, get("/api/admin/attention", &auth))
+        .await
+        .json();
+    assert!(
+        awaiting_scan["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["code"] == "share_scan_failed"),
+        "restored access alone is not a complete successful share scan"
+    );
     crate::peers::scan_share(&h.state, &share).await.unwrap();
     let recovered = send(&h.app, get("/api/admin/attention", &auth))
         .await
@@ -738,6 +752,37 @@ async fn attention_covers_standalone_local_conditions_and_clears_resolved_source
             .unwrap()["count"],
         2
     );
+    let library_message = items
+        .iter()
+        .find(|item| item["code"] == "library_scan_failed")
+        .unwrap()["message"]
+        .as_str()
+        .unwrap();
+    assert!(library_message.contains("no retry is scheduled"));
+    assert!(library_message.contains("pending file operations"));
+    sqlx::query("UPDATE scan_schedule SET due_at=$1")
+        .bind((chrono::Utc::now() + chrono::Duration::minutes(5)).timestamp_millis())
+        .execute(&h.state.db)
+        .await
+        .unwrap();
+    let scheduled = send(&h.app, get("/api/admin/attention", &auth))
+        .await
+        .json();
+    let scheduled_message = scheduled["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["code"] == "library_scan_failed")
+        .unwrap()["message"]
+        .as_str()
+        .unwrap();
+    assert!(scheduled_message.contains("waiting for the scheduled library sync"));
+    assert!(scheduled_message.contains("synthetic scan failure"));
+    assert!(!scheduled_message.contains("no retry is scheduled"));
+    sqlx::query("UPDATE scan_schedule SET due_at=NULL")
+        .execute(&h.state.db)
+        .await
+        .unwrap();
     let background = send(&h.app, get("/api/admin/operations/background", &auth)).await;
     assert_eq!(background.status, StatusCode::OK, "{}", background.json());
     let background = background.json();

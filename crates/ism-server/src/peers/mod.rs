@@ -584,7 +584,9 @@ pub async fn scan_share(state: &AppState, share: &Share) -> AppResult<()> {
                     } else {
                         "system"
                     };
-                    tracing::warn!(share_id = %share.id, code = %error.code(), reason,
+                    tracing::warn!(share_id = %share.id,
+                        root_id = %share.root_id, share_path = %share.path,
+                        code = %error.code(), error = %crate::error::redact(error.diagnostic()), reason,
                         paths = ?failed_paths,
                         "share scan failed; incomplete paths remain protected");
                     if let Err(persistence) = sqlx::query(
@@ -714,7 +716,10 @@ async fn scan_share_reporting(
     drop(batch);
     task.phase("Enumerating share files");
     let reporter = task.clone();
+    let enumeration_share = share.clone();
+    let dispatch = tracing::dispatcher::get_default(Clone::clone);
     let (found, blocked, mut failure, paths) = tokio::task::spawn_blocking(move || {
+        let _dispatch = tracing::dispatcher::set_default(&dispatch);
         let mut found = Vec::new();
         let mut uncertain = blocked.clone();
         let mut failure = None;
@@ -745,7 +750,13 @@ async fn scan_share_reporting(
                         .and_then(|p| p.to_str())
                     {
                         let rel = rel.replace('\\', "/");
-                        note_scan_path_failure(&mut paths, &rel);
+                        note_scan_path_failure(
+                            &mut paths,
+                            &enumeration_share,
+                            "enumerate",
+                            &rel,
+                            &error,
+                        );
                         uncertain.push(rel);
                         continue;
                     }
@@ -767,7 +778,13 @@ async fn scan_share_reporting(
                 Ok(_) => {}
                 Err(error) => {
                     note_scan_io_failure(&mut failure, error.io_error().map(std::io::Error::kind));
-                    note_scan_path_failure(&mut paths, &rel);
+                    note_scan_path_failure(
+                        &mut paths,
+                        &enumeration_share,
+                        "metadata",
+                        &rel,
+                        &error,
+                    );
                     uncertain.push(rel);
                     continue;
                 }
@@ -830,7 +847,13 @@ async fn scan_share_reporting(
                 Ok(abs) => abs,
                 Err(error) if error.io_kind().is_some() => {
                     note_scan_io_failure(&mut failure, error.io_kind());
-                    note_scan_path_failure(failed_paths, &rel);
+                    note_scan_path_failure(
+                        failed_paths,
+                        &share,
+                        "resolve",
+                        &rel,
+                        error.diagnostic(),
+                    );
                     blocked.insert(rel);
                     continue;
                 }
@@ -848,7 +871,7 @@ async fn scan_share_reporting(
                 }
                 Err(error) => {
                     note_scan_io_failure(&mut failure, Some(error.kind()));
-                    note_scan_path_failure(failed_paths, &rel);
+                    note_scan_path_failure(failed_paths, &share, "metadata", &rel, &error);
                     blocked.insert(rel);
                     continue;
                 }
@@ -875,7 +898,7 @@ async fn scan_share_reporting(
                     return Err(error);
                 }
                 note_scan_io_failure(&mut failure, error.io_kind());
-                note_scan_path_failure(failed_paths, &rel);
+                note_scan_path_failure(failed_paths, &share, "hash", &rel, error.diagnostic());
                 blocked.insert(rel);
             }
         }
@@ -909,7 +932,13 @@ async fn scan_share_reporting(
                 Ok(abs) => abs,
                 Err(error) if error.io_kind().is_some() => {
                     note_scan_io_failure(&mut failure, error.io_kind());
-                    note_scan_path_failure(failed_paths, &rel);
+                    note_scan_path_failure(
+                        failed_paths,
+                        &share,
+                        "resolve_removed",
+                        &rel,
+                        error.diagnostic(),
+                    );
                     blocked.insert(rel);
                     continue;
                 }
@@ -924,7 +953,7 @@ async fn scan_share_reporting(
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => {
                     note_scan_io_failure(&mut failure, Some(error.kind()));
-                    note_scan_path_failure(failed_paths, &rel);
+                    note_scan_path_failure(failed_paths, &share, "metadata_removed", &rel, &error);
                     blocked.insert(rel);
                     continue;
                 }
@@ -974,7 +1003,8 @@ async fn scan_share_reporting(
         ));
     }
     if complete && clear_scan_failure(&state.db, &share.id).await? > 0 {
-        tracing::info!(share_id = %share.id, "share scan recovered after a complete scan");
+        tracing::info!(share_id = %share.id, root_id = %share.root_id, share_path = %share.path,
+            "share scan recovered after a complete scan");
     }
     Ok(complete)
 }
@@ -1059,8 +1089,8 @@ pub async fn verify_worker(state: AppState) {
             Ok(shares) => {
                 for share in shares.iter().filter(|share| share.enabled) {
                     if let Err(error) = verify_share_content(&state, share).await {
-                        tracing::warn!(share = %share.name, code = %error.code(),
-                            "share content verification stopped: {}", error.message());
+                        tracing::warn!(share = %share.name, root_id = %share.root_id, code = %error.code(),
+                            "share content verification stopped: {}", crate::error::redact(error.diagnostic()));
                     }
                 }
             }
@@ -1074,10 +1104,21 @@ fn note_scan_io_failure(failure: &mut Option<bool>, kind: Option<std::io::ErrorK
     *failure = Some(failure.unwrap_or(true) && permission);
 }
 
-fn note_scan_path_failure(paths: &mut Vec<String>, rel: &str) {
+fn note_scan_path_failure(
+    paths: &mut Vec<String>,
+    share: &Share,
+    stage: &str,
+    rel: &str,
+    error: impl std::fmt::Display,
+) {
     let rel = if rel.is_empty() { "." } else { rel };
     if paths.len() < 5 && !paths.iter().any(|path| path == rel) {
         paths.push(rel.to_owned());
+        tracing::warn!(
+            share_id = %share.id, root_id = %share.root_id, share_path = %share.path,
+            stage, path = rel, error = %crate::error::redact(&error.to_string()),
+            "share scan path could not be checked"
+        );
     }
 }
 
@@ -2972,7 +3013,8 @@ pub async fn scan_worker(state: AppState) {
                         .filter(|s| s.enabled && (full || due.contains(&s.id)))
                     {
                         if let Err(e) = scan_share(&state, share).await {
-                            tracing::warn!(share = %share.name, "scan skipped: {}", e.message());
+                            tracing::warn!(share = %share.name, root_id = %share.root_id,
+                                code = %e.code(), "scan skipped: {}", crate::error::redact(e.diagnostic()));
                         }
                     }
                 }
