@@ -44,9 +44,8 @@ services:
       # ISM_SECURE_COOKIES: "true"
       # ISM_LOG: info
 
-    # Optional: join Immich's network so the server can reach Immich's PostgreSQL for the few
-    # writes the Immich API cannot do (see docs/immich-compatibility.md). Leave the database URL
-    # empty in the UI to stay API-only.
+    # Optional: join Immich's network for HTTP API access (see docs/immich-compatibility.md).
+    # ISM never connects to Immich's PostgreSQL.
     # networks: [immich]
 
     read_only: true

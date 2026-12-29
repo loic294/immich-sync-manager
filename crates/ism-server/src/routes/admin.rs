@@ -415,17 +415,6 @@ fn check_server_input(input: &ImmichServerInput) -> AppResult<(String, String)> 
             "the server URL must be http(s)://host[:port]",
         ));
     }
-    if let Some(db_url) = input
-        .database_url
-        .as_deref()
-        .filter(|u| !u.trim().is_empty())
-        && !(db_url.starts_with("postgres://") || db_url.starts_with("postgresql://"))
-    {
-        return Err(AppError::bad_request(
-            "invalid_request",
-            "the database URL must start with postgres://",
-        ));
-    }
     Ok((name.to_owned(), url.to_owned()))
 }
 
@@ -447,30 +436,12 @@ async fn create_server(
 ) -> AppResult<Response> {
     let (name, url) = check_server_input(&input)?;
     let id = new_id("srv");
-    let db_enc = match input
-        .database_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|u| !u.is_empty())
-    {
-        Some(u) => Some(
-            state
-                .secrets
-                .encrypt(registry::DATABASE_URL_PURPOSE, u)
-                .map_err(AppError::internal)?,
-        ),
-        None => None,
-    };
     sqlx::query(
-        "INSERT INTO immich_servers (id, name, url, database_url_enc, direct_writes_enabled, \
-         external_library_move_mode, maintenance_json, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+        "INSERT INTO immich_servers (id, name, url, maintenance_json, created_at) VALUES ($1, $2, $3, $4, $5)",
     )
     .bind(&id)
     .bind(&name)
     .bind(&url)
-    .bind(&db_enc)
-    .bind(input.direct_writes_enabled)
-    .bind(input.external_library_move_mode.as_str())
     .bind(serde_json::to_string(&MaintenanceState::default())?)
     .bind(db::now())
     .execute(&state.db)
@@ -502,29 +473,13 @@ async fn update_server(
 ) -> AppResult<Json<ImmichServerView>> {
     let (name, url) = check_server_input(&input)?;
     let current = registry::server(&state, &id).await?;
-    let connection_changes = url != current.url || input.database_url.is_some();
+    let connection_changes = url != current.url;
     if connection_changes {
         ensure_idle(&current)?;
     }
-    let db_enc = match input.database_url.as_deref().map(str::trim) {
-        None => current.database_url_enc.clone(),
-        Some("") => None,
-        Some(u) => Some(
-            state
-                .secrets
-                .encrypt(registry::DATABASE_URL_PURPOSE, u)
-                .map_err(AppError::internal)?,
-        ),
-    };
-    sqlx::query(
-        "UPDATE immich_servers SET name = $1, url = $2, database_url_enc = $3, direct_writes_enabled = $4, \
-         external_library_move_mode = $5 WHERE id = $6",
-    )
+    sqlx::query("UPDATE immich_servers SET name = $1, url = $2 WHERE id = $3")
         .bind(&name)
         .bind(&url)
-        .bind(&db_enc)
-        .bind(input.direct_writes_enabled)
-        .bind(input.external_library_move_mode.as_str())
         .bind(&id)
         .execute(&state.db)
         .await?;
@@ -550,7 +505,6 @@ async fn delete_server(
             "resolve the pending recovery first",
         ));
     }
-    registry::forget_pool(&state, &id).await;
     sqlx::query("DELETE FROM immich_servers WHERE id = $1")
         .bind(&id)
         .execute(&state.db)
@@ -706,6 +660,7 @@ async fn create_account(
     .await?;
     db::audit(&state.db, &actor(&p), "account.connect", label).await;
     if is_admin {
+        registry::check_compatibility(&state, &server.id).await?;
         if let Err(e) = registry::refresh_libraries(&state, &server).await {
             tracing::warn!(
                 "library refresh after connecting an admin failed: {}",

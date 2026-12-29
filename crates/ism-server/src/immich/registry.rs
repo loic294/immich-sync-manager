@@ -1,19 +1,17 @@
 //! Immich servers and accounts known to this instance, and routing of each change to the
 //! account that owns the affected library.
 
-use ism_core::dto::{DirectWritesReason, ImmichMoveMode, ImmichServerView, MaintenanceView};
+use ism_core::dto::{DirectWritesReason, ImmichServerView, MaintenanceView};
 use ism_core::maintenance::{MaintenanceState, Phase};
 use sqlx::Row;
-use sqlx::postgres::PgPool;
 
 use super::api::{self, Api};
-use super::{SUPPORTED_MIGRATION, SUPPORTED_VERSION, pg};
+use super::files::LibraryApi;
 use crate::error::{AppError, AppResult};
 use crate::files::{STAGING_DIR, TRASH_DIR};
 use crate::state::{AppState, ServerEvent};
 
 pub const API_KEY_PURPOSE: &str = "immich-api-key";
-pub const DATABASE_URL_PURPOSE: &str = "immich-database-url";
 
 /// Library exclusions that keep ISM's own folders out of Immich.
 pub fn exclusion_patterns() -> Vec<String> {
@@ -25,9 +23,6 @@ pub struct Server {
     pub id: String,
     pub name: String,
     pub url: String,
-    pub database_url_enc: Option<String>,
-    pub direct_writes_enabled: bool,
-    pub external_library_move_mode: ImmichMoveMode,
     pub external_library_api_capable: Option<bool>,
     pub version: Option<String>,
     pub compatible: bool,
@@ -37,19 +32,10 @@ pub struct Server {
 
 fn server_from_row(row: &sqlx::postgres::PgRow) -> AppResult<Server> {
     let maintenance: String = row.try_get("maintenance_json")?;
-    let move_mode: String = row.try_get("external_library_move_mode")?;
-    let move_mode = ImmichMoveMode::parse(&move_mode).ok_or_else(|| {
-        AppError::internal(format!(
-            "unknown Immich move mode in stored settings: {move_mode}"
-        ))
-    })?;
     Ok(Server {
         id: row.try_get("id")?,
         name: row.try_get("name")?,
         url: row.try_get("url")?,
-        database_url_enc: row.try_get("database_url_enc")?,
-        direct_writes_enabled: row.try_get("direct_writes_enabled")?,
-        external_library_move_mode: move_mode,
         external_library_api_capable: row.try_get("external_library_api_capable")?,
         version: row.try_get("version")?,
         compatible: row.try_get("compatible")?,
@@ -58,8 +44,7 @@ fn server_from_row(row: &sqlx::postgres::PgRow) -> AppResult<Server> {
     })
 }
 
-const SERVER_COLUMNS: &str = "id, name, url, database_url_enc, direct_writes_enabled, \
-     external_library_move_mode, external_library_api_capable, version, compatible, compatibility_detail, \
+const SERVER_COLUMNS: &str = "id, name, url, external_library_api_capable, version, compatible, compatibility_detail, \
      maintenance_json";
 
 pub async fn servers(state: &AppState) -> AppResult<Vec<Server>> {
@@ -121,28 +106,18 @@ pub async fn server_view(state: &AppState, s: &Server) -> AppResult<ImmichServer
         version: s.version.clone(),
         compatible: s.compatible,
         compatibility_detail: s.compatibility_detail.clone(),
-        database_configured: s.database_url_enc.is_some(),
-        direct_writes_enabled: s.direct_writes_enabled,
-        external_library_move_mode: s.external_library_move_mode,
         external_library_api_capable: s.external_library_api_capable,
         admin_account_id: admin,
         maintenance: maintenance_view(&s.maintenance),
     })
 }
 
-/// Why managed (direct) writes are refused on a server right now; `None` when they can run.
+/// Why managed changes are refused on a server right now; `None` when they can run.
 pub fn write_block(server: &Server) -> Option<(DirectWritesReason, String)> {
-    if !(server.compatible && server.database_url_enc.is_some()) {
+    if !server.compatible {
         return Some((
             DirectWritesReason::NotConfigured,
-            "the Immich compatibility check and database access are required".into(),
-        ));
-    }
-    if server.external_library_move_mode == ImmichMoveMode::DbOnly && !server.direct_writes_enabled
-    {
-        return Some((
-            DirectWritesReason::NotConfigured,
-            "db_only mode requires direct writes to be enabled".into(),
+            "verify Immich API compatibility in Servers".into(),
         ));
     }
     let m = &server.maintenance;
@@ -264,43 +239,30 @@ pub async fn library_owner(state: &AppState, library_id: &str) -> AppResult<Opti
     )
 }
 
-/// A cached connection pool to the server's PostgreSQL database.
-pub async fn pg_pool(state: &AppState, server: &Server) -> AppResult<PgPool> {
-    if let Some(pool) = state.pg_pools.lock().await.get(&server.id) {
-        return Ok(pool.clone());
-    }
-    let enc = server.database_url_enc.as_deref().ok_or_else(|| {
+pub async fn library_api(
+    state: &AppState,
+    server: &Server,
+    library_id: &str,
+) -> AppResult<LibraryApi> {
+    let owner = library_owner(state, library_id).await?.ok_or_else(|| {
         AppError::conflict(
-            "direct_writes_unavailable",
-            "no database connection configured",
+            "library_unknown",
+            "refresh Immich libraries to verify their owners",
         )
     })?;
-    let url = state
-        .secrets
-        .decrypt(DATABASE_URL_PURPOSE, enc)
-        .map_err(|_| AppError::internal("cannot decrypt the database connection"))?;
-    let pool = pg::connect(&url).await.map_err(|e| {
-        AppError::conflict(
-            "direct_writes_unavailable",
-            format!("database: {}", crate::error::redact(&e.to_string())),
-        )
-    })?;
-    state
-        .pg_pools
-        .lock()
-        .await
-        .insert(server.id.clone(), pool.clone());
-    Ok(pool)
+    Ok(LibraryApi {
+        apis: admin_api_candidates(state, server)
+            .await?
+            .into_iter()
+            .map(|candidate| candidate.api)
+            .collect(),
+        owner_api: api_as_user(state, server, &owner).await?,
+        library_id: library_id.to_owned(),
+        owner_id: owner,
+    })
 }
 
-pub async fn forget_pool(state: &AppState, server_id: &str) {
-    if let Some(pool) = state.pg_pools.lock().await.remove(server_id) {
-        pool.close().await;
-    }
-}
-
-/// Checks version and schema, then records the result. Direct writes stay disabled unless both
-/// match exactly.
+/// Records API compatibility without connecting to Immich's database or pinning its version.
 pub async fn check_compatibility(state: &AppState, server_id: &str) -> AppResult<Server> {
     crate::activity::observe(
         state,
@@ -309,7 +271,7 @@ pub async fn check_compatibility(state: &AppState, server_id: &str) -> AppResult
         server_id,
         Some("/servers"),
         |task| async move {
-            task.phase("Checking Immich version, database schema and API capabilities");
+            task.phase("Checking Immich API connectivity and capabilities");
             check_compatibility_inner(state, server_id).await
         },
     )
@@ -319,43 +281,31 @@ pub async fn check_compatibility(state: &AppState, server_id: &str) -> AppResult
 async fn check_compatibility_inner(state: &AppState, server_id: &str) -> AppResult<Server> {
     let server = server(state, server_id).await?;
     let (version, mut problems) = match api::server_version(&state.http, &server.url).await {
-        Ok(v) => {
-            let mut p = Vec::new();
-            if v != SUPPORTED_VERSION {
-                p.push(format!(
-                    "Immich {v} is not supported (needs {SUPPORTED_VERSION})"
-                ));
-            }
-            (Some(v), p)
-        }
+        Ok(v) => (Some(v), Vec::new()),
         Err(e) => (None, vec![crate::error::redact(&e.to_string())]),
     };
-    if server.database_url_enc.is_some() {
-        forget_pool(state, &server.id).await;
-        match pg_pool(state, &server).await {
-            Ok(pool) => match pg::latest_migration(&pool).await {
-                Ok(Some(name)) if name == SUPPORTED_MIGRATION => {}
-                Ok(Some(name)) => problems.push(format!("unexpected database schema ({name})")),
-                Ok(None) => problems.push("database has no Immich migrations".into()),
-                Err(e) => problems.push(format!(
-                    "database: {}",
-                    crate::error::redact(&e.to_string())
-                )),
-            },
-            Err(e) => problems.push(e.message().to_owned()),
+    let external_library_api_capable = match managed_file_api_capable(state, &server).await {
+        Ok(true) => Some(true),
+        Ok(false) => {
+            problems.push(
+                "required external-library file APIs are unavailable; update the Immich fork"
+                    .into(),
+            );
+            Some(false)
         }
-    } else {
-        problems.push("no database connection configured; direct writes are off".into());
-    }
+        Err(error) => {
+            problems.push(error.message().to_owned());
+            None
+        }
+    };
     let compatible = problems.is_empty();
     let detail = if compatible {
-        format!("Immich {SUPPORTED_VERSION}, schema verified")
+        format!(
+            "Immich {}, API access verified",
+            version.as_deref().unwrap_or("unknown")
+        )
     } else {
         problems.join("; ")
-    };
-    let external_library_api_capable = match admin_api(state, &server).await {
-        Ok(api) => api.external_library_api_capable().await.ok(),
-        Err(_) => None,
     };
     sqlx::query(
         "UPDATE immich_servers SET version = $1, compatible = $2, compatibility_detail = $3, \
@@ -369,6 +319,22 @@ async fn check_compatibility_inner(state: &AppState, server_id: &str) -> AppResu
     .execute(&state.db)
     .await?;
     self::server(state, server_id).await
+}
+
+async fn managed_file_api_capable(state: &AppState, server: &Server) -> AppResult<bool> {
+    let mut last_error = None;
+    for candidate in admin_api_candidates(state, server).await? {
+        match candidate.api.managed_file_api_capable().await {
+            Err(error @ api::ApiError::Status { status: 403, .. }) => last_error = Some(error),
+            result => return result.map_err(Into::into),
+        }
+    }
+    Err(last_error.map(Into::into).unwrap_or_else(|| {
+        AppError::conflict(
+            "admin_account_required",
+            "no administrator could verify the required Immich APIs",
+        )
+    }))
 }
 
 /// Reloads the server's libraries (admin view) and adds ISM's exclusion patterns where missing.

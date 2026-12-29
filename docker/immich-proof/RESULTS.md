@@ -1,5 +1,8 @@
 # Immich v3.4.1 proof results
 
+Historical results for the removed SQL implementation. These do not validate the current API-only
+implementation; the executable database-writing harness has been removed.
+
 Run of `docker/immich-proof/run.sh` on 2026-11-14 against stock `immich-server:v3.4.1`, the pinned
 Immich Postgres image and Valkey (no machine learning). Synthetic data only. Exit code 0.
 

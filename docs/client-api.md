@@ -63,7 +63,7 @@ blocked). `direct_writes` is one of:
 
 | Value | Meaning |
 |---|---|
-| `enabled` | The root is inside an Immich external library and managed writes can run now. Moves, renames, folder moves, trash and uploads run under the library write barrier (see [immich-compatibility.md](immich-compatibility.md) and the proof in `docker/immich-proof/RESULTS.md`). |
+| `enabled` | The root is inside an Immich external library and managed API writes can run now. Moves, renames, folder moves, trash and uploads run under the library write barrier (see [immich-compatibility.md](immich-compatibility.md)). |
 | `not_linked` | The root is not inside any Immich library. Plain file operations are allowed; there is no Immich side to update. |
 | `blocked` | The root is linked, but Immich-linked writes are refused. Downloads keep working. |
 
@@ -71,7 +71,7 @@ blocked). `direct_writes` is one of:
 
 | Reason | Cause | Writes fail with |
 |---|---|---|
-| `not_configured` | Compatibility check/database access missing, or `db_only` selected without direct writes | `direct_writes_unavailable` |
+| `not_configured` | Required Immich API compatibility has not been verified | `direct_writes_unavailable` |
 | `unknown_server` | The root points to an Immich server that is no longer registered | `direct_writes_unavailable` |
 | `drift` | Immich's watcher or scheduled scan was turned back on | `maintenance_blocked` |
 | `maintenance` | The library queue could not be paused or resumed | `maintenance_blocked` |
@@ -159,7 +159,7 @@ path:
 
 `path` defaults to the root. `limit` is 1-5000 (default 1000). While `next` is not `null`, pass it
 as `after` to get the next page. `linked: false` (with no assets) means the root is not inside an
-Immich library. `503 immich_unavailable` means the Immich database cannot be read right now.
+Immich library. `503 immich_unavailable` means the Immich API cannot be read right now.
 
 ## Downloading content
 
@@ -398,5 +398,5 @@ automatically.
 | `destination_exists` | Target already exists |
 | `direct_writes_unavailable` | Immich compatibility gate not passed or disabled for that root |
 | `owner_transfer_required` / `owner_transfer_blocked` | Cross-owner move needs approval / is unsafe |
-| `immich_unavailable` | The Immich database cannot be read (`/assets`); retry later |
+| `immich_unavailable` | The Immich API cannot be read (`/assets`); retry later |
 | `maintenance_blocked` | Immich's library queue could not be paused and confirmed idle, or its watcher/scheduled scan was turned back on; nothing was changed |

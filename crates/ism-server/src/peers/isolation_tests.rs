@@ -496,7 +496,7 @@ async fn operation_waiting_for_maintenance_does_not_hold_share_scans() {
     // Server two's barrier is still being prepared, so admission keeps the operation waiting.
     let mut preparing = MaintenanceState::default();
     preparing.begin_prepare();
-    sqlx::query("INSERT INTO immich_servers(id,name,url,database_url_enc,direct_writes_enabled,version,compatible,maintenance_json,created_at) VALUES('two','two','https://two.example','unused',true,'3.4.1',true,$1,$2)")
+    sqlx::query("INSERT INTO immich_servers(id,name,url,version,compatible,maintenance_json,created_at) VALUES('two','two','https://two.example','4.0.1',true,$1,$2)")
         .bind(serde_json::to_string(&preparing).unwrap()).bind(crate::db::now()).execute(&b.state.db).await.unwrap();
     sqlx::query("INSERT INTO mappings(root_id,name,container_path,server_id,created_at) VALUES('other','Other',$1,'two',$2)")
         .bind(other.to_string_lossy().as_ref()).bind(crate::db::now()).execute(&b.state.db).await.unwrap();

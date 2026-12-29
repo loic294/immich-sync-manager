@@ -739,7 +739,7 @@ async fn fill_asset_ids_reporting(
         return Ok(0);
     }
     let server = crate::immich::registry::server(state, server_id).await?;
-    let mut lookup = AssetLookup::new(state, &server, library_id).await;
+    let mut lookup = AssetLookup::new(state, &server, library_id).await?;
     let mut filled = 0;
     let total = waiting.len() as u64;
     for (done, (request_json, operation_id, index)) in waiting.into_iter().enumerate() {
@@ -767,7 +767,7 @@ async fn fill_asset_ids_reporting(
         else {
             continue;
         };
-        let Some(asset_id) = lookup.find(&path).await else {
+        let Some(asset_id) = lookup.find(&path).await? else {
             continue;
         };
         let updated = sqlx::query(
@@ -791,11 +791,9 @@ async fn fill_asset_ids_reporting(
     Ok(filled)
 }
 
-/// Finds assets by original path: in Immich's database when ISM can read it, otherwise through
-/// the API as the library owner (searches only return the caller's own assets).
+/// Finds exact asset references through the managed library API.
 struct AssetLookup {
-    pg: Option<sqlx::PgPool>,
-    api: Option<crate::immich::api::Api>,
+    api: crate::immich::files::LibraryApi,
 }
 
 impl AssetLookup {
@@ -803,30 +801,21 @@ impl AssetLookup {
         state: &AppState,
         server: &crate::immich::registry::Server,
         library_id: &str,
-    ) -> Self {
+    ) -> AppResult<Self> {
         use crate::immich::registry;
-        let pg = if server.database_url_enc.is_some() {
-            registry::pg_pool(state, server).await.ok()
-        } else {
-            None
-        };
-        let api = match registry::library_owner(state, library_id).await {
-            Ok(Some(owner)) => registry::api_as_user(state, server, &owner).await.ok(),
-            _ => None,
-        };
-        Self { pg, api }
+        Ok(Self {
+            api: registry::library_api(state, server, library_id).await?,
+        })
     }
 
-    async fn find(&mut self, path: &str) -> Option<String> {
-        if let Some(pool) = &self.pg
-            && let Ok(mut conn) = pool.acquire().await
-            && let Ok(found) = crate::immich::pg::asset_by_path(&mut conn, path).await
-        {
-            return found.map(|asset| asset.id);
+    async fn find(&mut self, path: &str) -> AppResult<Option<String>> {
+        let asset = self.api.asset_by_path(path).await?;
+        if asset.as_ref().is_some_and(|asset| asset.trashed) {
+            return Err(AppError::conflict(
+                "asset_identity_changed",
+                "published path references a trashed asset",
+            ));
         }
-        match &self.api {
-            Some(api) => api.asset_id_by_path(path).await.ok().flatten(),
-            None => None,
-        }
+        Ok(asset.map(|asset| asset.id))
     }
 }

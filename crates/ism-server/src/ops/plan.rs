@@ -1,7 +1,7 @@
 //! Turns one requested action into a checked plan of compensable steps.
 //!
 //! Plans are computed for previews and again right before execution (inside the maintenance
-//! window), so execution always works from the current state of disk and database.
+//! window), so execution always works from the current state of disk and Immich's APIs.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -15,12 +15,11 @@ use ism_core::dto::{
 };
 use ism_core::paths::{RelPath, split_ext};
 use ism_core::sidecar::{CompanionRole, companions_of, is_companion_name, renamed_companion};
-use sqlx::PgConnection;
 
 use crate::auth::Principal;
 use crate::error::{AppError, AppResult};
 use crate::files::{self, Root, STAGING_DIR, TRASH_DIR};
-use crate::immich::pg::{self, AssetRow};
+use crate::immich::files::{Asset as AssetRow, LibraryApi, Sidecar as SidecarRow};
 use crate::immich::registry::{self, Server};
 use crate::state::AppState;
 
@@ -33,15 +32,19 @@ pub struct FsMove {
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub enum DbStep {
+pub enum SidecarStep {
     MoveSidecar {
         file_id: String,
         from: String,
         to: String,
+        #[serde(default)]
+        asset: Option<AssetRow>,
+        #[serde(default)]
+        destination: Option<AssetRow>,
     },
     RemoveSidecar {
-        sidecar: pg::SidecarRow,
-        asset: pg::AssetRow,
+        sidecar: SidecarRow,
+        asset: AssetRow,
     },
 }
 
@@ -129,8 +132,8 @@ pub struct Plan {
     pub warnings: Vec<Issue>,
     /// File-system and API steps, in order. Each completed step can be undone except `Remove`.
     pub steps: Vec<Step>,
-    /// One database transaction per server, committed after all steps succeeded.
-    pub db: BTreeMap<String, Vec<DbStep>>,
+    /// Guarded API association changes after originals have moved.
+    pub sidecars: BTreeMap<String, Vec<SidecarStep>>,
     pub changes: Vec<Change>,
     pub trash_new: Option<TrashRecord>,
     /// `(trash_id, "restored" | "purged")`.
@@ -343,13 +346,15 @@ impl<'a> Ctx<'a> {
         Ok(out)
     }
 
-    async fn conn(&self, server: &Server) -> AppResult<sqlx::pool::PoolConnection<sqlx::Postgres>> {
-        let pool = registry::pg_pool(self.state, server).await?;
-        Ok(pool.acquire().await?)
+    async fn library_api(&self, server: &Server, root: &Root) -> AppResult<LibraryApi> {
+        let library = root.library_id.as_deref().ok_or_else(|| {
+            AppError::conflict("library_unknown", "root has no mapped Immich library")
+        })?;
+        registry::library_api(self.state, server, library).await
     }
 }
 
-/// The Immich side of a root: its server, when direct writes are possible.
+/// The Immich side of a root: its server, when managed API changes are possible.
 fn immich_side<'c>(ctx: &'c Ctx<'_>, root: &Root, plan: &mut Plan) -> Option<&'c Server> {
     let server_id = root.server_id.as_ref()?;
     let Some(server) = ctx.server(server_id) else {
@@ -368,7 +373,7 @@ fn immich_side<'c>(ctx: &'c Ctx<'_>, root: &Root, plan: &mut Plan) -> Option<&'c
             plan.block(
                 "direct_writes_unavailable",
                 format!(
-                    "changes to '{}' need the Immich compatibility check and direct writes",
+                    "changes to '{}' need a successful Immich API compatibility check",
                     root.name
                 ),
             );
@@ -640,21 +645,31 @@ async fn plan_move_file(
         );
         return Ok(());
     };
-    let mut conn = ctx.conn(server).await?;
-    let Some(asset) = pg::asset_by_path(&mut conn, &from_path).await? else {
+    let api = ctx.library_api(server, src_root).await?;
+    let Some(asset) = api.asset_by_path(&from_path).await? else {
         plan.warn(
             "not_in_immich",
             "Immich has not imported this file yet; the next scan picks it up",
         );
         return Ok(());
     };
-    if pg::asset_by_path(&mut conn, &to_path).await?.is_some() {
+    let destination_api = ctx.library_api(server, dst_root).await?;
+    if destination_api.asset_by_path(&to_path).await?.is_some() {
         plan.block(
             "destination_exists",
             "Immich already has an asset at the target path",
         );
     }
     plan.asset_id = Some(asset.id.clone());
+    let owner_change = owner_change(ctx, plan, server, &asset, dst_root).await?;
+    let mut destination_asset = asset.clone();
+    destination_asset.original_path = to_path.clone();
+    if let Some(library) = &dst_root.library_id {
+        destination_asset.library_id = Some(library.clone());
+    }
+    if let Some((_, owner)) = &owner_change {
+        destination_asset.owner_id = owner.clone();
+    }
     let mut steps = Vec::new();
     for (i, (from_name, to_name, _, shared)) in group.iter().enumerate().skip(1) {
         let (Some(cf), Some(ct)) = (
@@ -667,26 +682,27 @@ async fn plan_move_file(
         ) else {
             continue;
         };
-        if let Some(sidecar) = pg::sidecar_by_path(&mut conn, &cf).await?
-            && sidecar.asset_id == asset.id
-        {
+        for (sidecar, linked_asset) in api.managed_references(&cf, false).await?.sidecars {
+            if linked_asset.id != asset.id {
+                continue;
+            }
             if *shared {
                 plan.warn(
                     "shared_sidecar",
                     format!("{from_name} stays linked to its original location"),
                 );
             } else {
-                steps.push(DbStep::MoveSidecar {
+                steps.push(SidecarStep::MoveSidecar {
                     file_id: sidecar.id,
-                    from: cf,
-                    to: ct,
+                    from: cf.clone(),
+                    to: ct.clone(),
+                    asset: Some(asset.clone()),
+                    destination: Some(destination_asset.clone()),
                 });
                 plan.files[i].role = FileRole::Sidecar;
             }
         }
     }
-    let owner_change =
-        owner_change(ctx, plan, &mut conn, server, &asset, dst_root, &mut steps).await?;
     plan.steps.push(Step::Api(ApiStep {
         kind: ApiKind::SyncMove {
             source_library_id: asset.library_id.clone().unwrap_or_default(),
@@ -702,21 +718,18 @@ async fn plan_move_file(
         ids: Vec::new(),
     }));
     if !steps.is_empty() {
-        plan.db.insert(server.id.clone(), steps);
+        plan.sidecars.insert(server.id.clone(), steps);
     }
     Ok(())
 }
 
 /// Adds library/owner changes when the target belongs to another Immich library.
-#[allow(clippy::too_many_arguments)]
 async fn owner_change(
     ctx: &Ctx<'_>,
     plan: &mut Plan,
-    conn: &mut PgConnection,
     server: &Server,
     asset: &AssetRow,
     dst_root: &Root,
-    steps: &mut Vec<DbStep>,
 ) -> AppResult<Option<(String, String)>> {
     let target_library = dst_root.library_id.clone();
     let owner_label = registry::account_label(ctx.state, &server.id, &asset.owner_id).await;
@@ -761,11 +774,7 @@ async fn owner_change(
                 "this credential may not transfer asset ownership",
             );
         }
-        for reason in pg::transfer_blockers(conn, asset).await? {
-            plan.block("owner_transfer_blocked", reason);
-        }
     }
-    let _ = steps;
     Ok(Some((asset.owner_id.clone(), to_owner)))
 }
 
@@ -868,26 +877,44 @@ async fn plan_move_folder(
     ) else {
         return Ok(());
     };
-    let mut conn = ctx.conn(server).await?;
+    let api = ctx.library_api(server, src_root).await?;
+    let destination_api = ctx.library_api(server, dst_root).await?;
     let rebase = |path: &str| format!("{to_prefix}{}", &path[from_prefix.len()..]);
     let mut steps = Vec::new();
-    let assets = pg::assets_under(&mut conn, &from_prefix).await?;
-    if !pg::assets_under(&mut conn, &to_prefix).await?.is_empty() {
+    let references = api.managed_references(&from_prefix, true).await?;
+    let assets = references.assets;
+    if !destination_api.assets_under(&to_prefix).await?.is_empty() {
         plan.block(
             "destination_exists",
             "Immich already has assets under the target folder",
         );
     }
-    for sidecar in pg::sidecars_under(&mut conn, &from_prefix).await? {
-        steps.push(DbStep::MoveSidecar {
+    for (sidecar, asset) in references.sidecars {
+        let mut destination = asset.clone();
+        if assets.iter().any(|original| original.id == asset.id) {
+            destination.original_path = rebase(&asset.original_path);
+            destination.library_id = dst_root.library_id.clone();
+            if let Some(library) = &dst_root.library_id {
+                destination.owner_id = registry::library_owner(ctx.state, library)
+                    .await?
+                    .ok_or_else(|| {
+                        AppError::conflict("library_unknown", "target library owner is unknown")
+                    })?;
+            }
+        } else if src_root.library_id != dst_root.library_id {
+            plan.block("sidecar_link_outside_folder", "a sidecar belongs to an original outside this folder; move them together across libraries");
+            continue;
+        }
+        steps.push(SidecarStep::MoveSidecar {
             to: rebase(&sidecar.path),
             from: sidecar.path,
             file_id: sidecar.id,
+            asset: Some(asset),
+            destination: Some(destination),
         });
     }
     for asset in &assets {
-        let owner_change =
-            owner_change(ctx, plan, &mut conn, server, asset, dst_root, &mut steps).await?;
+        let owner_change = owner_change(ctx, plan, server, asset, dst_root).await?;
         plan.steps.push(Step::Api(ApiStep {
             kind: ApiKind::SyncMove {
                 source_library_id: asset.library_id.clone().unwrap_or_default(),
@@ -911,7 +938,7 @@ async fn plan_move_folder(
             format!("{} assets move ({changed} change owner)", assets.len()),
         );
     }
-    plan.db.insert(server.id.clone(), steps);
+    plan.sidecars.insert(server.id.clone(), steps);
     Ok(())
 }
 
@@ -1226,16 +1253,8 @@ async fn plan_trash(
         let prefix = root
             .immich_path(&RelPath::root())
             .ok_or_else(|| AppError::invalid_location("sidecar has no mapped root"))?;
-        let mut conn = ctx.conn(server).await?;
-        for sidecar in pg::sidecars_at_path(&mut conn, &path).await? {
-            let asset = pg::asset_by_id(&mut conn, &sidecar.asset_id)
-                .await?
-                .ok_or_else(|| {
-                    AppError::conflict(
-                        "sidecar_owner_unverified",
-                        "sidecar owning asset is missing",
-                    )
-                })?;
+        let api = ctx.library_api(server, root).await?;
+        for (sidecar, asset) in api.references(&path, false).await?.sidecars {
             if asset.library_id.as_deref() != Some(library)
                 || asset.owner_id != owner
                 || !asset
@@ -1247,10 +1266,10 @@ async fn plan_trash(
                     "sidecar association is outside the admitted library root",
                 ));
             }
-            plan.db
+            plan.sidecars
                 .entry(server.id.clone())
                 .or_default()
-                .push(DbStep::RemoveSidecar { sidecar, asset });
+                .push(SidecarStep::RemoveSidecar { sidecar, asset });
         }
     }
     let mut asset_ids = Vec::new();
@@ -1259,19 +1278,16 @@ async fn plan_trash(
         && let Some(server) = immich_side(ctx, root, plan)
         && let Some(immich_path) = root.immich_path(&rel)
     {
-        let mut conn = ctx.conn(server).await?;
+        let api = ctx.library_api(server, root).await?;
         let assets = if folder {
-            pg::assets_under(&mut conn, &immich_path).await?
+            api.assets_under(&immich_path).await?
         } else {
-            pg::asset_by_path(&mut conn, &immich_path)
-                .await?
-                .into_iter()
-                .collect()
+            api.asset_by_path(&immich_path).await?.into_iter().collect()
         };
         asset_ids = assets.iter().map(|a| a.id.clone()).collect();
         if let Some(expected) = expected_asset_id {
-            let matches = pg::asset_identity_matches(&mut conn, &immich_path, expected).await?
-                && asset_ids.first().is_some_and(|id| id == expected);
+            let matches =
+                asset_ids.len() == 1 && asset_ids.first().is_some_and(|id| id == expected);
             if !matches {
                 return Err(AppError::conflict(
                     "asset_identity_changed",
@@ -1303,19 +1319,6 @@ async fn plan_trash(
         }
         api_steps.append(&mut plan.steps);
         plan.steps = api_steps;
-        for asset in &assets {
-            if let Some(library_id) = &asset.library_id {
-                plan.steps.push(Step::Api(ApiStep {
-                    kind: ApiKind::SyncRemove {
-                        library_id: library_id.clone(),
-                        path: asset.original_path.clone(),
-                    },
-                    server_id: server.id.clone(),
-                    owner: asset.owner_id.clone(),
-                    ids: vec![asset.id.clone()],
-                }));
-            }
-        }
     }
     if expected_asset_id.is_some() && !identity_checked {
         plan.block(
@@ -1413,10 +1416,10 @@ async fn trash_assets(
     let Some(server) = immich_side(ctx, root, plan) else {
         return Ok((None, Vec::new()));
     };
-    let mut conn = ctx.conn(server).await?;
+    let api = ctx.library_api(server, root).await?;
     let mut found = Vec::new();
     for id in &row.asset_ids {
-        if let Some(a) = pg::asset_by_id(&mut conn, id).await? {
+        if let Some(a) = api.asset_by_id(id).await? {
             found.push(a);
         }
     }

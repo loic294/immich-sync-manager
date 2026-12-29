@@ -106,6 +106,19 @@ impl Respond for FakeImmich {
                     .collect();
                 ResponseTemplate::new(200).set_body_json(json!({ "assets": { "items": items } }))
             }
+            ("POST", s) if s.starts_with("/api/libraries/") && s.ends_with("/files/references") => {
+                let body: Value = serde_json::from_slice(&req.body).unwrap();
+                let path = body["path"].as_str().unwrap();
+                let library = s.split('/').nth(3).unwrap();
+                let assets: Vec<Value> = self.assets.lock().unwrap().iter()
+                    .filter(|(candidate, _)| candidate == path || body["recursive"] == true && candidate.starts_with(&format!("{}/", path.trim_end_matches('/'))))
+                    .map(|(path, id)| json!({
+                        "id":id,"originalPath":path,"ownerId":"u1","libraryId":library,
+                        "isTrashed":false,"livePhotoVideoId":null,"stackId":null,"duplicateId":null
+                    })).collect();
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"assets":assets,"sidecars":[],"nextCursor":null}))
+            }
             ("POST", s) if s.starts_with("/api/libraries/") && s.ends_with("/scan") => {
                 ResponseTemplate::new(204)
             }

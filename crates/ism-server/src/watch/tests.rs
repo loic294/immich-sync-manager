@@ -346,7 +346,9 @@ async fn only_unhandled_folders_are_scanned_and_scopes_are_coalesced() {
     Mock::given(method("POST"))
         .and(path("/api/libraries/lib1/files/add"))
         .and(body_json(json!({ "path": "/library/trip/new.jpg" })))
-        .respond_with(ResponseTemplate::new(405))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+            "message":"Added file is not a supported image or video"
+        })))
         .with_priority(1)
         .expect(1)
         .mount(&server)
@@ -1122,7 +1124,9 @@ async fn due_scans_wait_for_the_write_barrier() {
     .unwrap();
     Mock::given(method("POST"))
         .and(path("/api/libraries/lib1/files/add"))
-        .respond_with(ResponseTemplate::new(405))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+            "message":"Added file is not a supported image or video"
+        })))
         .with_priority(1)
         .expect(1)
         .mount(&server)

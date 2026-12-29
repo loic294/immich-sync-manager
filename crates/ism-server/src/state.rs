@@ -83,7 +83,6 @@ pub struct Inner {
     pub share_changes: std::sync::Mutex<HashMap<String, std::time::Instant>>,
     /// Wakes the share scanner when `share_changes` gains an entry.
     pub share_wake: Notify,
-    pub pg_pools: Mutex<HashMap<String, PgPool>>,
     /// Serialises read-modify-write of the per-server maintenance state.
     pub maintenance_lock: Mutex<()>,
     /// Immich servers that recently failed to answer, so work for them is put off right away
@@ -161,7 +160,6 @@ impl AppState {
             mapping_sync_wake: Notify::new(),
             share_changes: std::sync::Mutex::new(HashMap::new()),
             share_wake: Notify::new(),
-            pg_pools: Mutex::new(HashMap::new()),
             maintenance_lock: Mutex::new(()),
             immich_breaker: std::sync::Mutex::new(HashMap::new()),
             replication_operation_lock,

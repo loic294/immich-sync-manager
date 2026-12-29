@@ -3665,9 +3665,6 @@ async fn immich_writes_are_enabled_for_a_ready_server() {
         id: "server".into(),
         name: "Example".into(),
         url: "https://immich.example".into(),
-        database_url_enc: Some("encrypted".into()),
-        direct_writes_enabled: true,
-        external_library_move_mode: ism_core::dto::ImmichMoveMode::ApiWithDbFallback,
         external_library_api_capable: Some(true),
         version: Some("3.4.1".into()),
         compatible: true,
@@ -3686,9 +3683,6 @@ async fn unresolved_recoveries_do_not_refuse_other_changes_on_the_server() {
         id: "server".into(),
         name: "Example".into(),
         url: "https://immich.example".into(),
-        database_url_enc: Some("encrypted".into()),
-        direct_writes_enabled: true,
-        external_library_move_mode: ism_core::dto::ImmichMoveMode::ApiWithDbFallback,
         external_library_api_capable: Some(true),
         version: Some("3.4.1".into()),
         compatible: true,
@@ -3699,32 +3693,26 @@ async fn unresolved_recoveries_do_not_refuse_other_changes_on_the_server() {
 }
 
 #[tokio::test]
-async fn immich_move_mode_controls_direct_write_requirement() {
+async fn immich_api_compatibility_controls_managed_changes() {
     let server = crate::immich::registry::Server {
         id: "server".into(),
         name: "Example".into(),
         url: "https://immich.example".into(),
-        database_url_enc: Some("encrypted".into()),
-        direct_writes_enabled: false,
-        external_library_move_mode: ism_core::dto::ImmichMoveMode::ApiOnly,
         external_library_api_capable: Some(true),
-        version: Some("3.4.1".into()),
+        version: Some("4.0.1".into()),
         compatible: true,
         compatibility_detail: None,
         maintenance: ism_core::maintenance::MaintenanceState::default(),
     };
     assert_eq!(crate::immich::registry::write_block(&server), None);
 
-    let mut db_only = server;
-    db_only.external_library_move_mode = ism_core::dto::ImmichMoveMode::DbOnly;
-    assert!(crate::immich::registry::write_block(&db_only).is_some());
-
-    db_only.external_library_move_mode = ism_core::dto::ImmichMoveMode::ApiWithDbFallback;
-    assert_eq!(crate::immich::registry::write_block(&db_only), None);
+    let mut unverified = server;
+    unverified.compatible = false;
+    assert!(crate::immich::registry::write_block(&unverified).is_some());
 }
 
 #[tokio::test]
-async fn migrated_server_defaults_to_api_with_db_fallback() {
+async fn new_server_requires_an_api_check() {
     let h = harness().await;
     sqlx::query(
         "INSERT INTO immich_servers (id, name, url, maintenance_json, created_at) \
@@ -3739,10 +3727,7 @@ async fn migrated_server_defaults_to_api_with_db_fallback() {
     let server = crate::immich::registry::server(&h.state, "mode-default")
         .await
         .unwrap();
-    assert_eq!(
-        server.external_library_move_mode,
-        ism_core::dto::ImmichMoveMode::ApiWithDbFallback
-    );
+    assert!(!server.compatible);
     assert_eq!(server.external_library_api_capable, None);
 }
 
@@ -3751,7 +3736,7 @@ async fn an_empty_library_folder_does_not_require_immich_queue_access() {
     let h = harness().await;
     h.map_root().await;
     // Empty folders do not change Immich assets or require a queue pause.
-    sqlx::query("INSERT INTO immich_servers (id, name, url, database_url_enc, direct_writes_enabled, version, compatible, maintenance_json, created_at) VALUES ('server', 'Example', 'https://immich.example', 'encrypted', TRUE, '3.4.1', TRUE, $1, $2)")
+    sqlx::query("INSERT INTO immich_servers (id, name, url, version, compatible, maintenance_json, created_at) VALUES ('server', 'Example', 'https://immich.example', '4.0.1', TRUE, $1, $2)")
         .bind(serde_json::to_string(&ism_core::maintenance::MaintenanceState::default()).unwrap())
         .bind(crate::db::now())
         .execute(&h.state.db)
@@ -3805,7 +3790,7 @@ async fn a_move_into_an_immich_library_schedules_an_import_scan() {
         .execute(&h.state.db)
         .await
         .unwrap();
-    sqlx::query("UPDATE immich_servers SET direct_writes_enabled = TRUE, database_url_enc = 'unused' WHERE id = 's1'")
+    sqlx::query("UPDATE immich_servers SET compatible = TRUE WHERE id = 's1'")
         .execute(&h.state.db)
         .await
         .unwrap();
@@ -3964,7 +3949,7 @@ async fn ila_trash_requires_asset_identity_and_rejects_legacy_retry() {
     assert_eq!(retry.status, StatusCode::CONFLICT);
     assert_eq!(retry.json()["error"]["code"], "idempotency_key_conflict");
 
-    sqlx::query("INSERT INTO immich_servers (id, name, url, direct_writes_enabled, maintenance_json, created_at) VALUES ('server', 'Example', 'https://immich.example', FALSE, $1, $2)")
+    sqlx::query("INSERT INTO immich_servers (id, name, url, maintenance_json, created_at) VALUES ('server', 'Example', 'https://immich.example', $1, $2)")
         .bind(serde_json::to_string(&ism_core::maintenance::MaintenanceState::default()).unwrap())
         .bind(crate::db::now())
         .execute(&h.state.db)
@@ -4271,6 +4256,72 @@ async fn move_group_trash_and_restore() {
         b"jpeg"
     );
     assert!(h.root.join("2024/Trip/b.jpg.xmp").is_file());
+}
+
+#[tokio::test]
+async fn linked_trash_keeps_asset_identity_instead_of_removing_the_asset() {
+    let h = harness().await;
+    h.map_root().await;
+    std::fs::write(h.root.join("2024/a.jpg"), b"synthetic photo").unwrap();
+    let (server, fake) = crate::maintenance::tests::fake_server(&h.state).await;
+    fake.assets
+        .lock()
+        .unwrap()
+        .push(("/library/photos/2024/a.jpg".into(), "asset-1".into()));
+    sqlx::query("INSERT INTO immich_libraries(id,server_id,name,owner_user_id,import_paths_json,refreshed_at)
+        VALUES('lib1','s1','Synthetic library','u1','[\"/library/photos\"]',$1)")
+        .bind(crate::db::now()).execute(&h.state.db).await.unwrap();
+    sqlx::query("UPDATE mappings SET server_id='s1',library_id='lib1',immich_import_path='/library/photos' WHERE root_id='photos'")
+        .execute(&h.state.db).await.unwrap();
+    wiremock::Mock::given(wiremock::matchers::method("DELETE"))
+        .and(wiremock::matchers::path("/api/assets"))
+        .and(wiremock::matchers::body_json(
+            json!({"ids":["asset-1"],"force":false}),
+        ))
+        .respond_with(wiremock::ResponseTemplate::new(204))
+        .expect(1)
+        .mount(&server)
+        .await;
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path("/api/libraries/lib1/files/remove"))
+        .respond_with(wiremock::ResponseTemplate::new(204))
+        .with_priority(1)
+        .expect(0)
+        .mount(&server)
+        .await;
+    let bearer = h.token(&["read", "trash"]).await;
+    let body = json!({"idempotency_key":"api-only-trash","actions":[
+        {"kind":"trash","source":{"root_id":"photos","path":"2024/a.jpg"}}
+    ]});
+    let response = send(
+        &h.app,
+        json_req(
+            "POST",
+            "/api/v1/operations",
+            &[("authorization", &bearer)],
+            &body,
+        ),
+    )
+    .await;
+    assert_eq!(
+        response.status,
+        StatusCode::ACCEPTED,
+        "{:?}",
+        response.json()
+    );
+    let id = response.json()["operation_id"].as_str().unwrap().to_owned();
+    let done = h.wait_finished(&bearer, &id).await;
+    assert_eq!(done["status"], "completed", "{done}");
+    assert!(!h.root.join("2024/a.jpg").exists());
+    let ids: String =
+        sqlx::query_scalar("SELECT asset_ids_json FROM trash WHERE path='2024/a.jpg'")
+            .fetch_one(&h.state.db)
+            .await
+            .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&ids).unwrap(),
+        json!(["asset-1"])
+    );
 }
 
 #[tokio::test]
@@ -5816,10 +5867,10 @@ async fn sidecar_only_and_provenance_uploads_are_validated() {
 }
 
 #[tokio::test]
-async fn an_upload_gets_its_asset_id_after_the_scoped_scan_fallback() {
+async fn an_upload_fails_closed_when_the_native_add_api_is_missing() {
     let h = harness().await;
     h.map_root().await;
-    let (server, fake) = crate::maintenance::tests::fake_server(&h.state).await;
+    let (server, _fake) = crate::maintenance::tests::fake_server(&h.state).await;
     wiremock::Mock::given(wiremock::matchers::method("POST"))
         .and(wiremock::matchers::path("/api/libraries/lib1/scan"))
         .and(wiremock::matchers::body_json(json!({
@@ -5827,7 +5878,7 @@ async fn an_upload_gets_its_asset_id_after_the_scoped_scan_fallback() {
         })))
         .respond_with(wiremock::ResponseTemplate::new(204))
         .with_priority(1)
-        .expect(1)
+        .expect(0)
         .mount(&server)
         .await;
     sqlx::query("INSERT INTO immich_libraries (id, server_id, name, owner_user_id, import_paths_json, refreshed_at) VALUES ('lib1', 's1', 'Photos', 'u1', '[\"/library/photos\"]', $1)")
@@ -5835,8 +5886,8 @@ async fn an_upload_gets_its_asset_id_after_the_scoped_scan_fallback() {
         .execute(&h.state.db)
         .await
         .unwrap();
-    // Exercise scan-based publication with the fork's scoped-scan capability verified.
-    sqlx::query("UPDATE immich_servers SET direct_writes_enabled = TRUE, database_url_enc = 'unused', external_library_move_mode = 'db_only', external_library_api_capable = TRUE WHERE id = 's1'")
+    // A cached capability does not turn a missing native route into successful publication.
+    sqlx::query("UPDATE immich_servers SET compatible = TRUE, external_library_api_capable = TRUE WHERE id = 's1'")
         .execute(&h.state.db)
         .await
         .unwrap();
@@ -5853,74 +5904,19 @@ async fn an_upload_gets_its_asset_id_after_the_scoped_scan_fallback() {
         "on_conflict": "fail"
     });
     let done = run_upload(&h, &bearer, &body, &[photo]).await;
-    assert_eq!(done["status"], "completed", "{done}");
-    assert_eq!(done["items"][0]["result"]["asset_id"], Value::Null);
-    assert!(h.root.join("2024/Trip/c.jpg").exists());
+    assert_eq!(done["status"], "failed", "{done}");
+    assert_eq!(done["items"][0]["error"]["code"], "immich_error", "{done}");
+    assert!(!h.root.join("2024/Trip/c.jpg").exists());
     let due: Option<i64> =
         sqlx::query_scalar("SELECT due_at FROM scan_schedule WHERE library_id = 'lib1'")
             .fetch_optional(&h.state.db)
             .await
             .unwrap()
             .flatten();
-    assert!(due.is_some(), "the upload schedules a scoped fallback");
-
-    // Not imported yet: nothing to fill.
-    let filled = crate::ops::uploads::fill_asset_ids(&h.state, "s1", "lib1")
-        .await
-        .unwrap();
-    assert_eq!(filled, 0);
-    let operation_id = done["operation_id"].as_str().unwrap();
-    let auth = [("authorization", bearer.as_str())];
-    // A live listener stays connected past `finished` until the asset id arrives.
-    let listener = {
-        let app = h.app.clone();
-        let req = get(&format!("/api/v1/operations/{operation_id}/events"), &auth);
-        tokio::spawn(async move { send(&app, req).await })
-    };
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert!(!listener.is_finished(), "the stream waits for the import");
-    fake.assets
-        .lock()
-        .unwrap()
-        .push(("/library/photos/2024/Trip/c.jpg".into(), "asset-1".into()));
-    let mut events = h.state.events.subscribe();
-    crate::watch::scheduler::step(&h.state, i64::MAX / 2)
-        .await
-        .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            if matches!(events.recv().await.unwrap(),
-                crate::state::ServerEvent::OperationUpdated { operation_id: ref id } if id == operation_id)
-            {
-                break;
-            }
-        }
-    }).await.expect("the scheduler fills imported asset IDs and notifies SSE subscribers");
-    let streamed = tokio::time::timeout(Duration::from_secs(20), listener)
-        .await
-        .expect("the stream ends once the asset id is known")
-        .unwrap();
-    let streamed = String::from_utf8_lossy(&streamed.body).into_owned();
-    let tail = streamed.split("event: finished").nth(1).unwrap_or_default();
     assert!(
-        tail.contains("event: item") && tail.contains("asset-1"),
-        "{streamed}"
+        due.is_none(),
+        "missing API must not schedule a success-shaped scan fallback"
     );
-    let r = send(
-        &h.app,
-        get(&format!("/api/v1/operations/{operation_id}"), &auth),
-    )
-    .await;
-    assert_eq!(
-        r.json()["items"][0]["result"]["asset_id"],
-        "asset-1",
-        "{:?}",
-        r.json()
-    );
-    let again = crate::ops::uploads::fill_asset_ids(&h.state, "s1", "lib1")
-        .await
-        .unwrap();
-    assert_eq!(again, 0);
 }
 
 #[tokio::test]
@@ -5944,7 +5940,7 @@ async fn an_upload_immich_cannot_import_is_not_announced_to_it() {
         .execute(&h.state.db)
         .await
         .unwrap();
-    sqlx::query("UPDATE immich_servers SET direct_writes_enabled = TRUE, database_url_enc = 'unused', external_library_move_mode = 'api_only', external_library_api_capable = TRUE WHERE id = 's1'")
+    sqlx::query("UPDATE immich_servers SET compatible = TRUE, external_library_api_capable = TRUE WHERE id = 's1'")
         .execute(&h.state.db)
         .await
         .unwrap();

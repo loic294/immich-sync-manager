@@ -1,10 +1,10 @@
 # Immich Sync Manager
 
-A companion service for [Immich](https://immich.app) **v3.4.1** external libraries. It runs as one
+A companion service for the [Immich fork](https://github.com/loic294/immich)'s external libraries. It runs as one
 Docker container on a Synology NAS, a Linux host or Docker Desktop on Windows.
 
-Immich-linked writes are enabled. They run under the library write barrier, which was verified end
-to end against stock Immich v3.4.1 (`docker/immich-proof/RESULTS.md`). Peer sync publishes and
+Immich access is API-only: ISM never connects to Immich's database. Managed changes use the
+library write barrier and the fork's guarded file APIs. Peer sync publishes and
 applies changes through the same managed operations. Read [limitations](docs/limitations.md) before
 relying on it, and keep backups.
 
@@ -25,16 +25,17 @@ permanently, and ISM watches the mapped folders itself (see [file watching](docs
 
 1. Before a batch, ISM checks that Immich's watcher and scheduled scan are still off, pauses Immich's
    `library` queue and waits until no library job is running.
-2. The batch runs. Every step can be undone; a failing item rolls back and never half-applies.
-   Moves update Immich's database directly and need no scan.
+2. The batch runs through filesystem steps and guarded API calls. Failures are rolled back where
+   possible; uncertain or partially applied API changes enter recovery rather than being hidden.
+   Moves retain their asset IDs through Immich's file-move API and need no scan.
 3. When the last batch finishes, the queue is resumed. Uploads, peer copies and outside changes use
    file APIs first. Unhandled work is debounced for **2 minutes**, with scans limited to affected
    folders on the supported Immich fork; automatic full-library scans are never a fallback.
 
-The Immich API is always preferred. Immich has no API to change the path or owner of an
-external-library asset, so those few updates go straight to Immich's PostgreSQL, guarded by row locks
-and stale-row checks. Without a database URL ISM stays API-only and refuses those operations. If any
-step cannot be verified, ISM stops writing ("fails closed") and shows what to fix.
+All Immich reads and writes use its HTTP API, including path/owner changes, sidecar associations,
+asset listings and recovery verification. Compatibility is based on required APIs, not a pinned
+version or migration name. If a capability is unavailable or a step cannot be verified, ISM stops
+the operation ("fails closed") and shows what to fix. There is no database fallback.
 
 ## Quick start
 
@@ -80,8 +81,7 @@ docker compose up -d
 
 ### Connecting to Immich on separate Docker networks
 
-ISM can join multiple Docker networks. If Immich and its PostgreSQL database are on different
-networks, attach the `ism` service to both. Add the following to your Compose file, replacing the
+ISM can join Immich's Docker network for HTTP API access. Add the following to your Compose file, replacing the
 network names with the existing names shown by `docker network ls`:
 
 ```yaml
@@ -90,27 +90,20 @@ services:
     networks:
       - default
       - immich_net
-      - immich_db_net
 
 networks:
   immich_net:
     external: true
     name: immich_default
-  immich_db_net:
-    external: true
-    name: immich_db_default
 ```
 
 These are external networks created by the other Compose projects; they must exist on the same
-Docker host as ISM. If Immich and PostgreSQL are already on the same network, attach ISM to that
-network once instead. You can check which networks a container uses with
+Docker host as ISM. ISM does not need access to Immich's PostgreSQL network. You can check which networks a container uses with
 `docker inspect <container> --format '{{json .NetworkSettings.Networks}}'`.
 
 In **Servers**, enter the Immich URL using its container name or network alias and its internal
-port, for example `http://immich-server:2283`. For database access, use the PostgreSQL container
-name or network alias and internal port, for example
-`postgres://<user>:<password>@immich-database:5432/immich`. Use the actual service names and
-credentials from your Immich Compose configuration; do not use `localhost` or a host-published
+port, for example `http://immich-server:2283`. Use the actual service name from your Immich
+Compose configuration; do not use `localhost` or a host-published
 port for container-to-container connections.
 
 Open `http://<host>:8080` and create the administrator immediately: anyone who can reach the
@@ -124,7 +117,7 @@ port can create it until setup is complete. Then:
 4. **Peers** (optional): pair another instance and choose the shared folders.
 
 For a local build instead, use [`docker/compose.example.yml`](docker/compose.example.yml).
-See [install](docs/install.md) for PostgreSQL network access required by path and owner changes.
+See [install](docs/install.md) for API enrollment and ISM's own state database.
 
 More: [install](docs/install.md) · [Immich compatibility](docs/immich-compatibility.md) ·
 [file watching](docs/watching.md) · [peer sync](docs/peers.md) · [recovery](docs/recovery.md) · [limitations](docs/limitations.md) ·

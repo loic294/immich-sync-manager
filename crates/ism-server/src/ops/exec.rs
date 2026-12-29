@@ -1,8 +1,7 @@
 //! Runs queued operations one at a time inside the maintenance window.
 //!
-//! Each item is re-planned against the current disk and database, then executed step by step.
-//! A failing step undoes the completed ones in reverse order; the database transaction is the
-//! last step, so a committed item never needs undoing. When undoing fails, the item and its
+//! Each item is re-planned against the current disk and Immich APIs, then executed step by step.
+//! A failing step undoes the completed ones in reverse order. When undoing fails, the item and its
 //! servers are marked `recovery_required` and Immich watchers stay off.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -10,17 +9,18 @@ use std::fs;
 
 use crate::peers::LocalChange;
 use ism_core::dto::{
-    Change, ClientAction, FileRole, ImmichMoveMode, ItemStatus, OperationAction,
-    OperationCommitted, OperationStatus,
+    Change, ClientAction, FileRole, ItemStatus, OperationAction, OperationCommitted,
+    OperationStatus,
 };
 use serde_json::json;
 
-use super::plan::{self, ApiKind, ApiStep, DbStep, Plan, Step};
+use super::plan::{self, ApiKind, ApiStep, Plan, SidecarStep, Step};
 use crate::auth::{ClientGrant, Principal};
 use crate::db;
 use crate::error::{AppError, AppResult};
 use crate::files;
-use crate::immich::{pg, registry};
+use crate::immich::files::Asset as AssetRow;
+use crate::immich::registry;
 use crate::state::{AppState, ServerEvent};
 
 /// Operations that may run at the same time on each lane. Operations from the OPM have their
@@ -856,8 +856,8 @@ async fn journal(state: &AppState, id: &str, index: i64, plan: &Plan) -> AppResu
             Step::Remove(p) => format!("remove {}", p.display()),
         })
         .collect();
-    let db_steps: Vec<String> = plan
-        .db
+    let sidecar_steps: Vec<String> = plan
+        .sidecars
         .values()
         .flatten()
         .map(|d| format!("{d:?}"))
@@ -873,11 +873,11 @@ async fn journal(state: &AppState, id: &str, index: i64, plan: &Plan) -> AppResu
     )
     .bind(
         json!({
-            "steps": steps, "database": db_steps, "verification": verification,
+            "steps": steps, "sidecars": sidecar_steps, "verification": verification,
             "api_effects": plan.steps.iter().enumerate().filter_map(|(index,step)| {
                 if let Step::Api(api)=step {Some((index,api))} else {None}
             }).collect::<Vec<_>>(),
-            "db_effects": plan.db.iter().enumerate().map(|(index,(server,steps))|
+            "sidecar_effects": plan.sidecars.iter().enumerate().map(|(index,(server,steps))|
                 (plan.steps.len()+index,server,steps)).collect::<Vec<_>>(),
             "trash_new":plan.trash_new,"trash_done":plan.trash_done,
             "upload_done":plan.upload_done,"asset_id":plan.asset_id,
@@ -894,9 +894,9 @@ async fn journal(state: &AppState, id: &str, index: i64, plan: &Plan) -> AppResu
         steps: steps
             .into_iter()
             .chain(
-                plan.db
+                plan.sidecars
                     .keys()
-                    .map(|server| format!("Update Immich database: {server}")),
+                    .map(|server| format!("Update Immich sidecars via API: {server}")),
             )
             .chain(std::iter::once("Record changes".into()))
             .map(|label| ism_core::dto::OperationStep {
@@ -968,8 +968,9 @@ async fn recover_bookkeeping_locked(state: &AppState, id: &str) -> AppResult<boo
             .map(|value| serde_json::from_value(value.clone()))
             .transpose()?
             .unwrap_or_default();
-        let db_effects: Vec<(usize, String, Vec<DbStep>)> = journal
-            .get("db_effects")
+        let sidecar_effects: Vec<(usize, String, Vec<SidecarStep>)> = journal
+            .get("sidecar_effects")
+            .or_else(|| journal.get("db_effects"))
             .map(|value| serde_json::from_value(value.clone()))
             .transpose()?
             .unwrap_or_default();
@@ -1023,7 +1024,7 @@ async fn recover_bookkeeping_locked(state: &AppState, id: &str) -> AppResult<boo
                 .any(|(index, step)| {
                     step.status != "done"
                         && !api_effects.iter().any(|(i, _)| *i == index)
-                        && !db_effects.iter().any(|(i, ..)| *i == index)
+                        && !sidecar_effects.iter().any(|(i, ..)| *i == index)
                         && !recovered_steps.contains(&index)
                 })
         {
@@ -1072,18 +1073,18 @@ async fn recover_bookkeeping_locked(state: &AppState, id: &str) -> AppResult<boo
             }
             step_progress(state, id, item, *index, "done").await;
         }
-        for (index, server, steps) in &db_effects {
-            if !verify_db_effects(state, server, steps).await? {
-                apply_db(state, server, steps).await.map_err(|e| {
+        for (index, server, steps) in &sidecar_effects {
+            if !verify_sidecar_effects(state, server, steps).await? {
+                apply_sidecars(state, server, steps).await.map_err(|e| {
                     AppError::conflict(
                         "recovery_immich_failed",
                         format!("{}: {}", e.code, e.message),
                     )
                 })?;
-                if !verify_db_effects(state, server, steps).await? {
+                if !verify_sidecar_effects(state, server, steps).await? {
                     return Err(AppError::conflict(
                         "recovery_immich_verification",
-                        "Immich database effects are not verified",
+                        "Immich sidecar effects are not verified",
                     ));
                 }
             }
@@ -1315,15 +1316,16 @@ async fn verify_recovery_completion(state: &AppState, id: &str) -> AppResult<()>
                 return Err(recovery_changed("final Immich effect is not verified"));
             }
         }
-        let db_effects: Vec<(usize, String, Vec<DbStep>)> = journal
-            .get("db_effects")
+        let sidecar_effects: Vec<(usize, String, Vec<SidecarStep>)> = journal
+            .get("sidecar_effects")
+            .or_else(|| journal.get("db_effects"))
             .map(|value| serde_json::from_value(value.clone()))
             .transpose()?
             .unwrap_or_default();
-        for (_, server, steps) in db_effects {
-            if !verify_db_effects(state, &server, &steps).await? {
+        for (_, server, steps) in sidecar_effects {
+            if !verify_sidecar_effects(state, &server, &steps).await? {
                 return Err(recovery_changed(
-                    "final Immich database effect is not verified",
+                    "final Immich sidecar effect is not verified",
                 ));
             }
         }
@@ -2263,11 +2265,16 @@ async fn authenticated_publish(
     }
     let api_effects: Vec<(usize, ApiStep)> =
         serde_json::from_value(journal["api_effects"].clone())?;
-    let db_effects: Vec<(usize, String, Vec<DbStep>)> =
-        serde_json::from_value(journal["db_effects"].clone())?;
-    if !db_effects.is_empty() {
+    let sidecar_effects: Vec<(usize, String, Vec<SidecarStep>)> = serde_json::from_value(
+        journal
+            .get("sidecar_effects")
+            .or_else(|| journal.get("db_effects"))
+            .cloned()
+            .ok_or_else(|| recovery_changed("publication sidecar effects are missing"))?,
+    )?;
+    if !sidecar_effects.is_empty() {
         return Err(recovery_changed(
-            "publication contains unexpected database effects",
+            "publication contains unexpected sidecar effects",
         ));
     }
     if let Some(server) = &root.server_id
@@ -2801,12 +2808,13 @@ async fn recover_moves(
         .map(|value| serde_json::from_value(value.clone()))
         .transpose()?
         .unwrap_or_default();
-    let db_effects: Vec<(usize, String, Vec<DbStep>)> = journal
-        .get("db_effects")
+    let sidecar_effects: Vec<(usize, String, Vec<SidecarStep>)> = journal
+        .get("sidecar_effects")
+        .or_else(|| journal.get("db_effects"))
         .map(|value| serde_json::from_value(value.clone()))
         .transpose()?
         .unwrap_or_default();
-    if progress.steps.len() != labels.len() + db_effects.len() + 1 {
+    if progress.steps.len() != labels.len() + sidecar_effects.len() + 1 {
         return Err(recovery_changed("journal and progress step counts differ"));
     }
     if api_effects
@@ -2893,7 +2901,7 @@ async fn recover_moves(
     }
     if publication.is_none()
         && api_effects.is_empty()
-        && db_effects.is_empty()
+        && sidecar_effects.is_empty()
         && moves.iter().any(|movement| {
             (movement.source.server_id.is_some() || movement.destination.server_id.is_some())
                 && match &movement.expected {
@@ -2918,7 +2926,7 @@ async fn recover_moves(
                 !api_effects
                     .iter()
                     .any(|(_, step)| &step.server_id == server)
-                    && !db_effects
+                    && !sidecar_effects
                         .iter()
                         .any(|(_, planned_server, _)| planned_server == server)
             })
@@ -3311,7 +3319,7 @@ pub(crate) async fn verified_asset_at_root(
             )
         })?;
     let server = registry::server(state, server_id).await?;
-    let api = registry::api_as_user(state, &server, &owner).await?;
+    let api = registry::library_api(state, &server, library).await?;
     let expected = root.immich_path(path).ok_or_else(|| {
         AppError::conflict(
             "recovery_immich_verification",
@@ -3321,8 +3329,8 @@ pub(crate) async fn verified_asset_at_root(
     let unavailable = |e: crate::immich::api::ApiError| {
         AppError::conflict("recovery_immich_unavailable", e.to_string())
     };
-    let id = api
-        .asset_id_by_path(&expected)
+    let asset = api
+        .asset_by_path(&expected)
         .await
         .map_err(unavailable)?
         .ok_or_else(|| {
@@ -3331,18 +3339,17 @@ pub(crate) async fn verified_asset_at_root(
                 "published file is awaiting verified Immich indexing",
             )
         })?;
-    let asset = api.asset(&id).await.map_err(unavailable)?;
-    if asset["originalPath"].as_str() != Some(&expected)
-        || asset["libraryId"].as_str() != Some(library)
-        || asset["ownerId"].as_str() != Some(&owner)
-        || asset["isTrashed"].as_bool() != Some(false)
+    if asset.original_path != expected
+        || asset.library_id.as_ref() != Some(library)
+        || asset.owner_id != owner
+        || asset.trashed
     {
         return Err(AppError::conflict(
             "recovery_immich_verification",
             "Immich asset does not match the recovered file",
         ));
     }
-    Ok(Some(id))
+    Ok(Some(asset.id))
 }
 
 /// Read-only proof of both disk absence and absence of live Immich original/sidecar references.
@@ -3373,34 +3380,15 @@ pub(crate) async fn verified_file_absence_at_root(
         let expected = root
             .immich_path(rel)
             .ok_or_else(|| recovery_changed("absence verification has no Immich path mapping"))?;
-        let parent = rel.parent().unwrap_or_else(ism_core::paths::RelPath::root);
-        let folder = root
-            .immich_path(&parent)
-            .ok_or_else(|| recovery_changed("absence verification has no Immich parent mapping"))?;
         let server = registry::server(state, server_id).await?;
-        // Owner-scoped API search cannot prove absence of foreign-owner or sidecar references.
-        let pool = registry::pg_pool(state, &server).await?;
-        let mut tx = pool.begin().await?;
-        for asset in pg::assets_under(&mut tx, &folder)
-            .await?
-            .into_iter()
-            .filter(|asset| asset.original_path == expected)
-        {
+        let api = registry::library_api(state, &server, library).await?;
+        let references = api.references(&expected, false).await?;
+        for asset in references.assets {
             verify_absent_asset(&asset, library, &owner)?;
         }
-        for sidecar in pg::sidecars_under(&mut tx, &folder)
-            .await?
-            .into_iter()
-            .filter(|sidecar| sidecar.path == expected)
-        {
-            let asset = pg::asset_by_id(&mut tx, &sidecar.asset_id)
-                .await?
-                .ok_or_else(|| {
-                    recovery_changed("sidecar reference has no verifiable owning asset")
-                })?;
+        for (_, asset) in references.sidecars {
             verify_absent_asset(&asset, library, &owner)?;
         }
-        tx.commit().await?;
     }
     root.ensure_available()?;
     if root.abs(rel)? != path || RecoveryContent::read(&path)?.is_some() {
@@ -3411,7 +3399,7 @@ pub(crate) async fn verified_file_absence_at_root(
     Ok(())
 }
 
-fn verify_absent_asset(asset: &pg::AssetRow, library: &str, owner: &str) -> AppResult<()> {
+fn verify_absent_asset(asset: &AssetRow, library: &str, owner: &str) -> AppResult<()> {
     if asset.library_id.as_deref() != Some(library) || asset.owner_id != owner || !asset.trashed {
         return Err(recovery_changed(
             "absent file has a live or foreign Immich reference",
@@ -3420,32 +3408,71 @@ fn verify_absent_asset(asset: &pg::AssetRow, library: &str, owner: &str) -> AppR
     Ok(())
 }
 
-async fn verify_db_effects(state: &AppState, server_id: &str, steps: &[DbStep]) -> AppResult<bool> {
+async fn verify_sidecar_effects(
+    state: &AppState,
+    server_id: &str,
+    steps: &[SidecarStep],
+) -> AppResult<bool> {
     let server = registry::server(state, server_id).await?;
-    let pool = registry::pg_pool(state, &server).await?;
-    let mut tx = pool.begin().await?;
     for step in steps {
         match step {
-            DbStep::MoveSidecar { file_id, from, to } => {
-                let destination = pg::sidecar_by_path(&mut tx, to).await?;
-                if destination.is_none_or(|row| row.id != *file_id)
-                    || pg::sidecar_by_path(&mut tx, from).await?.is_some()
+            SidecarStep::MoveSidecar {
+                file_id,
+                from,
+                to,
+                asset,
+                destination,
+            } => {
+                let expected = destination.as_ref().ok_or_else(|| recovery_changed(
+                    "legacy sidecar move has no retained asset identity; review it before recovery"
+                ))?;
+                let library = expected
+                    .library_id
+                    .as_deref()
+                    .ok_or_else(|| recovery_changed("sidecar has no library"))?;
+                let api = registry::library_api(state, &server, library).await?;
+                let references = api.references(to, false).await?;
+                if !references
+                    .sidecars
+                    .iter()
+                    .any(|(row, asset)| row.id == *file_id && *asset == *expected)
+                {
+                    return Ok(false);
+                }
+                let source_library = asset
+                    .as_ref()
+                    .and_then(|asset| asset.library_id.as_deref())
+                    .ok_or_else(|| {
+                        recovery_changed("sidecar move has no source library identity")
+                    })?;
+                let source_api = registry::library_api(state, &server, source_library).await?;
+                if !source_api
+                    .references(from, false)
+                    .await?
+                    .sidecars
+                    .is_empty()
                 {
                     return Ok(false);
                 }
             }
-            DbStep::RemoveSidecar { sidecar, asset } => {
-                if !pg::sidecars_at_path(&mut tx, &sidecar.path)
+            SidecarStep::RemoveSidecar { sidecar, asset } => {
+                let library = asset
+                    .library_id
+                    .as_deref()
+                    .ok_or_else(|| recovery_changed("sidecar has no library"))?;
+                let api = registry::library_api(state, &server, library).await?;
+                if !api
+                    .references(&sidecar.path, false)
                     .await?
+                    .sidecars
                     .is_empty()
-                    || pg::asset_by_id(&mut tx, &asset.id).await?.as_ref() != Some(asset)
+                    || api.asset_by_path(&asset.original_path).await?.as_ref() != Some(asset)
                 {
                     return Ok(false);
                 }
             }
         }
     }
-    tx.commit().await?;
     Ok(true)
 }
 
@@ -3530,55 +3557,13 @@ async fn plan_requires_queue_barrier(
     server_id: &str,
     plan: &Plan,
 ) -> AppResult<bool> {
-    let mut server = registry::server(state, server_id).await?;
-    if server.external_library_move_mode == ImmichMoveMode::ApiWithDbFallback
-        && server.external_library_api_capable != Some(true)
-        && let Some(capable) = probe_external_library_capability(state, &server).await?
-    {
-        sqlx::query("UPDATE immich_servers SET external_library_api_capable = $1 WHERE id = $2")
-            .bind(capable)
-            .bind(server_id)
-            .execute(&state.db)
-            .await?;
-        server.external_library_api_capable = Some(capable);
-    }
-    Ok(sync_plan_requires_queue_barrier(
-        server.external_library_move_mode,
-        server.external_library_api_capable,
-        server_id,
-        plan,
-    ))
+    let _ = state;
+    Ok(sync_plan_requires_queue_barrier(server_id, plan))
 }
 
-async fn probe_external_library_capability(
-    state: &AppState,
-    server: &registry::Server,
-) -> AppResult<Option<bool>> {
-    let candidates = match registry::admin_api_candidates(state, server).await {
-        Ok(candidates) => candidates,
-        Err(_) => return Ok(None),
-    };
-    for candidate in candidates {
-        if admin_candidate_issue(&candidate).await.is_some() {
-            continue;
-        }
-        match candidate.api.external_library_api_capable().await {
-            Ok(capable) => return Ok(Some(capable)),
-            Err(crate::immich::api::ApiError::Status { status: 403, .. }) => continue,
-            Err(_) => return Ok(None),
-        }
-    }
-    Ok(None)
-}
-
-fn sync_plan_requires_queue_barrier(
-    mode: ImmichMoveMode,
-    api_capable: Option<bool>,
-    server_id: &str,
-    plan: &Plan,
-) -> bool {
+fn sync_plan_requires_queue_barrier(server_id: &str, plan: &Plan) -> bool {
     if plan
-        .db
+        .sidecars
         .get(server_id)
         .is_some_and(|steps| !steps.is_empty())
     {
@@ -3594,10 +3579,7 @@ fn sync_plan_requires_queue_barrier(
         }
         match &api.kind {
             ApiKind::SyncAdd { .. } | ApiKind::SyncRemove { .. } | ApiKind::SyncMove { .. } => {
-                !matches!(
-                    (mode, api_capable),
-                    (ImmichMoveMode::ApiOnly, _) | (ImmichMoveMode::ApiWithDbFallback, Some(true))
-                )
+                false
             }
             ApiKind::Trash | ApiKind::Restore | ApiKind::ForceDelete => true,
         }
@@ -3812,40 +3794,10 @@ async fn call_api(state: &AppState, step: &ApiStep) -> AppResult<()> {
             api.delete_assets(&step.ids, true).await
         }
         ApiKind::SyncAdd { library_id, path } => {
-            if server.external_library_move_mode == ImmichMoveMode::DbOnly {
-                schedule_add_fallback(state, &server, library_id, path).await
-            } else {
-                match sync_file_add_with_admins(state, &server, library_id, path).await? {
-                    Ok(()) => Ok(()),
-                    Err(error)
-                        if server.external_library_move_mode
-                            == ImmichMoveMode::ApiWithDbFallback
-                            && server.external_library_api_capable != Some(true)
-                            && error.is_external_library_api_unavailable() =>
-                    {
-                        schedule_add_fallback(state, &server, library_id, path).await
-                    }
-                    Err(error) => Err(error),
-                }
-            }
+            sync_file_add_with_admins(state, &server, library_id, path).await?
         }
         ApiKind::SyncRemove { library_id, path } => {
-            if server.external_library_move_mode == ImmichMoveMode::DbOnly {
-                Ok(())
-            } else {
-                match sync_file_remove_with_admins(state, &server, library_id, path).await? {
-                    Ok(()) => Ok(()),
-                    Err(error)
-                        if server.external_library_move_mode
-                            == ImmichMoveMode::ApiWithDbFallback
-                            && server.external_library_api_capable != Some(true)
-                            && error.is_external_library_api_unavailable() =>
-                    {
-                        Ok(())
-                    }
-                    Err(error) => Err(error),
-                }
-            }
+            sync_file_remove_with_admins(state, &server, library_id, path).await?
         }
         ApiKind::SyncMove {
             source_library_id,
@@ -3853,137 +3805,21 @@ async fn call_api(state: &AppState, step: &ApiStep) -> AppResult<()> {
             source_path,
             destination_path,
             asset_id,
-            from_owner,
-            to_owner,
+            ..
         } => {
-            let fallback = || {
-                fallback_sync_move(
-                    state,
-                    &server,
-                    destination_library_id,
-                    (source_path, destination_path),
-                    asset_id,
-                    from_owner,
-                    to_owner,
-                )
-            };
-            match server.external_library_move_mode {
-                ImmichMoveMode::DbOnly => fallback().await,
-                ImmichMoveMode::ApiOnly | ImmichMoveMode::ApiWithDbFallback => {
-                    match sync_file_move_with_admins(
-                        state,
-                        &server,
-                        source_library_id,
-                        source_path,
-                        destination_path,
-                        destination_library_id.as_deref(),
-                        asset_id.as_deref(),
-                    )
-                    .await?
-                    {
-                        Ok(()) => Ok(()),
-                        Err(error)
-                            if should_use_db_fallback(
-                                server.external_library_move_mode,
-                                server.external_library_api_capable,
-                                &error,
-                            ) =>
-                        {
-                            fallback().await
-                        }
-                        Err(error) => Err(error),
-                    }
-                }
-            }
+            sync_file_move_with_admins(
+                state,
+                &server,
+                source_library_id,
+                source_path,
+                destination_path,
+                destination_library_id.as_deref(),
+                asset_id.as_deref(),
+            )
+            .await?
         }
     };
     result.map_err(|e| AppError::conflict("immich_error", crate::error::redact(&e.to_string())))
-}
-
-async fn schedule_add_fallback(
-    state: &AppState,
-    server: &registry::Server,
-    library_id: &str,
-    path: &str,
-) -> Result<(), crate::immich::api::ApiError> {
-    let work = crate::watch::scheduler::Work::folder_for_file(path)
-        .map_err(|error| crate::immich::api::ApiError::Decode(error.to_string()))?;
-    crate::watch::scheduler::request_work(
-        state,
-        &server.id,
-        library_id,
-        "external-library file add API unavailable",
-        &[work],
-    )
-    .await
-    .map_err(|error| crate::immich::api::ApiError::Decode(error.to_string()))
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn fallback_sync_move(
-    state: &AppState,
-    server: &registry::Server,
-    destination_library_id: &Option<String>,
-    (source_path, destination_path): (&str, &str),
-    asset_id: &Option<String>,
-    from_owner: &Option<String>,
-    to_owner: &Option<String>,
-) -> Result<(), crate::immich::api::ApiError> {
-    if !server.direct_writes_enabled {
-        return Err(crate::immich::api::ApiError::Decode(
-            "direct database fallback is disabled for this Immich server".to_owned(),
-        ));
-    }
-    let pool = registry::pg_pool(state, server)
-        .await
-        .map_err(|error| crate::immich::api::ApiError::Decode(error.to_string()))?;
-    let mut tx = pool.begin().await.map_err(|error| {
-        crate::immich::api::ApiError::Decode(format!(
-            "could not start compatibility transaction: {error}"
-        ))
-    })?;
-
-    if let (Some(destination_library_id), Some(asset_id), Some(from_owner), Some(to_owner)) =
-        (destination_library_id, asset_id, from_owner, to_owner)
-    {
-        pg::move_asset(&mut tx, asset_id, source_path, destination_path)
-            .await
-            .map_err(|error| {
-                crate::immich::api::ApiError::Decode(format!(
-                    "compatibility path move failed: {error}"
-                ))
-            })?;
-        pg::transfer_owner(
-            &mut tx,
-            asset_id,
-            from_owner,
-            to_owner,
-            destination_library_id,
-        )
-        .await
-        .map_err(|error| {
-            crate::immich::api::ApiError::Decode(format!(
-                "compatibility owner transfer failed: {error}"
-            ))
-        })?;
-    } else if let Some(asset_id) = asset_id {
-        pg::move_asset(&mut tx, asset_id, source_path, destination_path)
-            .await
-            .map_err(|error| {
-                crate::immich::api::ApiError::Decode(format!(
-                    "compatibility path move failed: {error}"
-                ))
-            })?;
-    } else {
-        return Err(crate::immich::api::ApiError::Decode(
-            "compatibility move is missing its asset ID".to_owned(),
-        ));
-    }
-
-    tx.commit().await.map_err(|error| {
-        crate::immich::api::ApiError::Decode(format!("compatibility transaction failed: {error}"))
-    })?;
-    Ok(())
 }
 
 fn reverse_api_kind(kind: &ApiKind) -> Option<ApiKind> {
@@ -4014,16 +3850,6 @@ fn reverse_api_kind(kind: &ApiKind) -> Option<ApiKind> {
             to_owner: from_owner.clone(),
         }),
     }
-}
-
-fn should_use_db_fallback(
-    mode: ImmichMoveMode,
-    api_capable: Option<bool>,
-    error: &crate::immich::api::ApiError,
-) -> bool {
-    mode == ImmichMoveMode::ApiWithDbFallback
-        && api_capable != Some(true)
-        && error.is_external_library_api_unavailable()
 }
 
 async fn apply(state: &AppState, step: &Step) -> Result<Option<Undo>, Failure> {
@@ -4254,36 +4080,60 @@ async fn rollback(state: &AppState, done: Vec<Undo>, failure: Failure) -> Failur
     }
 }
 
-async fn apply_db(state: &AppState, server_id: &str, steps: &[DbStep]) -> Result<(), Failure> {
-    let server = registry::server(state, server_id)
-        .await
-        .map_err(|e| Failure::new(e.code(), e.message().to_owned()))?;
-    let pool = registry::pg_pool(state, &server)
-        .await
-        .map_err(|e| Failure::new(e.code(), e.message().to_owned()))?;
-    let db_err = |e: pg::PgError| {
-        let code = match e {
-            pg::PgError::Stale(_) => "revision_changed",
-            pg::PgError::PathTaken(_) => "destination_exists",
-            pg::PgError::TransferBlocked(_) => "owner_transfer_blocked",
-            pg::PgError::Db(_) => "database_error",
-        };
-        Failure::new(code, crate::error::redact(&e.to_string()))
-    };
-    let mut tx = pool.begin().await.map_err(|e| db_err(e.into()))?;
-    for step in steps {
-        match step {
-            DbStep::MoveSidecar { file_id, from, to } => {
-                pg::move_sidecar(&mut tx, file_id, from, to).await
+async fn apply_sidecars(
+    state: &AppState,
+    server_id: &str,
+    steps: &[SidecarStep],
+) -> Result<(), Failure> {
+    let result: AppResult<()> = async {
+        let server = registry::server(state, server_id).await?;
+        for step in steps {
+            let (library, action, body) = match step {
+                SidecarStep::MoveSidecar { file_id, from, to, asset, destination } => {
+                    let source = asset.as_ref().ok_or_else(|| recovery_changed(
+                        "legacy sidecar move has no retained asset identity; review it before recovery"
+                    ))?;
+                    let expected = destination.as_ref().ok_or_else(|| recovery_changed(
+                        "sidecar move has no destination asset identity"
+                    ))?;
+                    let library = expected.library_id.as_deref().ok_or_else(|| recovery_changed("sidecar has no library"))?;
+                    let api = registry::library_api(state, &server, library).await?;
+                    if api.asset_by_path(&expected.original_path).await?.as_ref() != Some(expected) {
+                        return Err(recovery_changed("sidecar's original asset changed after planning"));
+                    }
+                    (library.to_owned(), "move", json!({
+                        "fileId": file_id, "asset": expected, "sourcePath": from,
+                        "destinationPath": to, "sourceLibraryId": source.library_id,
+                    }))
+                }
+                SidecarStep::RemoveSidecar { sidecar, asset } => {
+                    let library = asset.library_id.as_deref().ok_or_else(|| recovery_changed("sidecar has no library"))?;
+                    (library.to_owned(), "remove", json!({
+                        "fileId": sidecar.id, "asset": asset, "path": sidecar.path,
+                    }))
+                }
+            };
+            let mut last_error = None;
+            let candidates = registry::admin_api_candidates(state, &server).await?;
+            for candidate in candidates {
+                match candidate.api.sync_sidecar(&library, action, body.clone()).await {
+                    Ok(()) => { last_error = None; break; }
+                    Err(error) if forbidden(&error) => last_error = Some(error),
+                    Err(error) => return Err(error.into()),
+                }
             }
-            DbStep::RemoveSidecar { sidecar, asset } => {
-                pg::remove_sidecar(&mut tx, sidecar, asset).await
+            if let Some(error) = last_error {
+                return Err(error.into());
             }
         }
-        .map_err(db_err)?;
+        Ok(())
     }
-    tx.commit().await.map_err(|e| db_err(e.into()))?;
-    Ok(())
+    .await;
+    result.map_err(|error| Failure {
+        code: error.code().to_owned(),
+        message: error.message().to_owned(),
+        recovery: true,
+    })
 }
 
 /// What the plan's file steps will change, announced to the watcher before touching anything.
@@ -4342,7 +4192,7 @@ async fn schedule_imports(state: &AppState, id: &str, plan: &Plan) -> AppResult<
     Ok(())
 }
 
-/// Whether file imports remain after the plan's direct API/database updates.
+/// Whether file imports remain after the plan's API updates.
 fn needs_scan(action: &OperationAction, plan: &Plan) -> bool {
     if plan.steps.iter().any(|step| {
         matches!(
@@ -4363,7 +4213,7 @@ fn needs_scan(action: &OperationAction, plan: &Plan) -> bool {
         OperationAction::PublishUpload { .. } | OperationAction::Restore { .. } => true,
         OperationAction::Move { .. }
         | OperationAction::Rename { .. }
-        | OperationAction::MoveFolder { .. } => touches_files && plan.db.is_empty(),
+        | OperationAction::MoveFolder { .. } => touches_files && plan.sidecars.is_empty(),
         _ => false,
     }
 }
@@ -4392,16 +4242,16 @@ async fn execute(state: &AppState, op_id: &str, item: i64, plan: &Plan) -> Resul
         }
         step_progress(state, op_id, item, index, "done").await;
     }
-    for (index, (server_id, steps)) in plan.db.iter().enumerate() {
+    for (index, (server_id, steps)) in plan.sidecars.iter().enumerate() {
         let index = plan.steps.len() + index;
         step_progress(state, op_id, item, index, "running").await;
-        if let Err(f) = apply_db(state, server_id, steps).await {
+        if let Err(f) = apply_sidecars(state, server_id, steps).await {
             step_progress(state, op_id, item, index, "failed").await;
-            return Err(rollback(state, done, f).await);
+            return Err(f);
         }
         step_progress(state, op_id, item, index, "done").await;
     }
-    let index = plan.steps.len() + plan.db.len();
+    let index = plan.steps.len() + plan.sidecars.len();
     step_progress(state, op_id, item, index, "running").await;
     if let Err(e) = bookkeeping(state, op_id, plan).await {
         step_progress(state, op_id, item, index, "failed").await;
@@ -4843,7 +4693,8 @@ mod tests {
                     "sourcePath": "/library/source/photo.jpg",
                     "destinationPath": "/library/destination/photo.jpg",
                     "destinationLibraryId": "destination-library",
-                    "assetId": "asset-1"
+                    "assetId": "asset-1",
+                    "preserveSidecars": true
                 })))
                 .respond_with(ResponseTemplate::new(status))
                 .mount(&server)
@@ -4939,8 +4790,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn publish_upload_reprobes_unknown_capability_before_waiting_for_queue() {
+    async fn compatibility_accepts_4_0_1_without_an_immich_database() {
         let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(header("x-api-key", "stale"))
+            .respond_with(ResponseTemplate::new(403))
+            .expect(1)
+            .mount(&server)
+            .await;
+        for route in ["references", "sidecars/move", "sidecars/remove"] {
+            Mock::given(method("POST"))
+                .and(path(format!("/api/libraries/invalid/files/{route}")))
+                .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+                    "message":"Invalid UUID"
+                })))
+                .mount(&server)
+                .await;
+        }
+        Mock::given(method("GET"))
+            .and(path("/api/server/version"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "major":4,"minor":0,"patch":1
+            })))
+            .mount(&server)
+            .await;
         Mock::given(method("GET"))
             .and(path("/api/api-keys/me"))
             .and(header("x-api-key", "valid"))
@@ -4975,17 +4848,19 @@ mod tests {
             .await
             .unwrap();
         sqlx::query(
-            "INSERT INTO immich_servers (id, name, url, external_library_move_mode, \
-             maintenance_json, created_at) VALUES ('server-1', 'Immich', $1, 'api_with_db_fallback', $2, $3)",
+            "INSERT INTO immich_servers (id, name, url, \
+             maintenance_json, created_at) VALUES ('server-1', 'Immich', $1, $2, $3)",
         )
         .bind(server.uri())
-        .bind(
-            serde_json::to_string(&ism_core::maintenance::MaintenanceState::default()).unwrap(),
-        )
+        .bind(serde_json::to_string(&ism_core::maintenance::MaintenanceState::default()).unwrap())
         .bind(crate::db::now())
         .execute(&state.db)
         .await
         .unwrap();
+        sqlx::query("INSERT INTO immich_accounts(id,server_id,label,email,immich_user_id,is_admin,api_key_enc,status,created_at)
+            VALUES('stale-admin','server-1','Stale admin','stale@immich.example','stale-user',TRUE,$1,'ok','2000-01-01T00:00:00Z')")
+            .bind(state.secrets.encrypt(registry::API_KEY_PURPOSE,"stale").unwrap())
+            .execute(&state.db).await.unwrap();
         sqlx::query(
             "INSERT INTO immich_accounts (id, server_id, label, email, immich_user_id, \
              is_admin, api_key_enc, status, created_at) \
@@ -5011,133 +4886,46 @@ mod tests {
                 .await
                 .unwrap()
         );
-        let capable: Option<bool> = sqlx::query_scalar(
-            "SELECT external_library_api_capable FROM immich_servers WHERE id = 'server-1'",
-        )
-        .fetch_one(&state.db)
-        .await
-        .unwrap();
-        assert_eq!(capable, Some(true));
+        let checked = registry::check_compatibility(&state, "server-1")
+            .await
+            .unwrap();
+        assert!(checked.compatible, "{:?}", checked.compatibility_detail);
+        assert_eq!(checked.version.as_deref(), Some("4.0.1"));
+        assert_eq!(checked.external_library_api_capable, Some(true));
     }
 
     #[test]
-    fn queue_barrier_classification_keeps_legacy_and_database_work_conservative() {
+    fn queue_barrier_classification_keeps_trash_and_sidecars_conservative() {
         let add = api_sync_plan(ApiKind::SyncAdd {
             library_id: "library-1".to_owned(),
             path: "/library/photo.jpg".to_owned(),
         });
-        assert!(!sync_plan_requires_queue_barrier(
-            ImmichMoveMode::ApiOnly,
-            None,
-            "server-1",
-            &add
-        ));
-        assert!(!sync_plan_requires_queue_barrier(
-            ImmichMoveMode::ApiWithDbFallback,
-            Some(true),
-            "server-1",
-            &add
-        ));
-        assert!(sync_plan_requires_queue_barrier(
-            ImmichMoveMode::ApiWithDbFallback,
-            Some(false),
-            "server-1",
-            &add
-        ));
-        assert!(sync_plan_requires_queue_barrier(
-            ImmichMoveMode::ApiWithDbFallback,
-            None,
-            "server-1",
-            &add
-        ));
-        assert!(sync_plan_requires_queue_barrier(
-            ImmichMoveMode::DbOnly,
-            Some(true),
-            "server-1",
-            &add
-        ));
+        assert!(!sync_plan_requires_queue_barrier("server-1", &add));
 
         let legacy = api_sync_plan(ApiKind::Trash);
-        assert!(sync_plan_requires_queue_barrier(
-            ImmichMoveMode::ApiOnly,
-            Some(true),
-            "server-1",
-            &legacy
-        ));
+        assert!(sync_plan_requires_queue_barrier("server-1", &legacy));
 
-        let mut with_sidecar_db = add;
-        with_sidecar_db.db.insert(
+        let mut with_sidecars = add;
+        with_sidecars.sidecars.insert(
             "server-1".to_owned(),
-            vec![DbStep::MoveSidecar {
+            vec![SidecarStep::MoveSidecar {
                 file_id: "sidecar-1".to_owned(),
                 from: "/library/photo.xmp".to_owned(),
                 to: "/library/moved/photo.xmp".to_owned(),
+                asset: None,
+                destination: None,
             }],
         );
-        assert!(sync_plan_requires_queue_barrier(
-            ImmichMoveMode::ApiOnly,
-            Some(true),
-            "server-1",
-            &with_sidecar_db
-        ));
+        assert!(sync_plan_requires_queue_barrier("server-1", &with_sidecars));
     }
 
     #[test]
-    fn remove_sync_only_skips_barrier_when_api_native_is_authoritative() {
+    fn file_remove_sync_is_api_native() {
         let remove = api_sync_plan(ApiKind::SyncRemove {
             library_id: "library-1".to_owned(),
             path: "/library/photo.jpg".to_owned(),
         });
-        assert!(!sync_plan_requires_queue_barrier(
-            ImmichMoveMode::ApiOnly,
-            Some(false),
-            "server-1",
-            &remove
-        ));
-        assert!(!sync_plan_requires_queue_barrier(
-            ImmichMoveMode::ApiWithDbFallback,
-            Some(true),
-            "server-1",
-            &remove
-        ));
-        assert!(sync_plan_requires_queue_barrier(
-            ImmichMoveMode::ApiWithDbFallback,
-            Some(false),
-            "server-1",
-            &remove
-        ));
-    }
-
-    #[test]
-    fn move_mode_controls_database_fallback() {
-        let unavailable = crate::immich::api::ApiError::Status {
-            status: 404,
-            message: "Cannot POST /api/libraries/id/files/move".to_owned(),
-        };
-        let conflict = crate::immich::api::ApiError::Status {
-            status: 409,
-            message: "Destination already has an asset".to_owned(),
-        };
-        assert!(!should_use_db_fallback(
-            ImmichMoveMode::ApiOnly,
-            Some(false),
-            &unavailable
-        ));
-        assert!(should_use_db_fallback(
-            ImmichMoveMode::ApiWithDbFallback,
-            Some(false),
-            &unavailable
-        ));
-        assert!(!should_use_db_fallback(
-            ImmichMoveMode::ApiWithDbFallback,
-            Some(true),
-            &unavailable
-        ));
-        assert!(!should_use_db_fallback(
-            ImmichMoveMode::ApiWithDbFallback,
-            None,
-            &conflict
-        ));
+        assert!(!sync_plan_requires_queue_barrier("server-1", &remove));
     }
 
     #[test]
@@ -5165,6 +4953,133 @@ mod tests {
             ids: Vec::new(),
         }));
         assert!(!needs_scan(&action, &plan));
+    }
+
+    #[tokio::test]
+    async fn partially_applied_sidecars_keep_forward_files_for_recovery() {
+        let (dir, state, server, _) = crate::maintenance::tests::setup().await;
+        let asset = AssetRow {
+            id: "asset-1".into(),
+            owner_id: "u1".into(),
+            library_id: Some("lib1".into()),
+            original_path: "/library/photo.jpg".into(),
+            live_photo_video_id: None,
+            stack_id: None,
+            duplicate_id: None,
+            trashed: false,
+        };
+        let mut steps = Vec::new();
+        for (file_id, status) in [("sidecar-1", 204), ("sidecar-2", 500)] {
+            let path_value = format!("/library/{file_id}.xmp");
+            Mock::given(method("POST"))
+                .and(path("/api/libraries/lib1/files/sidecars/remove"))
+                .and(header("x-api-key", "test-key"))
+                .and(body_json(
+                    json!({"fileId":file_id,"asset":asset,"path":path_value}),
+                ))
+                .respond_with(ResponseTemplate::new(status))
+                .with_priority(1)
+                .expect(1)
+                .mount(&server)
+                .await;
+            steps.push(SidecarStep::RemoveSidecar {
+                sidecar: crate::immich::files::Sidecar {
+                    id: file_id.into(),
+                    asset_id: asset.id.clone(),
+                    path: path_value,
+                },
+                asset: asset.clone(),
+            });
+        }
+        let source = dir.path().join("source");
+        let destination = dir.path().join("destination");
+        fs::write(&source, b"retained original").unwrap();
+        let plan = Plan {
+            steps: vec![Step::Fs(plan::FsMove {
+                from: source.clone(),
+                to: destination.clone(),
+                copy: false,
+            })],
+            sidecars: std::collections::BTreeMap::from([("s1".into(), steps)]),
+            ..Plan::default()
+        };
+        let Err(failure) = execute(&state, "unused", 0, &plan).await else {
+            panic!("partial sidecar update must require recovery");
+        };
+        assert!(failure.recovery);
+        assert!(
+            !source.exists(),
+            "cannot undo files after an association was already removed"
+        );
+        assert_eq!(fs::read(destination).unwrap(), b"retained original");
+    }
+
+    #[tokio::test]
+    async fn sidecar_move_uses_the_verified_destination_identity_and_original_source_library() {
+        let (_dir, state, server, _) = crate::maintenance::tests::setup().await;
+        sqlx::query("INSERT INTO immich_libraries(id,server_id,name,owner_user_id,import_paths_json,refreshed_at)
+            VALUES('destination-library','s1','Synthetic destination','u1','[\"/destination\"]',$1)")
+            .bind(db::now()).execute(&state.db).await.unwrap();
+        let source = AssetRow {
+            id: "asset-1".into(),
+            owner_id: "u1".into(),
+            library_id: Some("source-library".into()),
+            original_path: "/source/photo.jpg".into(),
+            live_photo_video_id: None,
+            stack_id: None,
+            duplicate_id: None,
+            trashed: false,
+        };
+        let destination = AssetRow {
+            library_id: Some("destination-library".into()),
+            original_path: "/destination/photo.jpg".into(),
+            ..source.clone()
+        };
+        Mock::given(method("POST"))
+            .and(path("/api/libraries/destination-library/files/references"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "assets":[destination],"sidecars":[],"nextCursor":null
+            })))
+            .with_priority(2)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(
+                "/api/libraries/destination-library/files/sidecars/move",
+            ))
+            .and(body_json(json!({
+                "fileId":"sidecar-1","asset":destination,"sourcePath":"/source/photo.jpg.xmp",
+                "destinationPath":"/destination/photo.jpg.xmp","sourceLibraryId":"source-library"
+            })))
+            .respond_with(ResponseTemplate::new(204))
+            .with_priority(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        let step = SidecarStep::MoveSidecar {
+            file_id: "sidecar-1".into(),
+            from: "/source/photo.jpg.xmp".into(),
+            to: "/destination/photo.jpg.xmp".into(),
+            asset: Some(source),
+            destination: Some(destination),
+        };
+        assert!(
+            apply_sidecars(&state, "s1", std::slice::from_ref(&step))
+                .await
+                .is_ok()
+        );
+        Mock::given(method("POST"))
+            .and(path("/api/libraries/destination-library/files/references"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "assets":[],"sidecars":[],"nextCursor":null
+            })))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        assert!(
+            apply_sidecars(&state, "s1", &[step]).await.is_err(),
+            "changed originals cannot update sidecar associations"
+        );
     }
 
     #[test]
