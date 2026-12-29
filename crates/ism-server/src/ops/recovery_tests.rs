@@ -1292,11 +1292,11 @@ async fn missing_publication_progress_still_requires_matching_bytes_and_immich_a
             .await
             .unwrap();
         published_asset(&server).await;
-        Mock::given(method("GET"))
-            .and(path("/api/assets/asset-1"))
+        Mock::given(method("POST"))
+            .and(path("/api/libraries/library-1/files/references"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "id":"asset-1","originalPath":"/library/moved/photo.jpg","libraryId":"library-1",
-                "ownerId":"foreign-owner","isTrashed":false,
+                "assets":[{"id":"asset-1","originalPath":"/library/moved/photo.jpg","libraryId":"library-1",
+                "ownerId":"foreign-owner","isTrashed":false}],"sidecars":[],"nextCursor":null,
             })))
             .with_priority(1)
             .mount(&server)
