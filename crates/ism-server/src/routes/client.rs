@@ -460,6 +460,7 @@ async fn path_manifest(
 
 /// Finds the original path of an Immich asset through a connected account's API.
 async fn asset_original(state: &AppState, asset_id: &str) -> AppResult<Option<String>> {
+    let mut unavailable = None;
     for server in registry::servers(state).await? {
         let users: Vec<String> = sqlx::query_scalar(
             "SELECT immich_user_id FROM immich_accounts WHERE server_id = $1 AND status = 'ok'",
@@ -468,17 +469,25 @@ async fn asset_original(state: &AppState, asset_id: &str) -> AppResult<Option<St
         .fetch_all(&state.db)
         .await?;
         for user in users {
-            let Ok(api) = registry::api_as_user(state, &server, &user).await else {
-                continue;
-            };
-            if let Ok(v) = api.asset(asset_id).await
-                && let Some(path) = v["originalPath"].as_str()
-            {
-                return Ok(Some(path.to_owned()));
+            let api = registry::api_as_user(state, &server, &user).await?;
+            match api.asset(asset_id).await {
+                Ok(value) => {
+                    let path = value["originalPath"]
+                        .as_str()
+                        .ok_or_else(|| immich_unavailable("asset response has no originalPath"))?;
+                    return Ok(Some(path.to_owned()));
+                }
+                Err(crate::immich::api::ApiError::Status {
+                    status: 403 | 404, ..
+                }) => {}
+                Err(error) => unavailable = Some(error),
             }
         }
     }
-    Ok(None)
+    match unavailable {
+        Some(error) => Err(immich_unavailable(error)),
+        None => Ok(None),
+    }
 }
 
 async fn asset_manifest(

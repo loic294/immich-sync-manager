@@ -4365,6 +4365,37 @@ async fn admin_reference_reads_do_not_require_the_library_owners_credentials() {
 }
 
 #[tokio::test]
+async fn api_only_asset_manifests_report_unavailable_immich_instead_of_missing_assets() {
+    let h = harness().await;
+    h.map_root().await;
+    let (server, _) = crate::maintenance::tests::fake_server(&h.state).await;
+    let asset = "aaaaaaaa-0000-0000-0000-000000000001";
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path(format!("/api/assets/{asset}")))
+        .respond_with(wiremock::ResponseTemplate::new(503))
+        .with_priority(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+    let bearer = h.token(&["read", "download"]).await;
+    let response = send(
+        &h.app,
+        get(
+            &format!("/api/v1/assets/{asset}/manifest"),
+            &[("authorization", &bearer)],
+        ),
+    )
+    .await;
+    assert_eq!(
+        response.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{:?}",
+        response.json()
+    );
+    assert_eq!(response.json()["error"]["code"], "immich_unavailable");
+}
+
+#[tokio::test]
 async fn restore_rejects_missing_quarantined_original() {
     let h = harness().await;
     h.map_root().await;
