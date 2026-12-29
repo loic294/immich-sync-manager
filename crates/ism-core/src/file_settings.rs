@@ -7,8 +7,8 @@
 //!   keeping the first spelling and the order.
 //! - [`FileSettings::lenient`] cleans values received from peers or read from storage: invalid
 //!   entries are dropped and limits enforced, so a bad peer can never break this instance.
-//! - [`JunkRules`] matches whole names against the ignored names and name starts against the
-//!   ignored prefixes, ignoring case and Unicode normalisation.
+//! - [`JunkRules`] matches whole names against the ignored name globs and name starts against the
+//!   literal ignored prefixes, ignoring case and Unicode normalisation. Globs never span folders.
 //! - [`SharedSettings`] replicates between peers. The choice of primary instance is last writer
 //!   wins on `(designated_at, designated_by)`. Only the primary's values spread: an instance
 //!   adopts the files of a state whose origin is the primary when it is newer than its own copy.
@@ -17,6 +17,7 @@
 use std::collections::HashSet;
 use std::ops::RangeInclusive;
 
+use glob::Pattern;
 use serde::{Deserialize, Serialize};
 use unicode_normalization::UnicodeNormalization;
 
@@ -128,6 +129,8 @@ fn junk_entry(raw: &str, is_name: bool) -> Entry {
         Entry::Invalid("must not be `.` or `..`")
     } else if entry.len() > MAX_JUNK_ENTRY_BYTES {
         Entry::Invalid("is too long (at most 255 bytes)")
+    } else if is_name && Pattern::new(&normalize_name(&entry)).is_err() {
+        Entry::Invalid("must be a valid glob pattern (use *, ?, or character classes such as [ab])")
     } else {
         Entry::Valid(entry)
     }
@@ -244,7 +247,7 @@ impl FileSettings {
 /// Matches names against the ignored names and prefixes. See the module docs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JunkRules {
-    names: Vec<String>,
+    names: Vec<Pattern>,
     prefixes: Vec<String>,
 }
 
@@ -271,7 +274,10 @@ impl JunkRules {
     /// Blank and invalid entries are ignored (an empty prefix would match every name).
     pub fn new(names: &[String], prefixes: &[String]) -> Self {
         Self {
-            names: keys(names, true),
+            names: keys(names, true)
+                .iter()
+                .filter_map(|name| Pattern::new(name).ok())
+                .collect(),
             prefixes: keys(prefixes, false),
         }
     }
@@ -289,17 +295,9 @@ impl JunkRules {
         if name.is_empty() || (self.names.is_empty() && self.prefixes.is_empty()) {
             return false;
         }
-        if name.is_ascii() {
-            self.names.iter().any(|n| n.eq_ignore_ascii_case(name))
-                || self.prefixes.iter().any(|p| {
-                    name.as_bytes()
-                        .get(..p.len())
-                        .is_some_and(|head| head.eq_ignore_ascii_case(p.as_bytes()))
-                })
-        } else {
-            let key = normalize_name(name);
-            self.names.contains(&key) || self.prefixes.iter().any(|p| key.starts_with(p.as_str()))
-        }
+        let key = normalize_name(name);
+        self.names.iter().any(|pattern| pattern.matches(&key))
+            || self.prefixes.iter().any(|prefix| key.starts_with(prefix))
     }
 
     /// Whether any `/`-separated component of `path` is ignored.
@@ -546,6 +544,65 @@ mod tests {
         assert!(rules.is_junk("caf\u{e9}"));
         assert!(rules.is_junk("CAFÉ"));
         assert!(!rules.is_junk("anything"));
+    }
+
+    #[test]
+    fn ignored_name_globs_match_whole_components() {
+        let settings = FileSettings {
+            junk_names: strings(&["*.tmp", "draft-?.[ab]", "Cafe\u{301}*.bak", "Thumbs.db"]),
+            junk_prefixes: strings(&["literal*"]),
+            ..FileSettings::default()
+        }
+        .normalized()
+        .unwrap();
+        let rules = settings.junk_rules();
+        for name in [
+            "photo.tmp",
+            "PHOTO.TMP",
+            ".tmp",
+            "draft-1.a",
+            "draft-é.B",
+            "CAFÉ export.BAK",
+            "thumbs.DB",
+            "literal*photo.jpg",
+        ] {
+            assert!(rules.is_junk(name), "{name}");
+        }
+        for name in [
+            "photo.tmp.jpg",
+            "photo.atmp",
+            "draft-12.a",
+            "draft-1.c",
+            "Thumbs.db.jpg",
+            "literalphoto.jpg",
+        ] {
+            assert!(!rules.is_junk(name), "{name}");
+        }
+        assert!(rules.path_is_junk("trip/cache.tmp/photo.jpg"));
+        assert!(rules.path_is_junk("trip/photo.tmp"));
+        assert!(!rules.path_is_junk("trip.tmp-backup/photo.jpg"));
+    }
+
+    #[test]
+    fn invalid_name_globs_are_rejected_or_dropped() {
+        let settings = FileSettings {
+            junk_names: strings(&["*.tmp", "[abc", "a**b", "cache/*.tmp"]),
+            junk_prefixes: strings(&["["]),
+            ..FileSettings::default()
+        };
+        let errors = settings.normalized().unwrap_err();
+        assert_eq!(
+            errors
+                .iter()
+                .map(|error| error.field.as_str())
+                .collect::<Vec<_>>(),
+            ["junk_names[1]", "junk_names[2]", "junk_names[3]"]
+        );
+        assert_eq!(settings.lenient().junk_names, strings(&["*.tmp"]));
+        let rules = settings.junk_rules();
+        assert!(rules.is_junk("photo.tmp"));
+        assert!(rules.is_junk("[photo.jpg"), "prefixes remain literal");
+        assert!(!rules.is_junk("abc"));
     }
 
     const A: &str = "ism_a";

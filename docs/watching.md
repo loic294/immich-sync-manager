@@ -52,6 +52,14 @@ Passes are throttled. ISM's staging and trash folders, partial or temporary file
 library's exclusion patterns and the **Ignored names** and **Ignored prefixes** from
 **Settings → Files and sidecars** are ignored.
 
+**Ignored names** accepts case-insensitive glob patterns matching a whole file or folder name
+at any depth. For example, `*.tmp` ignores names ending in `.tmp` (including `.TMP`), `draft-?.jpg`
+matches a single character after `draft-`, and `[ab]*.bak` matches backup names starting with `a`
+or `b`. Plain names such as `Thumbs.db` still match exactly. Patterns cannot contain `/`; an
+ignored folder also excludes its descendants. Use `[*]`, `[?]`, or `[[]` to match a literal
+wildcard or opening bracket. Invalid patterns are rejected when saving.
+**Ignored prefixes** remains a literal starts-with match, not a glob.
+
 If the folder is unreachable, or a snapshot that held files is suddenly empty, detection **pauses**
 for that mapping with a warning; nothing is treated as deleted. After checking the mount, click
 **Accept contents** to take the current contents as the new baseline.
