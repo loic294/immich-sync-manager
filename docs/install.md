@@ -35,7 +35,8 @@ ghcr.io/loic294/immich-sync-manager:main
 ```
 
 `latest` tracks the same build. Use `sha-<full Git commit SHA>` or a digest to pin an exact build.
-Publication only updates these tags after both platform builds succeed. The **Docker image**
+Rust tests and platform builds run in parallel. Publication only updates these tags after the Rust
+tests and both platform builds (including container smoke tests) succeed. The **Docker image**
 workflow in the repository's Actions tab contains the build logs and can also be started manually
 on `main`. It uses the repository's built-in `GITHUB_TOKEN`; no registry password secret is needed.
 Confirm the GHCR package allows anonymous pulls before installing on another host. If its first

@@ -42,7 +42,6 @@ jobs:
 
   build:
     name: Build ${{ matrix.arch }}
-    needs: test
     if: github.ref == 'refs/heads/main'
     strategy:
       fail-fast: false
@@ -117,7 +116,7 @@ jobs:
 
   publish:
     name: Publish multi-platform image
-    needs: build
+    needs: [test, build]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
