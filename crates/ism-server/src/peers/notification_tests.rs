@@ -399,9 +399,18 @@ async fn cache_available(a: &Instance, peer: &net::Peer) -> (bool, bool) {
 }
 
 #[tokio::test]
-async fn notification_client_healthy_stream_keeps_old_snapshots_available() {
+async fn notification_client_idle_keepalives_preserve_old_snapshots_without_refresh_or_history() {
     let (a, b, peer) = fixture(0).await;
     wait("connected", || ready(&a, &peer)).await;
+    assert_eq!(
+        (
+            count(&b, NOTIFICATIONS),
+            count(&b, RECOVERY),
+            count(&b, PROGRESS)
+        ),
+        (1, 1, 1),
+        "initial catch-up fetches each snapshot once"
+    );
     failed_remote_operation(&b).await;
     wait("recovery snapshot", || async {
         sqlx::query_scalar::<_, bool>(
@@ -444,7 +453,11 @@ async fn notification_client_healthy_stream_keeps_old_snapshots_available() {
         (true, true),
         "healthy idle stream must not expire progress or recovery solely by snapshot age"
     );
-    let baseline = (count(&b, RECOVERY), count(&b, PROGRESS));
+    let baseline = (
+        count(&b, NOTIFICATIONS),
+        count(&b, RECOVERY),
+        count(&b, PROGRESS),
+    );
     let history = crate::activity::page(&a.state, 100, 0)
         .await
         .unwrap()
@@ -456,7 +469,14 @@ async fn notification_client_healthy_stream_keeps_old_snapshots_available() {
         (true, true),
         "live keepalives extend freshness"
     );
-    assert_eq!((count(&b, RECOVERY), count(&b, PROGRESS)), baseline);
+    assert_eq!(
+        (
+            count(&b, NOTIFICATIONS),
+            count(&b, RECOVERY),
+            count(&b, PROGRESS)
+        ),
+        baseline
+    );
     assert_eq!(
         crate::activity::page(&a.state, 100, 0)
             .await
@@ -573,42 +593,6 @@ async fn notification_client_failed_fetch_or_connection_never_extends_freshness(
         a.state.peer_streams.fresh(&peer.id, Snapshot::Activity),
         None,
         "removed connection is pruned"
-    );
-}
-
-#[tokio::test]
-async fn notification_client_idle_keepalive_does_not_refresh_or_create_history() {
-    let (a, b, peer) = fixture(0).await;
-    wait("initial authoritative catch-up", || ready(&a, &peer)).await;
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    let baseline = (
-        count(&b, NOTIFICATIONS),
-        count(&b, RECOVERY),
-        count(&b, PROGRESS),
-    );
-    let history = crate::activity::page(&a.state, 100, 0)
-        .await
-        .unwrap()
-        .history
-        .len();
-    assert_eq!(baseline, (1, 1, 1));
-    // Cross both three former polling ticks and the first SSE keepalive.
-    tokio::time::sleep(Duration::from_secs(16)).await;
-    assert_eq!(
-        (
-            count(&b, NOTIFICATIONS),
-            count(&b, RECOVERY),
-            count(&b, PROGRESS)
-        ),
-        baseline
-    );
-    assert_eq!(
-        crate::activity::page(&a.state, 100, 0)
-            .await
-            .unwrap()
-            .history
-            .len(),
-        history
     );
 }
 

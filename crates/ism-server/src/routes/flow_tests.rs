@@ -2238,7 +2238,7 @@ fn get(uri: &str, auth: &[(&str, &str)]) -> Request<Body> {
     b.body(Body::empty()).unwrap()
 }
 
-async fn harness() -> Harness {
+async fn unconfigured_harness() -> Harness {
     let dir = tempfile::tempdir().unwrap();
     let config = Config::for_tests(dir.path());
     let pool = crate::db::connect(dir.path()).await.unwrap();
@@ -2248,48 +2248,74 @@ async fn harness() -> Harness {
     let root = dir.path().join("photos");
     std::fs::create_dir_all(root.join("2024")).unwrap();
 
-    let setup = json!({ "username": "admin", "password": "correct horse battery", "instance_name": "Test" });
-    let r = send(&app, json_req("POST", "/api/admin/setup", &[], &setup)).await;
-    assert_eq!(
-        r.status,
-        StatusCode::FORBIDDEN,
-        "setup needs the CSRF header"
-    );
-    let r = send(
-        &app,
-        json_req(
-            "POST",
-            "/api/admin/setup",
-            &[("x-ism-request", "1")],
-            &setup,
-        ),
-    )
-    .await;
-    assert_eq!(r.status, StatusCode::NO_CONTENT, "{:?}", r.json());
-    let cookie = r.headers[header::SET_COOKIE]
-        .to_str()
-        .unwrap()
-        .split(';')
-        .next()
-        .unwrap()
-        .to_owned();
-    let again = send(
-        &app,
-        json_req(
-            "POST",
-            "/api/admin/setup",
-            &[("x-ism-request", "1")],
-            &setup,
-        ),
-    )
-    .await;
-    assert_eq!(again.status, StatusCode::CONFLICT);
     Harness {
         _dir: dir,
         root,
         app,
         state,
-        cookie,
+        cookie: String::new(),
+    }
+}
+
+async fn harness() -> Harness {
+    static PASSWORD_HASH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+    let mut h = unconfigured_harness().await;
+    let password_hash =
+        PASSWORD_HASH.get_or_init(|| crate::crypto::hash_password("correct horse battery"));
+    let user_id = sqlx::query_scalar(
+        "INSERT INTO admin_users (username, password_hash, created_at) VALUES ('admin', $1, $2) RETURNING id",
+    )
+    .bind(password_hash)
+    .bind(crate::db::now())
+    .fetch_one(&h.state.db)
+    .await
+    .unwrap();
+    crate::db::set_setting(&h.state.db, "instance_name", "Test")
+        .await
+        .unwrap();
+    let token = crate::auth::create_session(&h.state, user_id)
+        .await
+        .unwrap();
+    h.cookie = format!("{}={token}", crate::auth::SESSION_COOKIE);
+    h
+}
+
+#[tokio::test]
+async fn admin_setup_requires_csrf_and_cannot_be_repeated() {
+    let h = unconfigured_harness().await;
+    let setup = json!({ "username": "admin", "password": "correct horse battery", "instance_name": "Test" });
+    let r = send(&h.app, json_req("POST", "/api/admin/setup", &[], &setup)).await;
+    assert_eq!(
+        r.status,
+        StatusCode::FORBIDDEN,
+        "setup needs the CSRF header"
+    );
+    let r = send(&h.app, get("/api/admin/session", &[])).await;
+    assert_eq!(r.json()["needs_setup"], true);
+    for expected in [StatusCode::NO_CONTENT, StatusCode::CONFLICT] {
+        let r = send(
+            &h.app,
+            json_req(
+                "POST",
+                "/api/admin/setup",
+                &[("x-ism-request", "1")],
+                &setup,
+            ),
+        )
+        .await;
+        assert_eq!(r.status, expected);
+        if expected == StatusCode::NO_CONTENT {
+            let cookie = r.headers[header::SET_COOKIE]
+                .to_str()
+                .unwrap()
+                .split(';')
+                .next()
+                .unwrap();
+            let session = send(&h.app, get("/api/admin/session", &[("cookie", cookie)])).await;
+            assert_eq!(session.json()["authenticated"], true);
+            assert_eq!(session.json()["needs_setup"], false);
+        }
     }
 }
 
@@ -3657,43 +3683,10 @@ async fn admin_session_and_login() {
     assert_eq!(r.headers["cache-control"], "no-store");
 }
 
-#[tokio::test]
-async fn immich_writes_are_enabled_for_a_ready_server() {
-    let mut maintenance = ism_core::maintenance::MaintenanceState::default();
-    maintenance.phase = ism_core::maintenance::Phase::Active;
-    let server = crate::immich::registry::Server {
-        id: "server".into(),
-        name: "Example".into(),
-        url: "https://immich.example".into(),
-        external_library_api_capable: Some(true),
-        version: Some("3.4.1".into()),
-        compatible: true,
-        compatibility_detail: None,
-        maintenance,
-    };
-    assert_eq!(crate::immich::registry::write_block(&server), None);
-}
+#[test]
+fn immich_api_compatibility_controls_managed_changes_without_a_server_wide_recovery_hold() {
+    use ism_core::maintenance::Phase;
 
-#[tokio::test]
-async fn unresolved_recoveries_do_not_refuse_other_changes_on_the_server() {
-    let mut maintenance = ism_core::maintenance::MaintenanceState::default();
-    maintenance.phase = ism_core::maintenance::Phase::RecoveryRequired;
-    maintenance.unresolved_recoveries = 3;
-    let server = crate::immich::registry::Server {
-        id: "server".into(),
-        name: "Example".into(),
-        url: "https://immich.example".into(),
-        external_library_api_capable: Some(true),
-        version: Some("3.4.1".into()),
-        compatible: true,
-        compatibility_detail: None,
-        maintenance,
-    };
-    assert_eq!(crate::immich::registry::write_block(&server), None);
-}
-
-#[tokio::test]
-async fn immich_api_compatibility_controls_managed_changes() {
     let server = crate::immich::registry::Server {
         id: "server".into(),
         name: "Example".into(),
@@ -3704,8 +3697,20 @@ async fn immich_api_compatibility_controls_managed_changes() {
         compatibility_detail: None,
         maintenance: ism_core::maintenance::MaintenanceState::default(),
     };
-    assert_eq!(crate::immich::registry::write_block(&server), None);
-
+    for (phase, unresolved_recoveries) in [
+        (Phase::Idle, 0),
+        (Phase::Active, 0),
+        (Phase::RecoveryRequired, 3),
+    ] {
+        let mut server = server.clone();
+        server.maintenance.phase = phase;
+        server.maintenance.unresolved_recoveries = unresolved_recoveries;
+        assert_eq!(
+            crate::immich::registry::write_block(&server),
+            None,
+            "{phase:?}"
+        );
+    }
     let mut unverified = server;
     unverified.compatible = false;
     assert!(crate::immich::registry::write_block(&unverified).is_some());
@@ -3713,7 +3718,7 @@ async fn immich_api_compatibility_controls_managed_changes() {
 
 #[tokio::test]
 async fn new_server_requires_an_api_check() {
-    let h = harness().await;
+    let h = unconfigured_harness().await;
     sqlx::query(
         "INSERT INTO immich_servers (id, name, url, maintenance_json, created_at) \
          VALUES ('mode-default', 'Mode default', 'https://immich.example', $1, $2)",
