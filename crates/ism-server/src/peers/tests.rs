@@ -928,7 +928,14 @@ async fn mount_loss_never_becomes_a_mass_deletion_and_transient_waits_do_not_hid
     std::fs::remove_file(a.shared.join("unavailable.jpg")).unwrap();
     workers(&mut b);
     for _ in 0..200 {
-        if b.shared.join("ready.jpg").exists() {
+        let unavailable_waiting: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM sync_work
+             WHERE rel_path='unavailable.jpg' AND error IS NOT NULL)",
+        )
+        .fetch_one(&b.state.db)
+        .await
+        .unwrap();
+        if b.shared.join("ready.jpg").exists() && unavailable_waiting {
             break;
         }
         b.state.sync_wake.notify_one();
