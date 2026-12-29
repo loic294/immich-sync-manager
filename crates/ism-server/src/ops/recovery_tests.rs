@@ -1116,6 +1116,219 @@ async fn published_peer_upload_without_stage_finishes_after_restart() {
 }
 
 #[tokio::test]
+async fn fix_recovers_peer_publication_without_progress() {
+    use ism_core::dto::{RecoveryBatchInput, RecoveryKind, RecoveryState, RecoveryTarget};
+
+    for already_published in [false, true] {
+        let server = MockServer::start().await;
+        let mut fixture = Fixture::new(false, false).await;
+        let stage = fixture.peer_upload(Some(&server)).await;
+        if already_published {
+            fs::create_dir(fixture.base.join("moved")).unwrap();
+            fs::rename(&stage, fixture.base.join("moved/photo.jpg")).unwrap();
+        }
+        sqlx::query("UPDATE operation_items SET progress_json=NULL WHERE operation_id='op-1'")
+            .execute(&fixture.state.db)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE operations SET admitted_server_ids_json='[]' WHERE id='op-1'")
+            .execute(&fixture.state.db)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE immich_servers SET maintenance_json=$1 WHERE id='server-1'")
+            .bind(
+                serde_json::to_string(&ism_core::maintenance::MaintenanceState::default()).unwrap(),
+            )
+            .execute(&fixture.state.db)
+            .await
+            .unwrap();
+        fixture.restart().await;
+        published_asset(&server).await;
+        Mock::given(method("GET"))
+            .and(path("/api/admin/config"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "library":{"watch":{"enabled":false},"scan":{"enabled":false}},
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/api/queues/library"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/queues"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([{
+                "name":"library","isPaused":true,"statistics":{"active":0},
+            }])))
+            .mount(&server)
+            .await;
+        let input = RecoveryBatchInput {
+            targets: vec![RecoveryTarget {
+                kind: RecoveryKind::Operation,
+                id: "op-1".into(),
+                peer_id: None,
+            }],
+            all: false,
+            resolution: None,
+        };
+        let admitted = crate::peers::recovery::submit(&fixture.state, input.clone())
+            .await
+            .unwrap();
+        assert_eq!(admitted.items[0].state, RecoveryState::Queued);
+        crate::peers::recovery::tick(&fixture.state).await.unwrap();
+        let recovery = crate::peers::recovery::get(&fixture.state, RecoveryKind::Operation, "op-1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(recovery.state, RecoveryState::Fixed, "{recovery:?}");
+        assert_eq!(
+            fs::read(fixture.base.join("moved/photo.jpg")).unwrap(),
+            b"synthetic photo"
+        );
+        assert!(!stage.exists());
+        let (upload, status, asset): (String, String, String) = sqlx::query_as(
+            "SELECT u.status,o.status,(i.result_json::jsonb)->>'asset_id'
+             FROM uploads u JOIN operations o ON o.id=u.operation_id
+             JOIN operation_items i ON i.operation_id=o.id WHERE u.id='up-1'",
+        )
+        .fetch_one(&fixture.state.db)
+        .await
+        .unwrap();
+        assert_eq!(
+            (upload.as_str(), status.as_str(), asset.as_str()),
+            ("committed", "completed", "asset-1")
+        );
+        let (_, progress) = fixture.evidence().await;
+        assert!(progress.steps.iter().all(|step| step.status == "done"));
+        let pending: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM pending_peer_ops WHERE operation_id='op-1'")
+                .fetch_one(&fixture.state.db)
+                .await
+                .unwrap();
+        assert_eq!(pending, 0);
+        assert_eq!(
+            crate::peers::recovery::submit(&fixture.state, input)
+                .await
+                .unwrap()
+                .items[0]
+                .state,
+            RecoveryState::Fixed,
+        );
+    }
+}
+
+#[tokio::test]
+async fn missing_publication_progress_does_not_replace_authentication_or_journal_proof() {
+    for corruption in ["owner", "checksum", "execution", "journal"] {
+        let server = MockServer::start().await;
+        let mut fixture = Fixture::new(false, false).await;
+        let stage = fixture.peer_upload(Some(&server)).await;
+        sqlx::query("UPDATE operation_items SET progress_json=NULL WHERE operation_id='op-1'")
+            .execute(&fixture.state.db)
+            .await
+            .unwrap();
+        match corruption {
+            "owner" => {
+                sqlx::query("UPDATE uploads SET principal='peer:foreign-peer' WHERE id='up-1'")
+                    .execute(&fixture.state.db)
+                    .await
+                    .unwrap();
+            }
+            "checksum" | "execution" => {
+                let raw: String = sqlx::query_scalar(
+                    "SELECT journal_json FROM operation_items WHERE operation_id='op-1'",
+                )
+                .fetch_one(&fixture.state.db)
+                .await
+                .unwrap();
+                let mut journal: serde_json::Value = serde_json::from_str(&raw).unwrap();
+                if corruption == "checksum" {
+                    journal["verification"][0]["sha256"] = json!("0".repeat(64));
+                } else {
+                    journal.as_object_mut().unwrap().remove("execution_steps");
+                }
+                sqlx::query("UPDATE operation_items SET journal_json=$1 WHERE operation_id='op-1'")
+                    .bind(journal.to_string())
+                    .execute(&fixture.state.db)
+                    .await
+                    .unwrap();
+            }
+            "journal" => {
+                sqlx::query(
+                    "UPDATE operation_items SET journal_json=NULL WHERE operation_id='op-1'",
+                )
+                .execute(&fixture.state.db)
+                .await
+                .unwrap();
+            }
+            _ => unreachable!(),
+        }
+        assert!(
+            recover_bookkeeping(&fixture.state, "op-1").await.is_err(),
+            "{corruption}"
+        );
+        fixture.assert_waiting().await;
+        assert_eq!(fs::read(&stage).unwrap(), b"synthetic photo");
+        assert!(!fixture.base.join("moved/photo.jpg").exists());
+        assert!(fixture.trash().await.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn missing_publication_progress_still_requires_matching_bytes_and_immich_asset() {
+    for changed_content in [false, true] {
+        let server = MockServer::start().await;
+        let mut fixture = Fixture::new(false, false).await;
+        let stage = fixture.peer_upload(Some(&server)).await;
+        let destination = fixture.base.join("moved/photo.jpg");
+        fs::create_dir(destination.parent().unwrap()).unwrap();
+        fs::rename(&stage, &destination).unwrap();
+        if changed_content {
+            fs::write(&destination, b"changed content").unwrap();
+        }
+        sqlx::query("UPDATE operation_items SET progress_json=NULL WHERE operation_id='op-1'")
+            .execute(&fixture.state.db)
+            .await
+            .unwrap();
+        published_asset(&server).await;
+        Mock::given(method("GET"))
+            .and(path("/api/assets/asset-1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id":"asset-1","originalPath":"/library/moved/photo.jpg","libraryId":"library-1",
+                "ownerId":"foreign-owner","isTrashed":false,
+            })))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        assert!(recover_bookkeeping(&fixture.state, "op-1").await.is_err());
+        fixture.assert_waiting().await;
+        assert_eq!(
+            fs::read(&destination).unwrap(),
+            if changed_content {
+                b"changed content".as_slice()
+            } else {
+                b"synthetic photo".as_slice()
+            },
+        );
+        assert!(fixture.trash().await.is_empty());
+        assert_eq!(
+            registry::server(&fixture.state, "server-1")
+                .await
+                .unwrap()
+                .maintenance
+                .unresolved_recoveries,
+            1,
+        );
+        if !changed_content {
+            server.reset().await;
+            published_asset(&server).await;
+            assert!(recover_bookkeeping(&fixture.state, "op-1").await.unwrap());
+        }
+    }
+}
+
+#[tokio::test]
 async fn held_peer_publication_retains_barrier_until_immich_effect_is_verified() {
     let server = MockServer::start().await;
     let mut fixture = Fixture::new(false, false).await;

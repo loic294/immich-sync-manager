@@ -46,8 +46,8 @@ const LISTS: Record<ListField, ListSpec> = {
   },
   junk_names: {
     label: 'Ignored names',
-    placeholder: 'Thumbs.db',
-    hint: 'Files and folders with these names are never watched, replicated to peers or indexed. Case does not matter.',
+    placeholder: '*.tmp',
+    hint: 'Files and folders matching these names or glob patterns are never watched, replicated to peers or indexed. Use *.tmp for an extension, ? for one character, or [ab] for a character class. Matches the whole name at any depth; case does not matter.',
     max: MAX_JUNK_ENTRIES,
     allowSpaces: true,
     normalize: normalizeJunkEntry,

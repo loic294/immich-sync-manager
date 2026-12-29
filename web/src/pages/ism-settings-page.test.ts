@@ -99,4 +99,33 @@ describe('ism-settings-page', () => {
       }),
     );
   });
+
+  it('saves glob patterns in ignored names', async () => {
+    vi.spyOn(api, 'get').mockResolvedValue(view(null) as never);
+    const put = vi.spyOn(api, 'put').mockResolvedValue(view(null) as never);
+    const page = await mount('ism-settings-page');
+    await vi.waitFor(() => expect(filesSection(page)).not.toBeNull());
+
+    const input = page.querySelector(
+      'ism-chip-input[data-field="junk_names"] input',
+    ) as HTMLInputElement;
+    input.value = '*.tmp,draft-?.[ab],';
+    input.dispatchEvent(new InputEvent('input', { bubbles: true }));
+    await vi.waitFor(() => expect(saveButton(page)?.disabled).toBe(false));
+    saveButton(page)?.click();
+
+    await vi.waitFor(() =>
+      expect(put).toHaveBeenCalledWith(
+        '/api/admin/settings',
+        expect.objectContaining({
+          body: expect.objectContaining({
+            files: expect.objectContaining({
+              junk_names: ['Thumbs.db', '*.tmp', 'draft-?.[ab]'],
+            }),
+          }),
+        }),
+      ),
+    );
+    expect(page.textContent).toContain('Use *.tmp for an extension');
+  });
 });

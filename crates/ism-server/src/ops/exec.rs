@@ -862,13 +862,30 @@ async fn journal(state: &AppState, id: &str, index: i64, plan: &Plan) -> AppResu
         .flatten()
         .map(|d| format!("{d:?}"))
         .collect();
+    let progress = ism_core::dto::OperationTaskProgress {
+        files: plan.files.clone(),
+        steps: steps
+            .iter()
+            .cloned()
+            .chain(
+                plan.sidecars
+                    .keys()
+                    .map(|server| format!("Update Immich sidecars via API: {server}")),
+            )
+            .chain(std::iter::once("Record changes".into()))
+            .map(|label| ism_core::dto::OperationStep {
+                label,
+                status: "pending".into(),
+            })
+            .collect(),
+    };
     sqlx::query(
         "UPDATE operation_items SET journal_json = ($1::jsonb || COALESCE(
             (CASE WHEN journal_json IS JSON OBJECT THEN
                 (SELECT jsonb_object_agg(key, value) FROM jsonb_each(journal_json::jsonb)
                  WHERE key IN ('folder_restore_manifest','folder_prerequisites','recovery_execution')
                    AND jsonb_typeof(value) != 'null')
-             END), '{}'::jsonb))::text
+             END), '{}'::jsonb))::text, progress_json = $4
          WHERE operation_id = $2 AND idx = $3",
     )
     .bind(
@@ -887,30 +904,7 @@ async fn journal(state: &AppState, id: &str, index: i64, plan: &Plan) -> AppResu
     )
     .bind(id)
     .bind(index)
-    .execute(&state.db)
-    .await?;
-    let progress = ism_core::dto::OperationTaskProgress {
-        files: plan.files.clone(),
-        steps: steps
-            .into_iter()
-            .chain(
-                plan.sidecars
-                    .keys()
-                    .map(|server| format!("Update Immich sidecars via API: {server}")),
-            )
-            .chain(std::iter::once("Record changes".into()))
-            .map(|label| ism_core::dto::OperationStep {
-                label,
-                status: "pending".into(),
-            })
-            .collect(),
-    };
-    sqlx::query(
-        "UPDATE operation_items SET progress_json = $1 WHERE operation_id = $2 AND idx = $3",
-    )
     .bind(serde_json::to_string(&progress)?)
-    .bind(id)
-    .bind(index)
     .execute(&state.db)
     .await?;
     Ok(())
@@ -949,13 +943,6 @@ async fn recover_bookkeeping_locked(state: &AppState, id: &str) -> AppResult<boo
                 "an item did not complete",
             ));
         }
-        let progress: ism_core::dto::OperationTaskProgress =
-            serde_json::from_str(progress.as_deref().ok_or_else(|| {
-                AppError::conflict(
-                    "recovery_evidence_missing",
-                    "completed-step evidence is missing",
-                )
-            })?)?;
         let journal: serde_json::Value =
             serde_json::from_str(journal.as_deref().ok_or_else(|| {
                 AppError::conflict(
@@ -963,6 +950,11 @@ async fn recover_bookkeeping_locked(state: &AppState, id: &str) -> AppResult<boo
                     "verification journal is missing",
                 )
             })?)?;
+        let action = parse_action(&action)?;
+        let progress: ism_core::dto::OperationTaskProgress = match progress {
+            Some(raw) => serde_json::from_str(&raw)?,
+            None => recover_publish_progress(state, id, item, &action, &journal).await?,
+        };
         let api_effects: Vec<(usize, ApiStep)> = journal
             .get("api_effects")
             .map(|value| serde_json::from_value(value.clone()))
@@ -974,7 +966,6 @@ async fn recover_bookkeeping_locked(state: &AppState, id: &str) -> AppResult<boo
             .map(|value| serde_json::from_value(value.clone()))
             .transpose()?
             .unwrap_or_default();
-        let action = parse_action(&action)?;
         if journal.get("api_effects").is_none()
             && (journal["database"]
                 .as_array()
@@ -2135,6 +2126,96 @@ async fn authenticated_publish(
     journal: &serde_json::Value,
     progress: &ism_core::dto::OperationTaskProgress,
 ) -> AppResult<AuthenticatedPublish> {
+    let publication = publish_evidence(state, id, item, upload_id, journal, progress).await?;
+    verify_publish_hold(state, id, &publication.root).await?;
+    Ok(publication)
+}
+
+async fn recover_publish_progress(
+    state: &AppState,
+    id: &str,
+    item: i64,
+    action: &OperationAction,
+    journal: &serde_json::Value,
+) -> AppResult<ism_core::dto::OperationTaskProgress> {
+    let missing = || {
+        AppError::conflict(
+            "recovery_evidence_missing",
+            "completed-step evidence is missing; recovery requires an authenticated upload and execution journal",
+        )
+    };
+    let OperationAction::PublishUpload { upload_id } = action else {
+        return Err(missing());
+    };
+    let labels: Vec<String> =
+        serde_json::from_value(journal.get("steps").ok_or_else(missing)?.clone())?;
+    let execution: Vec<Step> =
+        serde_json::from_value(journal.get("execution_steps").ok_or_else(missing)?.clone())?;
+    if labels.is_empty() || labels.len() != execution.len() {
+        return Err(missing());
+    }
+    let raw: String = sqlx::query_scalar("SELECT request_json FROM uploads WHERE id=$1")
+        .bind(upload_id)
+        .fetch_optional(&state.db)
+        .await?
+        .ok_or_else(missing)?;
+    let request: ism_core::dto::CreateUpload = serde_json::from_str(&raw)?;
+    let [spec] = request.files.as_slice() else {
+        return Err(missing());
+    };
+    let target = files::parse_rel(&request.target.path)?
+        .join(&spec.name)
+        .map_err(AppError::internal)?;
+    let progress = ism_core::dto::OperationTaskProgress {
+        files: vec![ism_core::dto::PlannedFile {
+            from: None,
+            to: Some(ism_core::dto::Location {
+                root_id: request.target.root_id.clone(),
+                path: target.to_string(),
+            }),
+            role: spec.role,
+            copy: false,
+        }],
+        // These are a pending execution plan, never evidence that a step already succeeded.
+        steps: labels
+            .into_iter()
+            .chain(std::iter::once("Record changes".into()))
+            .map(|label| ism_core::dto::OperationStep {
+                label,
+                status: "pending".into(),
+            })
+            .collect(),
+    };
+    let publication = publish_evidence(state, id, item, upload_id, journal, &progress).await?;
+    recovery_window(state, id, &publication.root).await?;
+    verify_publish_hold(state, id, &publication.root).await?;
+    let updated = sqlx::query(
+        "UPDATE operation_items SET progress_json=$1
+         WHERE operation_id=$2 AND idx=$3 AND status='recovery_required'
+           AND progress_json IS NULL AND journal_json::jsonb=$4::jsonb",
+    )
+    .bind(serde_json::to_string(&progress)?)
+    .bind(id)
+    .bind(item)
+    .bind(journal.to_string())
+    .execute(&state.db)
+    .await?;
+    if updated.rows_affected() != 1 {
+        return Err(recovery_changed(
+            "publication evidence changed while rebuilding pending checks",
+        ));
+    }
+    Ok(progress)
+}
+
+async fn publish_evidence(
+    state: &AppState,
+    id: &str,
+    item: i64,
+    upload_id: &str,
+    journal: &serde_json::Value,
+    progress: &ism_core::dto::OperationTaskProgress,
+) -> AppResult<AuthenticatedPublish> {
     if upload_id.is_empty()
         || !upload_id
             .bytes()
@@ -2339,7 +2420,6 @@ async fn authenticated_publish(
             ));
         }
     }
-    verify_publish_hold(state, id, &root).await?;
     let staged = verified_upload_stage(&root, upload_id)?;
     Ok(AuthenticatedPublish {
         upload_id: upload_id.to_owned(),

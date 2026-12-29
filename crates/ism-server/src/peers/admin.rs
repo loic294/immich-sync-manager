@@ -6,8 +6,8 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use ism_core::dto::{
     ConflictPage, ConflictPageRow, ConflictResolution, ConflictSide, ConflictView, CreateUpload,
     Location, OperationAction, OperationRequest, OverrideInput, OverrideView, PeerAcceptInput,
-    PeerInvite, PeerView, RecoveryKind, ScheduleView, ShareInput, ShareView, SyncStatus,
-    TransferView,
+    PeerInvite, PeerShareFileCount, PeerView, RecoveryKind, ScheduleView, ShareInput, ShareView,
+    SyncStatus, TransferView,
 };
 use ism_core::schedule::Schedule;
 use ism_core::version::VersionVector;
@@ -214,6 +214,7 @@ pub async fn pair(
         instance_id: state.instance_id.clone(),
         name: state.instance_name().await,
         shares: Vec::new(),
+        file_counts: None,
     })
 }
 
@@ -362,6 +363,7 @@ pub async fn delete_peer(state: &AppState, id: &str) -> AppResult<()> {
     tx.commit().await?;
     state.peer_configuration_changed();
     db::audit(&state.db, "admin", "peer.removed", &peer.name).await;
+    state.peer_file_counts.lock().await.remove(id);
     state.emit(ServerEvent::SyncChanged);
     Ok(())
 }
@@ -394,10 +396,25 @@ pub async fn list_shares(state: &AppState) -> AppResult<Vec<ShareView>> {
         sqlx::query_as("SELECT id, last_scan_at FROM shares")
             .fetch_all(&state.db)
             .await?;
-    Ok(super::shares(state)
-        .await?
+    let counts = super::file_counts(state).await?;
+    let shares = super::shares(state).await?;
+    let peer_counts = state.peer_file_counts.lock().await;
+    Ok(shares
         .into_iter()
         .map(|s| ShareView {
+            file_count: counts.get(&s.id).copied().unwrap_or(0),
+            peer_file_counts: s
+                .peer_ids
+                .iter()
+                .map(|id| {
+                    let reported = peer_counts.get(id);
+                    PeerShareFileCount {
+                        peer_id: id.clone(),
+                        file_count: reported.and_then(|r| r.counts.get(&s.name)).copied(),
+                        observed_at: reported.map(|r| r.observed_at.clone()),
+                    }
+                })
+                .collect(),
             last_scan_at: scans
                 .iter()
                 .find(|(id, _)| *id == s.id)

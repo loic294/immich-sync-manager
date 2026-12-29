@@ -1503,6 +1503,90 @@ async fn stop_workers(instance: &mut Instance) {
 }
 
 #[tokio::test]
+async fn share_file_counts_report_present_inventory_and_peer_snapshots() {
+    let (mut a, mut b) = pair().await;
+    stop_workers(&mut a).await;
+    stop_workers(&mut b).await;
+    let local_peer = super::net::peers(&b.state).await.unwrap().remove(0);
+    let share = super::shares(&a.state).await.unwrap().remove(0);
+    b.state.peer_file_counts.lock().await.clear();
+    let initial = admin::list_shares(&b.state).await.unwrap().remove(0);
+    assert_eq!(initial.file_count, 0);
+    assert_eq!(initial.peer_file_counts[0].file_count, None);
+    assert_eq!(initial.peer_file_counts[0].observed_at, None);
+
+    write_old(&a.shared.join("photo.jpg"), b"photo");
+    write_old(&a.shared.join("photo.jpg.xmp"), b"sidecar");
+    scan(&a).await;
+    sqlx::query(
+        "INSERT INTO replica_files (share_id, rel_path, size, mtime_ns, sha256, deleted, vv_json)
+         VALUES ($1, 'removed.jpg', 1, 0, 'old', TRUE, '{}'),
+                ($1, 'pending.jpg', 1, 0, NULL, FALSE, '{}')",
+    )
+    .bind(&share.id)
+    .execute(&a.state.db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO shares (id, name, root_id, path, peer_ids_json, enabled)
+         VALUES ('private', 'Private', 'photos', 'private', '[]', TRUE)",
+    )
+    .execute(&a.state.db)
+    .await
+    .unwrap();
+
+    let hello: super::net::Hello =
+        super::net::get_json(&b.state, &local_peer, "/api/peer/v1/hello")
+            .await
+            .unwrap();
+    assert_eq!(hello.shares, vec!["Family"]);
+    assert_eq!(
+        hello.file_counts.as_ref().unwrap(),
+        &std::collections::BTreeMap::from([("Family".to_owned(), 2)])
+    );
+    let mut ui = b.state.events.subscribe();
+    let mut notifications = b.state.peer_events.subscribe();
+    super::net::record_file_counts(&b.state, &local_peer.id, &hello).await;
+    assert!(matches!(
+        ui.try_recv().unwrap(),
+        crate::state::ServerEvent::SyncChanged
+    ));
+    assert!(matches!(
+        notifications.try_recv(),
+        Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+    ));
+    super::net::record_file_counts(&b.state, &local_peer.id, &hello).await;
+    assert!(matches!(
+        ui.try_recv(),
+        Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+    ));
+    let local = admin::list_shares(&a.state).await.unwrap();
+    assert_eq!(
+        local.iter().find(|s| s.id == share.id).unwrap().file_count,
+        2
+    );
+    let remote = admin::list_shares(&b.state).await.unwrap().remove(0);
+    assert_eq!(remote.file_count, 0);
+    assert_eq!(remote.peer_file_counts[0].peer_id, local_peer.id);
+    assert_eq!(remote.peer_file_counts[0].file_count, Some(2));
+    assert!(remote.peer_file_counts[0].observed_at.is_some());
+
+    // Older peers omit counts; a missing share must not masquerade as zero either.
+    for file_counts in [Some(std::collections::BTreeMap::new()), None] {
+        let hello = super::net::Hello {
+            file_counts,
+            ..hello.clone()
+        };
+        super::net::record_file_counts(&b.state, &local_peer.id, &hello).await;
+        let remote = admin::list_shares(&b.state).await.unwrap().remove(0);
+        assert_eq!(remote.peer_file_counts[0].file_count, None);
+    }
+    let legacy: super::net::Hello =
+        serde_json::from_str(r#"{"instance_id":"example","name":"Example","shares":[]}"#).unwrap();
+    assert!(legacy.file_counts.is_none());
+}
+
+#[tokio::test]
 async fn share_subfolders_scope_source_inventory_and_destination_paths() {
     let (mut a, mut b) = pair().await;
     stop_workers(&mut a).await;

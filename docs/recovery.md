@@ -183,6 +183,15 @@ Fix requests coalesce, and verified completion is idempotent. Sync **Resolve** a
 workflow instead of accepting an administrator's filesystem attestation; server recovery cannot
 be acknowledged while sync maintenance remains unresolved.
 
+A single-file peer upload with a retained execution journal but missing step progress can also
+recover through **Fix** or the automatic recovery worker. ISM authenticates the original upload,
+destination, checksum, peer association, and journaled Immich effects, then rebuilds only
+**pending** checks and acquires the maintenance barrier before continuing. It verifies staging
+and destination bytes again, safely finishes journaled publication work, and verifies the Immich
+asset before completing bookkeeping. Missing or inconsistent journal evidence, changed content,
+and an unverified Immich asset keep recovery unresolved; a scan or retry is never proof of success.
+New operations save their journal and initial progress together to avoid a partial journal write.
+
 A peer publication that failed before execution because its destination already exists has no
 pending sync entry to re-add. New transfer archives retain the exact merged queued version vector.
 Recovery verifies that vector and transfer identity against the current destination. Identical
