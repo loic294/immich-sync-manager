@@ -554,6 +554,24 @@ async fn operation_waiting_for_maintenance_does_not_hold_share_scans() {
         .bind(&accepted.operation_id).bind(&independent.id).execute(&b.state.db).await.unwrap();
     write_old(&b.shared.join("independent.jpg"), b"photo");
 
+    // Hold planning after the initial claim so scans finish before the wait log is emitted.
+    let mut planning_gate = b.state.db.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(597)")
+        .execute(&mut *planning_gate)
+        .await
+        .unwrap();
+    sqlx::raw_sql(
+        "CREATE FUNCTION hold_maintenance_log() RETURNS trigger AS $$
+         BEGIN PERFORM pg_advisory_xact_lock(597); RETURN NEW; END; $$ LANGUAGE plpgsql;
+         CREATE TRIGGER hold_maintenance_log BEFORE UPDATE ON operations
+         FOR EACH ROW WHEN (OLD.status = 'waiting_maintenance'
+                            AND NEW.status = 'waiting_maintenance')
+         EXECUTE FUNCTION hold_maintenance_log();",
+    )
+    .execute(&b.state.db)
+    .await
+    .unwrap();
+
     let (output, subscriber) = crate::test_support::logs_at(tracing::Level::INFO);
     let operation = crate::ops::exec::run_operation(&b.state, &accepted.operation_id)
         .with_subscriber(subscriber);
@@ -592,6 +610,20 @@ async fn operation_waiting_for_maintenance_does_not_hold_share_scans() {
         waited = tokio::time::timeout(Duration::from_secs(2), gate.lock()) => {
             waited.expect("an operation that changed nothing must not hold other work");
         }
+    }
+    planning_gate.commit().await.unwrap();
+    tokio::select! {
+        result = &mut operation => panic!("operation was not held by the barrier: {result:?}"),
+        logged = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if String::from_utf8_lossy(&output.lock().unwrap())
+                    .contains("operation waiting for Immich library queue maintenance")
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }) => logged.expect("operation did not report its maintenance wait"),
     }
     let logs = String::from_utf8(output.lock().unwrap().clone()).unwrap();
     assert!(
