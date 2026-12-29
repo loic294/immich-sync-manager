@@ -713,6 +713,22 @@ async fn linked_folder_prerequisites_preserve_the_journaled_asset_and_original_h
             .mount(&server)
             .await;
         let search_published = published.clone();
+        let references_published = published.clone();
+        Mock::given(method("POST"))
+            .and(path("/api/libraries/library-1/files/references"))
+            .respond_with(move |request: &wiremock::Request| {
+                let query: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                let asset_path = if references_published.load(std::sync::atomic::Ordering::SeqCst) {
+                    "/library/moved/album/nested/photo.jpg"
+                } else {
+                    "/library/album/nested/photo.jpg"
+                };
+                let assets = if query["path"] == asset_path {
+                    vec![json!({"id":"asset-1","originalPath":asset_path,"libraryId":"library-1",
+                        "ownerId":if valid_owner {"owner-1"} else {"foreign-owner"},"isTrashed":false})]
+                } else { vec![] };
+                ResponseTemplate::new(200).set_body_json(json!({"assets":assets,"sidecars":[],"nextCursor":null}))
+            }).mount(&server).await;
         Mock::given(method("POST"))
             .and(path("/api/search/metadata"))
             .respond_with(move |_: &wiremock::Request| {
@@ -747,6 +763,7 @@ async fn linked_folder_prerequisites_preserve_the_journaled_asset_and_original_h
             .and(wiremock::matchers::body_json(json!({
                 "sourcePath":"/library/album/nested/photo.jpg",
                 "destinationPath":"/library/moved/album/nested/photo.jpg","assetId":"asset-1",
+                "preserveSidecars":true,
             })))
             .respond_with(move |_: &wiremock::Request| {
                 move_published.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -860,7 +877,7 @@ async fn absence_verification_is_read_only_and_rejects_missing_immich_proof() {
 
 #[test]
 fn absence_accepts_only_trashed_references_in_the_exact_library_and_owner() {
-    let mut asset = pg::AssetRow {
+    let mut asset = AssetRow {
         id: "asset-1".into(),
         owner_id: "owner-1".into(),
         library_id: Some("library-1".into()),
@@ -879,6 +896,12 @@ fn absence_accepts_only_trashed_references_in_the_exact_library_and_owner() {
 }
 
 async fn published_asset(server: &MockServer) {
+    Mock::given(method("POST"))
+        .and(path("/api/libraries/library-1/files/references"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "assets":[{"id":"asset-1","originalPath":"/library/moved/photo.jpg","libraryId":"library-1",
+                "ownerId":"owner-1","isTrashed":false}],"sidecars":[],"nextCursor":null,
+        }))).mount(server).await;
     Mock::given(method("POST"))
         .and(path("/api/search/metadata"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
@@ -1269,11 +1292,11 @@ async fn missing_publication_progress_still_requires_matching_bytes_and_immich_a
             .await
             .unwrap();
         published_asset(&server).await;
-        Mock::given(method("GET"))
-            .and(path("/api/assets/asset-1"))
+        Mock::given(method("POST"))
+            .and(path("/api/libraries/library-1/files/references"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "id":"asset-1","originalPath":"/library/moved/photo.jpg","libraryId":"library-1",
-                "ownerId":"foreign-owner","isTrashed":false,
+                "assets":[{"id":"asset-1","originalPath":"/library/moved/photo.jpg","libraryId":"library-1",
+                "ownerId":"foreign-owner","isTrashed":false}],"sidecars":[],"nextCursor":null,
             })))
             .with_priority(1)
             .mount(&server)
@@ -1535,10 +1558,15 @@ impl Fixture {
             ..Default::default()
         };
         sqlx::query(
-            "INSERT INTO immich_servers(id,name,url,external_library_move_mode,maintenance_json,created_at)
-             VALUES('server-1','Synthetic Immich',$1,'api_only',$2,$3)",
-        ).bind(server.uri()).bind(serde_json::to_string(&maintenance).unwrap())
-            .bind(db::now()).execute(&self.state.db).await.unwrap();
+            "INSERT INTO immich_servers(id,name,url,maintenance_json,created_at)
+             VALUES('server-1','Synthetic Immich',$1,$2,$3)",
+        )
+        .bind(server.uri())
+        .bind(serde_json::to_string(&maintenance).unwrap())
+        .bind(db::now())
+        .execute(&self.state.db)
+        .await
+        .unwrap();
         sqlx::query(
             "INSERT INTO immich_accounts(id,server_id,label,email,immich_user_id,is_admin,api_key_enc,status,created_at)
              VALUES('account-1','server-1','Synthetic user','synthetic@example.test','owner-1',TRUE,$1,'ok',$2)",

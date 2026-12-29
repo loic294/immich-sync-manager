@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::time::Duration;
 
-use ism_core::dto::{ImmichMoveMode, ScanScheduleView};
+use ism_core::dto::ScanScheduleView;
 use ism_core::maintenance::IdleConfirmation;
 use serde::{Deserialize, Serialize};
 
@@ -981,7 +981,7 @@ async fn dispatch_file(
     state: &AppState,
     server_id: &str,
     library_id: &str,
-    server: &registry::Server,
+    _server: &registry::Server,
     api: &crate::immich::api::Api,
     path: String,
     kind: WorkKind,
@@ -991,16 +991,6 @@ async fn dispatch_file(
     let immich = |e: crate::immich::api::ApiError| {
         AppError::conflict("immich_error", crate::error::redact(&e.to_string()))
     };
-    if server.external_library_move_mode == ImmichMoveMode::DbOnly {
-        if kind == WorkKind::Removed {
-            return Err(AppError::conflict(
-                "file_sync_unavailable",
-                "outside removals require the external-library file remove API; folder scans cannot reconcile removals",
-            ));
-        }
-        folders.insert(Work::folder_for_file(&path)?.path);
-        return Ok(());
-    }
     // The add endpoint is deliberately a no-op for existing assets. There is no update
     // endpoint; changed files (including sidecars) can only request a folder scan.
     let result = match kind {
@@ -1031,13 +1021,10 @@ async fn dispatch_file(
                 recreated.push(path);
                 return Ok(());
             }
-            let unavailable = error.is_external_library_api_unavailable()
-                && server.external_library_move_mode == ImmichMoveMode::ApiWithDbFallback
-                && server.external_library_api_capable != Some(true);
             let unsupported = unsupported_added_file(&error);
             // Folder scans only discover files in the fork; they cannot reconcile
             // failed removals. Keep that failure visible rather than reporting success.
-            if kind == WorkKind::Removed || !(unavailable || unsupported) {
+            if kind == WorkKind::Removed || !unsupported {
                 return Err(immich(error));
             }
             tracing::warn!(library = %library_id, path = %crate::error::redact(&path), "file synchronization failed; requesting a scoped fallback: {}", crate::error::redact(&error.to_string()));

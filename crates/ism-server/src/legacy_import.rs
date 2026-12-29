@@ -136,7 +136,13 @@ pub(crate) async fn import(pool: &PgPool, path: &Path) -> anyhow::Result<Vec<(&'
             let mut query = sqlx::query(sqlx::AssertSqlSafe(insert.clone()));
             for (i, (name, _)) in columns.iter().enumerate() {
                 let value: Option<String> = row.try_get(i)?;
-                let value = if RESET.contains(&(*table, name.as_str())) {
+                let value = if *table == "immich_servers" && name == "compatible" {
+                    Some("false".to_owned())
+                } else if *table == "immich_servers" && name == "external_library_api_capable" {
+                    None
+                } else if *table == "immich_servers" && name == "compatibility_detail" {
+                    Some("API-only upgrade: run the Immich API compatibility check".to_owned())
+                } else if RESET.contains(&(*table, name.as_str())) {
                     Some("0".to_owned())
                 } else {
                     value
@@ -181,6 +187,12 @@ mod tests {
         for statement in [
             "CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
             "INSERT INTO settings VALUES ('instance_id', 'instance-1')",
+            "CREATE TABLE immich_servers (id TEXT PRIMARY KEY, name TEXT NOT NULL, url TEXT NOT NULL,
+               compatible INTEGER NOT NULL, external_library_api_capable INTEGER,
+               compatibility_detail TEXT, created_at TEXT NOT NULL, database_url_enc TEXT,
+               maintenance_json TEXT NOT NULL)",
+            "INSERT INTO immich_servers VALUES ('server-1','Synthetic server','https://immich.example',
+               1,1,'Old schema check passed','2026-01-01T00:00:00Z','retired-encrypted-setting','{}')",
             "CREATE TABLE peers (id TEXT PRIMARY KEY, name TEXT NOT NULL, url TEXT NOT NULL,
                instance_id TEXT, secret_enc TEXT NOT NULL, status TEXT NOT NULL, last_seen_at TEXT,
                last_error TEXT, cursor INTEGER NOT NULL DEFAULT 0,
@@ -218,6 +230,14 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(instance, "instance-1");
+        let compatibility: (bool, Option<bool>) = sqlx::query_as(
+            "SELECT compatible,external_library_api_capable FROM immich_servers WHERE id='server-1'",
+        ).fetch_one(&target).await.unwrap();
+        assert_eq!(
+            compatibility,
+            (false, None),
+            "legacy schema checks cannot authorize API-only operations"
+        );
         let peer: (i64, i64, i64, bool) = sqlx::query_as(
             "SELECT cursor, events_applied, received_cursor, instance_id = 'instance-2'
              FROM peers WHERE id = 'p1'",

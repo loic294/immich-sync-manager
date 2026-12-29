@@ -1174,10 +1174,10 @@ async fn changed_tree_choice(
     choice: ConflictResolution,
     relocate_peer: bool,
     relocate_again: bool,
-    database_url: Option<&str>,
+    initial_asset_path: Option<&str>,
 ) {
     let (mut a, mut b, operation) = missing_folder().await;
-    let immich = if let Some(url) = database_url {
+    let immich = if let Some(url) = initial_asset_path {
         Some(linked_restore(&a, &b, &operation, Some(url)).await)
     } else {
         None
@@ -1341,107 +1341,30 @@ async fn changed_tree_choice(
 }
 
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL database named ismtest"]
-async fn disposable_linked_relocated_restoration_preserves_both_asset_versions() {
-    let url = std::env::var("ISM_DISPOSABLE_IMMICH_DATABASE_URL")
-        .expect("set the disposable proof database URL");
-    assert!(url.ends_with("/ismtest"), "use only the proof database");
-    let pool = crate::immich::pg::connect(&url).await.unwrap();
-    sqlx::query(
-        r#"CREATE TABLE asset (
-            id text PRIMARY KEY, "ownerId" text NOT NULL, "libraryId" text,
-            "originalPath" text NOT NULL, "livePhotoVideoId" text, "stackId" text,
-            "duplicateId" text, "deletedAt" timestamptz
-        )"#,
+async fn api_linked_relocated_restoration_preserves_both_asset_versions() {
+    changed_tree_choice(
+        ConflictResolution::KeepBoth,
+        true,
+        false,
+        Some("/library/shared/new/nested/photo.jpg"),
     )
-    .execute(&pool)
-    .await
-    .unwrap();
-    sqlx::query(
-        r#"CREATE TABLE asset_file (id text PRIMARY KEY,"assetId" text,path text,type text)"#,
-    )
-    .execute(&pool)
-    .await
-    .unwrap();
-    sqlx::query(
-        r#"INSERT INTO asset(id,"ownerId","libraryId","originalPath")
-           VALUES('asset-1','owner-1','library-1','/library/shared/new/nested/photo.jpg')"#,
-    )
-    .execute(&pool)
-    .await
-    .unwrap();
-    changed_tree_choice(ConflictResolution::KeepBoth, true, false, Some(&url)).await;
-    sqlx::query("DROP TABLE asset_file,asset")
-        .execute(&pool)
-        .await
-        .unwrap();
-    pool.close().await;
+    .await;
 }
 
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL database named ismtest"]
-async fn disposable_linked_folder_restoration_keep_both_preserves_asset() {
-    let url = std::env::var("ISM_DISPOSABLE_IMMICH_DATABASE_URL")
-        .expect("set the disposable proof database URL");
-    assert!(url.ends_with("/ismtest"), "use only the proof database");
-    let pool = crate::immich::pg::connect(&url).await.unwrap();
-    sqlx::query(
-        r#"CREATE TABLE asset (
-            id text PRIMARY KEY, "ownerId" text NOT NULL, "libraryId" text,
-            "originalPath" text NOT NULL, "livePhotoVideoId" text, "stackId" text,
-            "duplicateId" text, "deletedAt" timestamptz
-        )"#,
+async fn api_linked_folder_restoration_keep_both_preserves_asset() {
+    changed_version_choice(
+        ConflictResolution::KeepBoth,
+        true,
+        Some("/library/shared/new/nested/photo.jpg"),
     )
-    .execute(&pool)
-    .await
-    .unwrap();
-    sqlx::query(
-        r#"INSERT INTO asset(id,"ownerId","libraryId","originalPath")
-           VALUES('asset-1','owner-1','library-1','/library/shared/new/nested/photo.jpg')"#,
-    )
-    .execute(&pool)
-    .await
-    .unwrap();
-    changed_version_choice(ConflictResolution::KeepBoth, true, Some(&url)).await;
-    sqlx::query("DROP TABLE asset")
-        .execute(&pool)
-        .await
-        .unwrap();
-    pool.close().await;
+    .await;
 }
 
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL database named ismtest"]
-async fn disposable_linked_overlapping_keep_both_moves_existing_asset_under_barrier() {
-    let url = std::env::var("ISM_DISPOSABLE_IMMICH_DATABASE_URL")
-        .expect("set the disposable proof database URL");
-    assert!(url.ends_with("/ismtest"), "use only the proof database");
-    let pool = crate::immich::pg::connect(&url).await.unwrap();
-    sqlx::query(
-        r#"CREATE TABLE asset (
-            id text PRIMARY KEY, "ownerId" text NOT NULL, "libraryId" text,
-            "originalPath" text NOT NULL, "livePhotoVideoId" text, "stackId" text,
-            "duplicateId" text, "deletedAt" timestamptz
-        )"#,
-    )
-    .execute(&pool)
-    .await
-    .unwrap();
-    sqlx::query(
-        r#"CREATE TABLE asset_file (id text PRIMARY KEY,"assetId" text,path text,type text)"#,
-    )
-    .execute(&pool)
-    .await
-    .unwrap();
-    sqlx::query(
-        r#"INSERT INTO asset(id,"ownerId","libraryId","originalPath")
-           VALUES('asset-1','owner-1','library-1','/library/shared/old/nested/photo.jpg')"#,
-    )
-    .execute(&pool)
-    .await
-    .unwrap();
+async fn api_linked_overlapping_keep_both_moves_existing_asset_under_barrier() {
     let (a, b, id) = setup(true, false).await;
-    let (server, assets) = linked_restore(&a, &b, "no-existing-operation", Some(&url)).await;
+    let (server, assets) = linked_restore(&a, &b, "no-existing-operation", None).await;
     sqlx::query(
         "UPDATE immich_servers SET version='3.4.1',maintenance_json=$1 WHERE id='server-1'",
     )
@@ -1484,20 +1407,16 @@ async fn disposable_linked_overlapping_keep_both_moves_existing_asset_under_barr
         ism_core::maintenance::Phase::Idle
     );
     assert!(contains_bytes(&a, b"local source"));
-    sqlx::query("DROP TABLE asset_file,asset")
-        .execute(&pool)
-        .await
-        .unwrap();
 }
 
 async fn changed_version_choice(
     choice: ConflictResolution,
     linked: bool,
-    database_url: Option<&str>,
+    initial_asset_path: Option<&str>,
 ) {
     let (mut a, mut b, operation) = missing_folder().await;
     let immich = if linked {
-        Some(linked_restore(&a, &b, &operation, database_url).await)
+        Some(linked_restore(&a, &b, &operation, initial_asset_path).await)
     } else {
         None
     };
@@ -1707,7 +1626,7 @@ async fn linked_restore(
     instance: &Instance,
     peer: &Instance,
     operation: &str,
-    database_url: Option<&str>,
+    initial_asset_path: Option<&str>,
 ) -> (wiremock::MockServer, SyntheticAssets) {
     use wiremock::{
         Mock, MockServer, ResponseTemplate,
@@ -1749,8 +1668,39 @@ async fn linked_restore(
     let assets: SyntheticAssets =
         std::sync::Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::from([(
             "asset-1".into(),
-            "/library/shared/old/nested/photo.jpg".into(),
+            initial_asset_path
+                .unwrap_or("/library/shared/old/nested/photo.jpg")
+                .into(),
         )])));
+    let reference_assets = assets.clone();
+    Mock::given(method("POST"))
+        .and(path("/api/libraries/library-1/files/references"))
+        .respond_with(move |request: &wiremock::Request| {
+            let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+            let requested = body["path"].as_str().unwrap();
+            let recursive = body["recursive"].as_bool().unwrap();
+            let entries: Vec<_> = reference_assets
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, source)| {
+                    source.as_str() == requested
+                        || recursive
+                            && source.starts_with(&format!("{}/", requested.trim_end_matches('/')))
+                })
+                .map(|(id, source)| {
+                    serde_json::json!({
+                        "id":id,"originalPath":source,"ownerId":"owner-1",
+                        "libraryId":"library-1","isTrashed":false,
+                    })
+                })
+                .collect();
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "assets":entries,"sidecars":[],"nextCursor":null
+            }))
+        })
+        .mount(&server)
+        .await;
     let search_assets = assets.clone();
     Mock::given(method("POST"))
         .and(path("/api/search/metadata"))
@@ -1839,13 +1789,15 @@ async fn linked_restore(
         ..Default::default()
     };
     sqlx::query(
-        "INSERT INTO immich_servers(id,name,url,database_url_enc,compatible,external_library_move_mode,maintenance_json,created_at)
-         VALUES('server-1','Synthetic Immich',$1,$2,true,'api_only',$3,$4)",
-    ).bind(server.uri())
-        .bind(instance.state.secrets.encrypt(crate::immich::registry::DATABASE_URL_PURPOSE,
-            database_url.unwrap_or("postgres://test:test@db.example/immich")).unwrap())
-        .bind(serde_json::to_string(&maintenance).unwrap())
-        .bind(crate::db::now()).execute(&instance.state.db).await.unwrap();
+        "INSERT INTO immich_servers(id,name,url,compatible,maintenance_json,created_at)
+         VALUES('server-1','Synthetic Immich',$1,true,$2,$3)",
+    )
+    .bind(server.uri())
+    .bind(serde_json::to_string(&maintenance).unwrap())
+    .bind(crate::db::now())
+    .execute(&instance.state.db)
+    .await
+    .unwrap();
     sqlx::query(
         "INSERT INTO immich_accounts(id,server_id,label,email,immich_user_id,is_admin,api_key_enc,status,created_at)
          VALUES('account-1','server-1','Synthetic user','synthetic@account.example','owner-1',true,$1,'ok',$2)",

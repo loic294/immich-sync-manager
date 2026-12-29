@@ -125,7 +125,7 @@ pub(crate) async fn selected_snapshot(
             let mut item = template.clone();
             item.id = format!("compatibility:{}", server.id);
             item.title = format!("Check Immich compatibility: {}", server.name);
-            item.message = "Changes that require direct database access cannot proceed. Run the compatibility check in Servers; ISM supports Immich 3.4.1.".into();
+            item.message = "Immich-linked changes need verified API access. Run the compatibility check in Servers and ensure the Immich fork's file-management APIs are enabled.".into();
             items.push(item);
         }
         let maintenance: MaintenanceState = match serde_json::from_str(&server.maintenance_json) {

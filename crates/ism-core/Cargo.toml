@@ -16,7 +16,6 @@ chrono-tz.workspace = true
 glob.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-sha1.workspace = true
 thiserror.workspace = true
 ts-rs.workspace = true
 unicode-normalization.workspace = true

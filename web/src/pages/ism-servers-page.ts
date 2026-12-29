@@ -61,16 +61,9 @@ export class IsmServersPage extends IsmPage {
     event.preventDefault();
     const formElement = event.target as HTMLFormElement;
     const form = new FormData(formElement);
-    const databaseUrl = String(form.get('database_url') ?? '').trim();
-    const clearDatabase = form.get('clear_database') === 'on';
     const body: ImmichServerInput = {
       name: String(form.get('name') ?? '').trim(),
       url: String(form.get('url') ?? '').trim(),
-      database_url: clearDatabase ? '' : databaseUrl || null,
-      direct_writes_enabled: form.get('direct_writes_enabled') === 'on',
-      external_library_move_mode: String(
-        form.get('external_library_move_mode'),
-      ) as ImmichServerInput['external_library_move_mode'],
     };
     const editing = this.editing;
     const ok = await this.act(
@@ -211,13 +204,11 @@ export class IsmServersPage extends IsmPage {
                   ${server.version ? `v${server.version}` : 'Version unknown'}
                 </span>
                 <span class="badge badge-sm badge-ghost">
-                  ${server.database_configured ? 'Database connected' : 'No database access'}
+                  API-only access
                 </span>
-                <span class="badge badge-sm badge-info badge-soft">${humanize(server.external_library_move_mode)}</span>
                 <span class="badge badge-sm ${server.external_library_api_capable === true ? 'badge-success' : server.external_library_api_capable === false ? 'badge-warning' : 'badge-ghost'} badge-soft">
                   ${server.external_library_api_capable === true ? 'External API available' : server.external_library_api_capable === false ? 'External API unavailable' : 'External API unverified'}
                 </span>
-                ${server.direct_writes_enabled ? html`<span class="badge badge-sm badge-warning badge-soft">Direct writes on</span>` : nothing}
               </div>
               ${server.compatibility_detail ? html`<p class="mt-1 text-sm text-error">${server.compatibility_detail}</p>` : nothing}
             </div>
@@ -317,36 +308,7 @@ export class IsmServersPage extends IsmPage {
             <fieldset class="fieldset">
               <legend class="fieldset-legend">URL</legend>
               <input name="url" type="url" class="input w-full" required .value=${s?.url ?? ''} placeholder="http://immich-server:2283" />
-              <p class="label">As reachable from this container. Immich v3.4.1 is required.</p>
-            </fieldset>
-            <fieldset class="fieldset">
-              <legend class="fieldset-legend">Database URL (optional)</legend>
-              <input
-                name="database_url"
-                type="password"
-                class="input w-full"
-                autocomplete="off"
-                placeholder=${s?.database_configured ? 'Unchanged' : 'postgres://user:password@database:5432/immich'}
-              />
-              <p class="label">Needed for moves and renames inside external libraries. Stored encrypted.</p>
-              ${
-                s?.database_configured
-                  ? html`<label class="label"><input type="checkbox" class="checkbox checkbox-sm" name="clear_database" />Remove the stored database URL</label>`
-                  : nothing
-              }
-            </fieldset>
-            <label class="label mt-2">
-              <input type="checkbox" class="toggle toggle-sm" name="direct_writes_enabled" .checked=${s?.direct_writes_enabled ?? false} />
-              Allow direct database writes for moves and renames
-            </label>
-            <fieldset class="fieldset">
-              <legend class="fieldset-legend">External-library move mode</legend>
-              <select name="external_library_move_mode" class="select w-full" .value=${s?.external_library_move_mode ?? 'api_with_db_fallback'}>
-                <option value="api_only">API only — never use direct database fallback</option>
-                <option value="api_with_db_fallback">API with DB fallback — compatibility for stock Immich</option>
-                <option value="db_only">DB only — skip the external-library move API</option>
-              </select>
-              <p class="label">API mode is preferred. DB modes require database access and direct writes.</p>
+              <p class="label">As reachable from this container. Requires the Immich fork's external-library file APIs. No Immich database connection is used.</p>
             </fieldset>
             <div class="modal-action">
               <button type="button" class="btn btn-ghost" @click=${() => this.serverDialog.value?.close()}>Cancel</button>

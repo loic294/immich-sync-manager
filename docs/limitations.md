@@ -1,16 +1,17 @@
 # Known limitations
 
-- **Immich v3.4.1 only.** Other versions block writes until support is added and tested.
+- **Requires the Immich fork's file APIs.** Compatibility follows API capabilities, not a pinned
+  version or database schema. Missing APIs block the affected operation; there is no SQL fallback.
 - **Immich write safety rests on the barrier.** Immich-linked writes run only while Immich's watcher
-  and scheduled scans are off and its `library` queue is paused and idle; this was proven end to end
-  against stock v3.4.1 (`docker/immich-proof/RESULTS.md`). Other Immich job types are not paused; a
-  job racing a move fails to read the old file rather than changing the library.
+  and scheduled scans are off. Operations needing queue quiescence pause the `library` queue;
+  guarded file API operations can run without waiting for it. Concurrent changes that invalidate
+  an API snapshot stop the operation and require retry or recovery.
 - **Change detection is ISM's.** Immich's file watcher and scheduled scans stay off; changes made
   outside ISM reach Immich through ISM's watcher, with a library scan 2 minutes after the last change.
   Polled network shares notice changes only at the next pass (default every 5 minutes). Mappings
   that are not linked to an Immich library or a peer share are not watched.
-- **Ownership transfers** are refused when other Immich rows that reference the asset (for example
-  album membership or shared links) would be left inconsistent. The operation preview lists them.
+- **Ownership transfers** require explicit approval and are validated by Immich's file-move API.
+  ISM does not inspect Immich's internal tables to predict transfer blockers.
 - **Trash.** ISM's trash keeps files in `.ism-trash` in each root and the assets in Immich's trash. If
   Immich empties its trash first, restoring brings the files back as new assets (with new IDs).
   File-group restores check the names, types and SHA-256 hashes of quarantined originals and

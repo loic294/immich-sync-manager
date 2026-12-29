@@ -10114,8 +10114,8 @@ async fn cancelled_peer_folder_creation_can_be_explicitly_retried() {
 async fn incoming_empty_folder_is_not_created_without_queue_access() {
     let (_a, b, peer, _) = pending_folder_fixture().await;
     sqlx::query(
-        "INSERT INTO immich_servers (id, name, url, database_url_enc, direct_writes_enabled, version, compatible, maintenance_json, created_at)
-         VALUES ('immich', 'Immich', 'https://immich.example', 'unused', true, '3.4.1', true, $1, $2)",
+        "INSERT INTO immich_servers (id, name, url, version, compatible, maintenance_json, created_at)
+         VALUES ('immich', 'Immich', 'https://immich.example', '4.0.1', true, $1, $2)",
     )
     .bind(serde_json::to_string(&ism_core::maintenance::MaintenanceState::default()).unwrap())
     .bind(crate::db::now())

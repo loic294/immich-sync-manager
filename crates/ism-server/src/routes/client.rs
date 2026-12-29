@@ -26,7 +26,7 @@ use super::{last_event_id, serve_file, sse};
 use crate::auth::{Client, Principal};
 use crate::error::{AppError, AppResult};
 use crate::files::{self, Root};
-use crate::immich::{pg, registry};
+use crate::immich::registry;
 use crate::ops::{self, uploads};
 use crate::state::{AppState, ServerEvent};
 
@@ -153,7 +153,7 @@ fn immich_unavailable(detail: impl std::fmt::Display) -> AppError {
     AppError::new(
         StatusCode::SERVICE_UNAVAILABLE,
         "immich_unavailable",
-        format!("the Immich database cannot be read: {detail}"),
+        format!("the Immich API cannot be read: {detail}"),
     )
 }
 
@@ -191,23 +191,28 @@ async fn assets(
         .ok_or_else(|| AppError::internal("linked root without an Immich path"))?;
     let after_abs = after.as_ref().and_then(|a| root.immich_path(a));
     let server = registry::server(&state, server_id).await?;
-    if !server.compatible || server.database_url_enc.is_none() {
-        return Err(immich_unavailable(
-            "the server is incompatible or has no database connection",
-        ));
-    }
-    let pool = registry::pg_pool(&state, &server)
+    let library = root
+        .library_id
+        .as_deref()
+        .ok_or_else(|| immich_unavailable("no mapped library"))?;
+    let api = registry::library_api(&state, &server, library)
         .await
         .map_err(|e| immich_unavailable(e.message()))?;
-    let mut conn = pool.acquire().await.map_err(immich_unavailable)?;
-    let mut rows = pg::live_assets_page(
-        &mut conn,
-        &folder_abs,
-        after_abs.as_deref(),
-        i64::from(limit) + 1,
-    )
-    .await
-    .map_err(immich_unavailable)?;
+    let mut rows: Vec<_> = api
+        .assets_under(&folder_abs)
+        .await
+        .map_err(immich_unavailable)?
+        .into_iter()
+        .filter(|asset| {
+            !asset.trashed
+                && asset.library_id.as_deref() == Some(library)
+                && after_abs
+                    .as_deref()
+                    .is_none_or(|after| asset.original_path.as_str() > after)
+        })
+        .map(|asset| (asset.id, asset.original_path))
+        .collect();
+    rows.sort_by(|a, b| a.1.cmp(&b.1));
     let more = rows.len() > limit as usize;
     rows.truncate(limit as usize);
     let assets: Vec<ClientAsset> = rows
@@ -342,25 +347,17 @@ pub async fn build_manifest(
     let names: Vec<String> = siblings.iter().map(|(n, _)| n.clone()).collect();
     let companions = companions_of(&name, &names, &state.sidecar_extensions());
 
-    // Immich links (best effort; only when the database is readable).
-    let mut conn = None;
-    if let Some(server_id) = &root.server_id
-        && let Ok(server) = registry::server(state, server_id).await
-        && server.compatible
-        && server.database_url_enc.is_some()
-        && let Ok(pool) = registry::pg_pool(state, &server).await
-    {
-        conn = pool.acquire().await.ok();
-    }
+    let api = if let (Some(server_id), Some(library)) = (&root.server_id, &root.library_id) {
+        let server = registry::server(state, server_id).await?;
+        Some(registry::library_api(state, &server, library).await?)
+    } else {
+        None
+    };
     let mut asset_id = asset_id;
     if asset_id.is_none()
-        && let (Some(c), Some(path)) = (conn.as_mut(), root.immich_path(rel))
+        && let (Some(api), Some(path)) = (api.as_ref(), root.immich_path(rel))
     {
-        asset_id = pg::asset_by_path(c, &path)
-            .await
-            .ok()
-            .flatten()
-            .map(|a| a.id);
+        asset_id = api.asset_by_path(&path).await?.map(|a| a.id);
     }
 
     let mut out = Vec::new();
@@ -420,9 +417,9 @@ pub async fn build_manifest(
                 "a file changed while building its manifest",
             ));
         }
-        let immich_linked = match (role, conn.as_mut(), root.immich_path(&file_rel)) {
-            (FileRole::Sidecar, Some(c), Some(path)) => {
-                pg::sidecar_by_path(c, &path).await.ok().flatten().is_some()
+        let immich_linked = match (role, api.as_ref(), root.immich_path(&file_rel)) {
+            (FileRole::Sidecar, Some(api), Some(path)) => {
+                !api.references(&path, false).await?.sidecars.is_empty()
             }
             _ => false,
         };
@@ -461,17 +458,10 @@ async fn path_manifest(
     Ok(Json(build_manifest(&state, &root, &rel, None).await?))
 }
 
-/// Finds the original path of an Immich asset: database first, then the owner's API.
+/// Finds the original path of an Immich asset through a connected account's API.
 async fn asset_original(state: &AppState, asset_id: &str) -> AppResult<Option<String>> {
+    let mut unavailable = None;
     for server in registry::servers(state).await? {
-        if server.database_url_enc.is_some()
-            && server.compatible
-            && let Ok(pool) = registry::pg_pool(state, &server).await
-            && let Ok(mut conn) = pool.acquire().await
-            && let Ok(Some(asset)) = pg::asset_by_id(&mut conn, asset_id).await
-        {
-            return Ok(Some(asset.original_path));
-        }
         let users: Vec<String> = sqlx::query_scalar(
             "SELECT immich_user_id FROM immich_accounts WHERE server_id = $1 AND status = 'ok'",
         )
@@ -479,17 +469,25 @@ async fn asset_original(state: &AppState, asset_id: &str) -> AppResult<Option<St
         .fetch_all(&state.db)
         .await?;
         for user in users {
-            let Ok(api) = registry::api_as_user(state, &server, &user).await else {
-                continue;
-            };
-            if let Ok(v) = api.asset(asset_id).await
-                && let Some(path) = v["originalPath"].as_str()
-            {
-                return Ok(Some(path.to_owned()));
+            let api = registry::api_as_user(state, &server, &user).await?;
+            match api.asset(asset_id).await {
+                Ok(value) => {
+                    let path = value["originalPath"]
+                        .as_str()
+                        .ok_or_else(|| immich_unavailable("asset response has no originalPath"))?;
+                    return Ok(Some(path.to_owned()));
+                }
+                Err(crate::immich::api::ApiError::Status {
+                    status: 403 | 404, ..
+                }) => {}
+                Err(error) => unavailable = Some(error),
             }
         }
     }
-    Ok(None)
+    match unavailable {
+        Some(error) => Err(immich_unavailable(error)),
+        None => Ok(None),
+    }
 }
 
 async fn asset_manifest(

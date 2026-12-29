@@ -262,6 +262,34 @@ pub async fn provision_api_key(
 }
 
 impl Api {
+    pub async fn file_references<T: serde::de::DeserializeOwned>(
+        &self,
+        library_id: &str,
+        body: Value,
+    ) -> Result<T, ApiError> {
+        self.json(
+            Method::POST,
+            &format!("/libraries/{library_id}/files/references"),
+            Some(body),
+        )
+        .await
+    }
+
+    pub async fn sync_sidecar(
+        &self,
+        library_id: &str,
+        action: &str,
+        body: Value,
+    ) -> Result<(), ApiError> {
+        self.call(
+            Method::POST,
+            &format!("/libraries/{library_id}/files/sidecars/{action}"),
+            Some(body),
+        )
+        .await
+        .map(|_| ())
+    }
+
     pub fn new(http: reqwest::Client, url: &str, api_key: String) -> Self {
         Self {
             http,
@@ -393,6 +421,7 @@ impl Api {
         let mut body = json!({
             "sourcePath": source_path,
             "destinationPath": destination_path,
+            "preserveSidecars": true,
         });
         if let Some(destination_library_id) = destination_library_id {
             body["destinationLibraryId"] = json!(destination_library_id);
@@ -427,6 +456,31 @@ impl Api {
             Err(error) if error.is_external_library_api_unavailable() => Ok(false),
             Err(error) => Err(error),
         }
+    }
+    pub async fn managed_file_api_capable(&self) -> Result<bool, ApiError> {
+        if !self.external_library_api_capable().await? {
+            return Ok(false);
+        }
+        for route in ["references", "sidecars/move", "sidecars/remove"] {
+            match self
+                .call(
+                    Method::POST,
+                    &format!("/libraries/invalid/files/{route}"),
+                    Some(json!({})),
+                )
+                .await
+            {
+                Err(ApiError::Status { status: 400, .. }) => {}
+                Err(error) if error.is_external_library_api_unavailable() => return Ok(false),
+                Err(error) => return Err(error),
+                Ok(_) => {
+                    return Err(ApiError::Decode(
+                        "invalid file API probe was accepted".into(),
+                    ));
+                }
+            }
+        }
+        Ok(true)
     }
 
     pub async fn external_library_api_identity(
@@ -665,7 +719,8 @@ mod tests {
                 "sourcePath": "/mnt/library/a.jpg",
                 "destinationPath": "/mnt/library/b.jpg",
                 "destinationLibraryId": "lib-2",
-                "assetId": "asset-1"
+                "assetId": "asset-1",
+                "preserveSidecars": true
             })))
             .respond_with(ResponseTemplate::new(204))
             .mount(&server)

@@ -8,8 +8,7 @@ ISM is one container. It needs:
   set `ISM_DATABASE_URL`). Create it with the `C` locale and UTF-8 encoding
   (`POSTGRES_INITDB_ARGS=--locale=C --encoding=UTF8` for the postgres image); ISM refuses to start
   on any other collation because file paths must sort in byte order;
-- network access to the **Immich server** (HTTP API) and, for path/owner changes, to **Immich's
-  PostgreSQL** database;
+- network access to the **Immich server** HTTP API; no access to Immich's PostgreSQL is needed;
 - for peer sync, a private network between instances (for example Netbird).
 
 ## Synology NAS (Container Manager)
@@ -70,17 +69,13 @@ Same compose file. Use the host user that owns the library (`id -u`, `id -g`).
 Mount library folders as `C:\Photos:/mnt/photos`, use a named volume for `/data` and remove the `user:`
 line. Note that Immich must see the same files: run Immich on the same machine with the same folders.
 
-## Reaching Immich's database
+## API-only Immich access
 
-Path and owner changes need Immich's PostgreSQL. The simplest way is to join Immich's compose network
-(uncomment the `networks:` block) and use, in **Servers → Edit**:
-
-```
-postgres://<user>:<password>@database:5432/immich
-```
-
-The URL is encrypted at rest. Leave it empty to stay API-only: downloads, uploads and trash keep
-working, but moves and renames of existing assets are refused.
+Use the Immich fork with the external-library file-management, sidecar and reference APIs enabled.
+ISM needs only its HTTP URL and connected accounts. It never reads or writes Immich's database.
+The API-only upgrade removes stored Immich database credentials and database fallback settings.
+Run **Servers → Check** after upgrading the fork and ISM. Missing routes or permissions are reported
+explicitly; ISM's own PostgreSQL state database remains required.
 
 ## First run
 

@@ -70,7 +70,7 @@ Before ISM moves, renames, trashes, restores, uploads or copies a file from a pe
 expected result (path, and size and modification time when known) for a limited time. Matching
 changes are ignored by the watcher; anything else is treated as an outside change. Uploads, peer
 copies and restores use the existing file APIs first. Work not already handled by an operation's
-API/database updates enters the scoped synchronization queue. Successful direct synchronization
+API updates enters the scoped synchronization queue. Successful direct synchronization
 does not schedule another scan.
 
 ## Scoped synchronization and scan fallback
@@ -83,7 +83,7 @@ change kinds and requests arriving during a running batch are saved in the datab
 Outside additions and removals first use the fork's `/libraries/:id/files/add` and `files/remove`
 APIs. Successfully handled files cause **no scan**. Modified files have no direct update endpoint,
 and the add endpoint does not update existing assets, so they request the affected parent folder.
-Unsupported companion additions and compatible route-unavailable add requests also fall back to
+Unsupported companion additions also fall back to
 that folder. Directory imports use the directory itself. Overlapping folder scopes are coalesced;
 other folders and other library import paths are not included.
 

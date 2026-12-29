@@ -140,7 +140,7 @@ async fn operation_plan_evidence(
             Ok(serde_json::json!({"hash":hash,"revision":files::revision(&meta),"permissions":permissions}))
         }).await.map_err(AppError::internal)??;
         let server_configuration: Option<String> = sqlx::query_scalar(
-            "SELECT jsonb_build_object('url',s.url,'database',s.database_url_enc,'version',s.version,
+            "SELECT jsonb_build_object('url',s.url,'version',s.version,
                 'accounts',COALESCE((SELECT jsonb_agg(a.api_key_enc ORDER BY a.id) FROM immich_accounts a
                     WHERE a.server_id=s.id),'[]'::jsonb))::text
              FROM immich_servers s JOIN mappings m ON m.server_id=s.id WHERE m.root_id=$1",
