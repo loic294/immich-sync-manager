@@ -138,66 +138,32 @@ Runtime logs complement, rather than replace, ISM's persistent records in the da
 - **Audit:** administrative actions, settings changes, login failures and recovery actions.
 - **Operations:** live background activity and sync waiting reasons, plus managed file-operation
   progress, outcomes, errors and recovery details. Background activity includes scans, hashing,
-  peer event/inventory processing, transfers, maintenance, upload verification, and recovery.
+  inventory comparison, transfers, maintenance, upload verification, and generic recovery.
   Bulk waits and failures are grouped per peer and share (or kind) with an item count, the most
   common reasons and a few example files where available; expand a row for those details and use
   **Sync** for the full per-file list.
-- **Sync / Conflicts:** queued or failed transfers and conflict details.
+- **Sync:** durable revision work, transfer progress, automatic waits and explicit decisions.
 - **Overview / Mappings:** maintenance blocks, watcher warnings and pending library scans.
 
 These records survive container replacement as long as the `/data` volume is preserved. Keep
 that volume backed up; do not delete it to clear a log or to recover a blocked operation.
 
 Background runs retain their current phase, measured counters, resource, and timestamps.
-Transfer batches keep one row per peer, share and sync run across downloading and publication,
-with completed files / all files; files awaiting safe publication are not complete. Outgoing
-batches combine the receiver's queued, downloading and publishing files; failures stay separate.
-The selected status tab does not switch automatically, and expanded rows survive live updates.
-Running-to-waiting or disappearing rows settle for 1.5 seconds between steps; renewed running
-work and failures appear immediately. This presentation delay never changes worker scheduling.
-Unknown totals show counts or a phase, not an invented percentage or ETA. Counters are scoped to
-the displayed phase (for example bytes hashed versus files reconciled); progress writes and
-notifications are coalesced to a one-second cadence. No progress update is not proof of a hang.
-Top-level worker exits, the peer replication, activity-mirror and conflict-comparison workers,
-and interrupted runs are recorded. Conflict comparisons are grouped by their queued, retrying,
-blocked or observed-running state; a saved running claim alone does not prove a worker is alive.
-Queued comparisons are reported as blocked if both comparison workers have been observed stopping.
-Individual per-peer polling or activity-refresh exits may still only be logged and retried.
-Queue-wide reasons are reported only when supported by group-wide evidence; file-specific
-readiness and worker liveness can remain unknown. A timed-out mapped-root check is shown as
-unavailable evidence, not proof that the root or transfers are blocked. Operations and structured
-attention also include unresolved conflict decisions, server maintenance and compatibility gates,
-unavailable mappings even without queued transfers, paused file detection, and failed library
-synchronizations. Each points to the controls needed to resolve it; scheduled maintenance waits
-continue automatically. A chosen conflict resolution is not reported as another pending decision.
-Snapshot completeness reflects the available evidence: unchecked file dependencies, timed-out
-folder checks, unreadable maintenance, and missing remote conditions keep the report partial.
-Paired instances report receiver transfers and signed, share-authorized folder, maintenance,
-conflict, and observed operation-admission conditions for queued transfers to that peer and share.
-An active operation alone does not establish blocked transfers. Other remote operation and worker
-conditions remain explicitly partial coverage, not a retryable status failure. Missing reports and
-validation failures still warn; partial coverage cannot clear a retained condition or dismissal.
-Reports omit paths, root/server names, raw
-errors and operation IDs. Remote evidence is cached only in memory (at most 64 peers, with each
-accepted report limited to 256 KiB and 500 conditions/shares), expires after 40 seconds measured
-monotonically, and is refreshed periodically and on peer invalidations. Configuration or membership
-changes invalidate cached authority. A server restart, expired report, unavailable peer or older
-peer without this endpoint shows unavailable evidence, never a cleared blocker. Attention-only
-notifications extend connection liveness without rewriting sync or recovery snapshots and refresh
-independently of sync and recovery; newer hints and configuration changes
-invalidate in-flight reports before they can become authoritative. A failed notification stream
-also invalidates remote attention until it reconnects; unsupported streams use the legacy polling
-path instead.
-Per-code, owner and optional receiver-peer coverage identifies authoritative sources: a missing item from a
-complete source can be cleared even if an unrelated source keeps the overall snapshot partial.
-Missing or partial source coverage cannot establish that a prior condition has cleared.
-Overlapping condition counts must not be added as distinct files. Library failure counts cover
-retained synchronization requests, not files; a historical failure without retained work is not
-marked as blocking. Refresh hints cover transfer-window openings and closings, override expiry,
-retry eligibility and scheduled synchronization. Unavailable folders are rechecked without
-predicting when they will become available.
-Retained peer inbox and inventory errors describe the last recorded attempt; generic errors do not
-by themselves establish that work is still blocked.
+Sync keeps one row for each desired revision across downloading, publication and verification.
+A file awaiting verified publication is not complete. The view reports incoming receiver-owned
+work; outgoing progress belongs to the other instance and is explicitly unavailable rather than
+mirrored through the former recovery protocol.
+
+Queue reasons apply to individual work records or explicit dependencies. One unavailable file
+does not prove a whole share is blocked. Decisions, mounts, maintenance, compatibility gates,
+paused detection, failed scans and cutover verification have separate diagnostics. A saved claim
+alone is not proof that its worker is alive. Unknown totals or unchecked conditions are not
+reported as measured progress or successful verification.
+
+Inventory comparison and work workers log interruptions and restart independently. Repeated
+equivalent work waits are deduplicated in logs; the durable work row retains its latest error,
+attempt count and next retry time. Fresh cutover archives background failures from the removed
+sync engine so they cannot remain current issues in the replacement.
 
 Activity starts, progress, and outcomes are recorded in memory immediately, then persisted by a
 retrying background reporter. Database contention or recording failures do not delay the observed
@@ -218,7 +184,7 @@ unfinished runs are marked interrupted; actual queued work is recovered by the e
 not by the reporting system. Managed file-operation history is unchanged.
 
 The live activity section remains visible when managed-operation history is filtered or paginated.
-It refreshes from live notifications and independently every ten seconds. A lost connection,
+It receives snapshots over the authenticated live connection. A lost connection,
 failed snapshot, or persistence error is shown explicitly, retaining the last received evidence.
 
 ## Sharing a report

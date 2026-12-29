@@ -19,13 +19,18 @@
   including empty directories; folders containing symlinks or special files cannot be trashed.
   Older file-group and folder trash entries without inventories cannot be restored automatically.
   Inventory checks do not exclude concurrent external writers.
-- **Peer sync backfills by inventory, not history.** A share that is added or re-enabled compares
-  each peer's current inventory of it, not the events it missed. Intermediate renames are seen as a
-  deletion plus a new file, so on an Immich-linked root such a file is imported again with a new
-  asset ID. Paths with an open conflict are skipped until the conflict is resolved.
-- **Sync conflicts require a version decision.** Skipping is refused before recovery is exhausted.
-  File and folder decisions can preserve both versions. An overlapping folder decision covers the
-  common ancestor, so keeping both preserves the receiving tree as a conflict copy.
+- **Peer sync compares current inventories, not historical events.** Managed file moves retain
+  causal source lineage where it is still verifiable. Missing lineage or edits can require a copy
+  instead; ISM does not invent an asset-preserving rename from a matching filename.
+- **Fresh cutover requires both peers to upgrade.** Old sync execution is removed, not supported
+  alongside the replacement. Existing files and configuration remain; old queues are an inactive
+  diagnostic archive. An unverifiable interrupted mutation blocks cutover rather than being
+  silently abandoned or replayed.
+- **Concurrent file contents are preserved automatically.** Conflict-copy names contain the full
+  checksum and require sufficient filename budget and disk space. An occupied preservation path
+  with different content, file/directory disagreement, or concurrent deletion and edit requires
+  a decision. Folder layout conflicts must be separated using managed operations; there is no
+  automatic whole-tree overwrite. Independent paths continue.
 - **Cross-filesystem moves copy before removing the source.** Files, companions and whole folders
   are staged on the destination filesystem, verified with SHA-256, and published without replacing
   existing entries. Modification times and permissions are preserved and verified; ownership,

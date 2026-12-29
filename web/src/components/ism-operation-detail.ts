@@ -43,20 +43,6 @@ export class IsmOperationDetail extends IsmPage {
     const detail = await this.data.operationDetail(id);
     if (this.operationId === id) this.detail = detail;
   }
-  private async fix() {
-    const id = this.operationId;
-    if (!id) return;
-    await this.act(
-      'fix',
-      () =>
-        admin.fixIssues({
-          targets: [{ kind: 'operation', id, peer_id: null }],
-          all: false,
-          resolution: null,
-        }),
-      'Recovery queued.',
-    );
-  }
   private async cancel() {
     const id = this.operationId;
     if (!id) return;
@@ -74,9 +60,10 @@ export class IsmOperationDetail extends IsmPage {
     const detail = this.detail;
     const op = detail?.operation;
     const activity = detail?.activity;
-    const canFix =
-      detail?.recovery?.can_fix ??
-      ['failed', 'partial', 'recovery_required'].includes(op?.status ?? '');
+    const unresolved =
+      !!op &&
+      !activity?.recovery_resolved &&
+      (op.status === 'recovery_required' || op.status === 'partial');
     return html`<dialog class="modal" aria-labelledby="operation-detail-title" ${ref(this.dialog)}
       @close=${() => {
         this.operationId = undefined;
@@ -102,7 +89,7 @@ export class IsmOperationDetail extends IsmPage {
           <progress aria-label="Overall progress" class="progress progress-primary w-full" value=${op.progress.done} max=${Math.max(1, op.progress.total)}></progress>
           <p class="my-2 text-xs text-base-content/70">Started ${formatDate(op.created_at)} · Finished ${formatDate(op.finished_at)}</p>
           ${op.status === 'waiting_maintenance' ? html`<p role="status" class="alert alert-info alert-soft">Waiting for the Immich maintenance barrier before changing files.</p>` : nothing}
-          ${detail.recovery ? html`<p role="status" class="my-3 text-sm">${detail.recovery.state === 'not_retryable' ? 'Not retryable' : detail.recovery.state === 'needs_decision' ? 'Choose a version in Sync → Needs attention' : humanize(detail.recovery.state)}</p>` : nothing}
+          ${unresolved ? html`<p role="status" class="my-3 text-sm">The operation must be verified before recovery can be resolved. Rechecking does not replay a queued sync mutation.</p>` : nothing}
           <div class="my-3 max-h-[50vh] overflow-y-auto">
             ${op.items.slice(this.offset, this.offset + this.limit).map((item) => {
               const task = detail.tasks[item.index];
@@ -147,12 +134,25 @@ export class IsmOperationDetail extends IsmPage {
           <div class="modal-action flex-wrap">
             ${['queued', 'running', 'waiting_maintenance'].includes(op.status) ? html`<button class="btn btn-sm" ?disabled=${!!this.busy} @click=${this.cancel}>${this.spin('cancel')}Cancel operation</button>` : nothing}
             ${
-              canFix
-                ? html`<button class="btn btn-primary btn-sm" ?disabled=${!!this.busy} @click=${this.fix}>${this.spin('fix')}Fix</button>`
+              !unresolved &&
+              ['failed', 'partial'].includes(op.status) &&
+              op.items.some(
+                (item) =>
+                  item.kind === 'publish_upload' && ['pending', 'failed'].includes(item.status),
+              )
+                ? html`<button class="btn btn-sm" ?disabled=${!!this.busy} @click=${() => this.act('publication', () => admin.retryOperationPublication(op.operation_id), 'Publication retry requested.')}>${this.spin('publication')}Retry publication</button>`
                 : nothing
             }
             ${
-              detail.recovery?.can_dismiss && !activity.handled_at
+              unresolved
+                ? html`<button class="btn btn-sm" ?disabled=${!!this.busy} @click=${() => this.act('recheck', () => admin.recheckOperation(op.operation_id), 'Operation rechecked.')}>${this.spin('recheck')}Recheck operation</button>
+                <button class="btn btn-primary btn-sm" ?disabled=${!!this.busy} @click=${() => this.act('resolve', () => admin.resolveOperation(op.operation_id), 'Recovery verified and resolved.')}>${this.spin('resolve')}Resolve recovery</button>`
+                : nothing
+            }
+            ${
+              !unresolved &&
+              !activity.handled_at &&
+              ['failed', 'partial', 'recovery_required'].includes(op.status)
                 ? html`<button class="btn btn-primary btn-sm" ?disabled=${!!this.busy}
                 @click=${() => this.act('handled', () => admin.markOperationHandled(op.operation_id), 'Operation marked handled.')}>${this.spin('handled')}Mark handled</button>`
                 : nothing

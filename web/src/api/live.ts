@@ -16,12 +16,9 @@ const LIVE_PATHS = new Set([
   '/sync',
   '/sync/schedule',
   '/sync/overrides',
-  '/conflicts/page',
   '/operations/page',
   '/operations/background',
   '/sync/page',
-  '/recovery/page',
-  '/recovery/versions',
 ]);
 
 interface Entry {

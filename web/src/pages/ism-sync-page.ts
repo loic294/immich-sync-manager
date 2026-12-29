@@ -13,20 +13,12 @@ import type { Window } from '@/api/generated/Window';
 import { IsmPage } from '@/base/ism-page';
 import type { PageChange } from '@/components/ism-pagination';
 import type { IsmSyncDetail } from '@/components/ism-sync-detail';
-import {
-  formatBitRate,
-  formatBytes,
-  formatDate,
-  formatDuration,
-  humanize,
-  percent,
-} from '@/util/format';
+import { formatBytes, formatDate, formatDuration, humanize, percent } from '@/util/format';
 import { statusBadge } from '@/util/status';
 import { tabKeydown } from '@/util/tabs';
 import '@/components/ism-pagination';
 import '@/components/ism-sync-thumbnail';
 import '@/components/ism-sync-detail';
-import '@/components/ism-recovery-list';
 
 const DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'] as const;
 
@@ -107,7 +99,7 @@ export class IsmSyncPage extends IsmPage {
       this.data.overrides(),
       this.data.shares(),
       this.data.peers(),
-      this.data.syncPage(view === 'attention' ? 'active' : view, limit, offset),
+      this.data.syncPage(view, limit, offset),
     ]);
     this.status = status;
     this.scheduleInvalid = !schedule;
@@ -157,7 +149,7 @@ export class IsmSyncPage extends IsmPage {
     return html`<section class="rounded-box border border-base-300 bg-base-100 p-4" aria-labelledby="sync-progress-title">
       <div class="flex flex-wrap items-baseline justify-between gap-x-6 gap-y-1">
         <h2 id="sync-progress-title" class="text-base font-semibold">${uncertain ? 'Reported sync progress' : 'Current sync'}</h2>
-        <span class="text-sm tabular-nums">${p.files_completed.toLocaleString()} of ${p.files_total.toLocaleString()} files transferred</span>
+        <span class="text-sm tabular-nums">${p.files_completed.toLocaleString()} of ${p.files_total.toLocaleString()} items completed</span>
       </div>
       ${
         uncertain
@@ -169,11 +161,11 @@ export class IsmSyncPage extends IsmPage {
       }
       <div class="flex flex-wrap items-baseline justify-between gap-x-6 gap-y-2 text-sm tabular-nums">
         <span>${formatBytes(p.bytes_done)} of ${formatBytes(p.bytes_total)}</span>
-        <span>${formatBitRate(p.bytes_per_second)} <span class="text-base-content/70">(last minute)</span></span>
+        <span>Transfer speed is not measured</span>
         <span>${eta}</span>
       </div>
     </section>
-    ${this.warnings.map((warning) => html`<p role="alert" class="alert alert-warning alert-soft">${warning} Speed and remaining time may be unavailable.</p>`)}`;
+    ${this.warnings.map((warning) => html`<p role="alert" class="alert alert-warning alert-soft">${warning}</p>`)}`;
   }
 
   private editSchedule(change: (schedule: ScheduleView) => ScheduleView) {
@@ -249,11 +241,8 @@ export class IsmSyncPage extends IsmPage {
         )}
       </div>
       <div id="sync-panel" role="tabpanel" aria-labelledby=${`sync-tab-${this.view}`}>
-        ${
-          this.view === 'attention'
-            ? html`<ism-recovery-list></ism-recovery-list>`
-            : html`
-        ${this.view === 'active' ? html`<p class="px-4 pt-3 text-xs text-base-content/70">Incoming and outgoing transfers, with current runs first, then files in queue order. Files waiting for a peer, retry delay or allowed hours may be skipped until eligible.</p>` : nothing}
+        ${this.view === 'active' ? html`<p class="px-4 pt-3 text-xs text-base-content/70">Incoming work only, from fresh inventories on both peers. Different same-path files are preserved automatically. Outgoing progress is available on the receiving instance.</p>` : nothing}
+        ${this.view === 'attention' ? html`<p class="px-4 pt-3 text-xs text-base-content/70">Waiting work retries automatically. Decisions remain blocked until you explicitly review the item. Existing library files, trash and pairings are retained.</p>` : nothing}
         <div class="overflow-x-auto">
           <table class="table table-sm">
             <thead><tr><th><span class="sr-only">Preview</span></th><th>File</th><th>Sync direction</th><th>Size</th><th>Status & progress</th>${this.view === 'completed' ? html`<th>Finished</th>` : nothing}</tr></thead>
@@ -275,7 +264,7 @@ export class IsmSyncPage extends IsmPage {
               ${this.view === 'completed' ? html`<td class="whitespace-nowrap">${formatDate(t.finished_at)}</td>` : nothing}
             </tr>`,
                   )
-                : html`<tr><td colspan=${this.view === 'completed' ? 6 : 5} class="p-6 text-center text-base-content/70">${this.view === 'completed' ? 'No completed syncs recorded yet.' : 'No active or queued files. New peer changes will appear here.'}</td></tr>`
+                : html`<tr><td colspan=${this.view === 'completed' ? 6 : 5} class="p-6 text-center text-base-content/70">${this.view === 'completed' ? 'No completed syncs recorded yet.' : this.view === 'attention' ? 'No incoming work is waiting or needs a decision.' : 'No incoming work is queued. Inventory and cutover status are reported separately.'}</td></tr>`
             }</tbody>
           </table>
         </div>
@@ -285,8 +274,6 @@ export class IsmSyncPage extends IsmPage {
             this.offset = e.detail.offset;
             void this.reload();
           }}></ism-pagination>
-        `
-        }
       </div>
     </section>`;
   }

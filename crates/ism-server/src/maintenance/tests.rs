@@ -784,7 +784,7 @@ async fn operation_recovery_resolution_is_atomic_and_idempotent() {
     .execute(&state.db)
     .await
     .unwrap();
-    assert!(crate::ops::resolve_recovery(&state, "op").await.is_err());
+    assert!(resolve_operation_recovery(&state, "op").await.is_err());
     let resolved: bool =
         sqlx::query_scalar("SELECT recovery_resolved FROM operations WHERE id = 'op'")
             .fetch_one(&state.db)
@@ -799,8 +799,8 @@ async fn operation_recovery_resolution_is_atomic_and_idempotent() {
         .execute(&state.db)
         .await
         .unwrap();
-    crate::ops::resolve_recovery(&state, "op").await.unwrap();
-    crate::ops::resolve_recovery(&state, "op").await.unwrap();
+    resolve_operation_recovery(&state, "op").await.unwrap();
+    resolve_operation_recovery(&state, "op").await.unwrap();
     let resolved: bool =
         sqlx::query_scalar("SELECT recovery_resolved FROM operations WHERE id = 'op'")
             .fetch_one(&state.db)

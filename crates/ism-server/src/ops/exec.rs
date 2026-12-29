@@ -47,7 +47,7 @@ impl Footprint {
         match (self, other) {
             (Self::Paths(a), Self::Paths(b)) => a.iter().any(|a| {
                 b.iter().any(|b| {
-                    a.root_id == b.root_id && crate::peers::inbox::overlaps(&a.path, &b.path)
+                    a.root_id == b.root_id && super::footprints::overlaps(&a.path, &b.path)
                 })
             }),
             _ => true,
@@ -67,7 +67,7 @@ async fn footprint(state: &AppState, id: &str) -> Footprint {
     let Ok(request) = serde_json::from_str::<serde_json::Value>(&raw) else {
         return Footprint::Everything;
     };
-    match crate::peers::inbox::request_locations(state, &request).await {
+    match super::footprints::request_locations(state, &request).await {
         Ok(locations) if !locations.is_empty() => Footprint::Paths(locations),
         _ => Footprint::Everything,
     }
@@ -223,11 +223,6 @@ async fn run_and_record(state: &AppState, id: &str) {
 /// Only this loop runs operations, so a row still marked active that the process no longer tracks
 /// has lost its owner (an error or panic escaped before the final status was saved). Left alone it
 /// would hold the Immich pause and block unrelated work forever.
-#[cfg(test)]
-pub(crate) async fn settle_abandoned_operations(state: &AppState) -> AppResult<()> {
-    settle_abandoned_operations_except(state, &BTreeSet::new()).await
-}
-
 /// `live` holds operations the executor has started but that may not be registered yet.
 async fn settle_abandoned_operations_except(
     state: &AppState,
@@ -365,11 +360,6 @@ async fn set_status(state: &AppState, id: &str, status: OperationStatus) -> AppR
     Ok(())
 }
 
-#[cfg(test)]
-pub(crate) async fn complete_for_test(state: &AppState, id: &str) -> AppResult<()> {
-    set_status(state, id, OperationStatus::Completed).await
-}
-
 async fn set_item(
     state: &AppState,
     id: &str,
@@ -480,11 +470,11 @@ pub async fn run_operation(state: &AppState, id: &str) -> AppResult<()> {
     };
     let ctx = plan::Ctx::for_operation(state, &principal, allow_owner_transfer, id).await?;
 
-    // Peer and conflict-recovery mutations must use the library barrier, including API-native
+    // Sync mutations must use the library barrier, including API-native
     // plans. Other operations retain their existing queue-scan admission policy.
     let sync_managed = matches!(principal, Principal::Peer { .. })
         || sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS(SELECT 1 FROM pending_peer_ops WHERE operation_id=$1)",
+            "SELECT EXISTS(SELECT 1 FROM sync_work WHERE operation_id=$1)",
         )
         .bind(id)
         .fetch_one(&state.db)
@@ -571,6 +561,19 @@ pub async fn run_operation(state: &AppState, id: &str) -> AppResult<()> {
             break;
         }
         set_item(state, id, index, ItemStatus::Running, None, None).await?;
+        if let Err(error) = crate::peers::work::validate_operation(state, id).await {
+            failed += 1;
+            set_item(
+                state,
+                id,
+                index,
+                ItemStatus::Failed,
+                Some((error.code(), error.message())),
+                None,
+            )
+            .await?;
+            continue;
+        }
         let plan = match plan::plan(&ctx, action).await {
             Ok(p) => p,
             Err(e) => {
@@ -626,6 +629,19 @@ pub async fn run_operation(state: &AppState, id: &str) -> AppResult<()> {
                 index,
                 ItemStatus::Failed,
                 Some((&b.code, &b.message)),
+                None,
+            )
+            .await?;
+            continue;
+        }
+        if let Err(error) = crate::peers::work::validate_operation(state, id).await {
+            failed += 1;
+            set_item(
+                state,
+                id,
+                index,
+                ItemStatus::Failed,
+                Some((error.code(), error.message())),
                 None,
             )
             .await?;
@@ -883,7 +899,7 @@ async fn journal(state: &AppState, id: &str, index: i64, plan: &Plan) -> AppResu
         "UPDATE operation_items SET journal_json = ($1::jsonb || COALESCE(
             (CASE WHEN journal_json IS JSON OBJECT THEN
                 (SELECT jsonb_object_agg(key, value) FROM jsonb_each(journal_json::jsonb)
-                 WHERE key IN ('folder_restore_manifest','folder_prerequisites','recovery_execution')
+                 WHERE key = 'recovery_execution'
                    AND jsonb_typeof(value) != 'null')
              END), '{}'::jsonb))::text, progress_json = $4
          WHERE operation_id = $2 AND idx = $3",
@@ -911,15 +927,176 @@ async fn journal(state: &AppState, id: &str, index: i64, plan: &Plan) -> AppResu
 }
 
 /// Finishes the original operation using retained content evidence, without re-planning it.
+/// Returns false for failed, unexecuted attempts that may instead be retried in the same id.
 pub async fn recover_bookkeeping(state: &AppState, id: &str) -> AppResult<bool> {
     let _guard = state.replication_operation_lock.lock().await;
     recover_bookkeeping_locked(state, id).await
 }
 
+/// Requeues only a failed attempt that never retained an execution plan or any result.
+pub async fn retry_untouched(state: &AppState, id: &str) -> AppResult<bool> {
+    let _guard = state.replication_operation_lock.lock().await;
+    let mut tx = crate::db::begin_write(&state.db, &format!("op:{id}")).await?;
+    let (status, cancelled, admitted): (String, bool, String) = sqlx::query_as(
+        "SELECT status,cancel_requested,admitted_server_ids_json FROM operations WHERE id=$1 FOR UPDATE",
+    )
+    .bind(id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if status != "failed" || cancelled {
+        return Ok(false);
+    }
+    if has_execution_evidence(&mut tx, id, false).await? {
+        return Ok(false);
+    }
+    for server in serde_json::from_str::<Vec<String>>(&admitted)? {
+        if registry::server(state, &server).await?.maintenance.phase
+            == ism_core::maintenance::Phase::RecoveryRequired
+        {
+            return Ok(false);
+        }
+    }
+    sqlx::query(
+        "UPDATE operation_items SET status='pending',error_code=NULL,error_message=NULL
+         WHERE operation_id=$1",
+    )
+    .bind(id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("UPDATE uploads SET status='publishing' WHERE operation_id=$1 AND status='failed'")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "UPDATE operations SET status='queued',started_at=NULL,finished_at=NULL,
+            admitted_server_ids_json='[]' WHERE id=$1",
+    )
+    .bind(id)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    state.emit(ServerEvent::OperationUpdated {
+        operation_id: id.to_owned(),
+    });
+    state.ops_wake.notify_one();
+    Ok(true)
+}
+
+async fn has_execution_evidence(
+    tx: &mut sqlx::PgConnection,
+    id: &str,
+    retiring: bool,
+) -> AppResult<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT NOT EXISTS(SELECT 1 FROM operation_items WHERE operation_id=$1)
+            OR EXISTS(SELECT 1 FROM operation_items WHERE operation_id=$1
+                AND ((status NOT IN ('pending','failed') AND NOT ($2 AND status IN ('skipped','recovery_required')))
+                    OR journal_json IS NOT NULL OR progress_json IS NOT NULL OR result_json IS NOT NULL))
+            OR EXISTS(SELECT 1 FROM trash WHERE operation_id=$1)
+            OR EXISTS(SELECT 1 FROM uploads WHERE operation_id=$1
+                AND status NOT IN ('failed','publishing') AND NOT ($2 AND status='receiving'))",
+    )
+    .bind(id)
+    .bind(retiring)
+    .fetch_one(tx)
+    .await?)
+}
+
+/// Permanently fences an obsolete terminal attempt only when it provably never executed.
+pub async fn retire_untouched(state: &AppState, id: &str) -> AppResult<bool> {
+    let _guard = state.replication_operation_lock.lock().await;
+    let _maintenance_guard = state.maintenance_lock.lock().await;
+    let mut tx = crate::db::begin_write(&state.db, &format!("op:{id}")).await?;
+    let (status, resolved): (String, bool) =
+        sqlx::query_as("SELECT status,recovery_resolved FROM operations WHERE id=$1 FOR UPDATE")
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+    if !matches!(
+        status.as_str(),
+        "failed" | "cancelled" | "recovery_required"
+    ) || has_execution_evidence(&mut tx, id, true).await?
+    {
+        return Ok(false);
+    }
+    let servers = if status == "recovery_required" && !resolved {
+        crate::maintenance::resolve_operation_recovery_in(&mut tx, id).await?
+    } else {
+        BTreeSet::new()
+    };
+    sqlx::query("UPDATE operation_items SET status='skipped' WHERE operation_id=$1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("UPDATE uploads SET status='failed' WHERE operation_id=$1 AND status='publishing'")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "UPDATE operations SET status='cancelled',cancel_requested=TRUE,recovery_resolved=TRUE,
+            finished_at=COALESCE(finished_at,$2),admitted_server_ids_json='[]' WHERE id=$1",
+    )
+    .bind(id)
+    .bind(db::now())
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    for server_id in servers {
+        state.emit(ServerEvent::MaintenanceChanged { server_id });
+    }
+    state.emit(ServerEvent::OperationUpdated {
+        operation_id: id.to_owned(),
+    });
+    state.maintenance_wake.notify_waiters();
+    state.sync_wake.notify_waiters();
+    Ok(true)
+}
+
+/// Read-only verification of the retained file, Immich and managed-bookkeeping postconditions.
+/// Replica inventory is committed by the owning sync worker only after this succeeds.
+pub async fn verify_completed(state: &AppState, id: &str) -> AppResult<()> {
+    let _guard = state.replication_operation_lock.lock().await;
+    let (operation, _) = super::load(state, id).await?;
+    if operation.status != OperationStatus::Completed
+        || operation.items.is_empty()
+        || operation
+            .items
+            .iter()
+            .any(|item| item.status != ItemStatus::Done)
+    {
+        return Err(recovery_changed(
+            "operation has not completed all of its items",
+        ));
+    }
+    verify_completion(state, id, false).await
+}
+
 async fn recover_bookkeeping_locked(state: &AppState, id: &str) -> AppResult<bool> {
     let (operation, _) = super::load(state, id).await?;
+    if operation.items.is_empty() {
+        return Err(AppError::conflict(
+            "recovery_evidence_missing",
+            "operation has no verifiable items",
+        ));
+    }
     if operation.status == OperationStatus::Completed {
+        if operation
+            .items
+            .iter()
+            .any(|item| item.status != ItemStatus::Done)
+        {
+            return Err(recovery_changed(
+                "completed operation items are not verified",
+            ));
+        }
+        verify_completion(state, id, false).await?;
         return Ok(true);
+    }
+    if operation.status == OperationStatus::Failed {
+        let mut tx = state.db.begin().await?;
+        if !has_execution_evidence(&mut tx, id, false).await? {
+            return Ok(false);
+        }
     }
     if operation.status != OperationStatus::RecoveryRequired {
         return Err(AppError::conflict(
@@ -998,6 +1175,13 @@ async fn recover_bookkeeping_locked(state: &AppState, id: &str) -> AppResult<boo
                         ));
                     }
                 }
+                OperationAction::Trash { .. }
+                | OperationAction::TrashIfAssetMatches { .. }
+                | OperationAction::TrashFolder { .. } => {
+                    let record: plan::TrashRecord =
+                        serde_json::from_value(journal["trash_new"].clone())?;
+                    verify_trash_content(state, &record).await?;
+                }
                 _ => {
                     return Err(AppError::conflict(
                         "recovery_evidence_missing",
@@ -1006,8 +1190,12 @@ async fn recover_bookkeeping_locked(state: &AppState, id: &str) -> AppResult<boo
                 }
             }
         }
-        verify_folder_prerequisites(state, id, &journal, false).await?;
-        let recovered_steps = recover_moves(state, id, item, &action, &journal, &progress).await?;
+        reject_unsupported_recovery(&journal)?;
+        let mut recovered_steps =
+            recover_moves(state, id, item, &action, &journal, &progress).await?;
+        recovered_steps.extend(
+            recover_trash_postconditions(state, id, item, &action, &journal, &progress).await?,
+        );
         if progress.steps.is_empty()
             || progress.steps[..progress.steps.len() - 1]
                 .iter()
@@ -1224,7 +1412,30 @@ fn recovery_changed(message: &str) -> AppError {
     AppError::conflict("recovery_changed", message)
 }
 
+fn reject_unsupported_recovery(journal: &serde_json::Value) -> AppResult<()> {
+    if journal.get("folder_restore_manifest").is_some()
+        || journal.get("folder_prerequisites").is_some()
+        || journal["recovery_execution"]
+            .as_array()
+            .is_some_and(|archives| {
+                archives
+                    .iter()
+                    .any(|archive| archive["source_folder_prerequisite"] == true)
+            })
+    {
+        return Err(AppError::conflict(
+            "recovery_unsupported",
+            "peer folder restoration evidence cannot be replayed by generic operation recovery",
+        ));
+    }
+    Ok(())
+}
+
 async fn verify_recovery_completion(state: &AppState, id: &str) -> AppResult<()> {
+    verify_completion(state, id, true).await
+}
+
+async fn verify_completion(state: &AppState, id: &str, recovering: bool) -> AppResult<()> {
     let items: Vec<(i64, String, String, String)> = sqlx::query_as(
         "SELECT idx,action_json,journal_json,progress_json FROM operation_items WHERE operation_id=$1",
     )
@@ -1235,8 +1446,16 @@ async fn verify_recovery_completion(state: &AppState, id: &str) -> AppResult<()>
         let journal: serde_json::Value = serde_json::from_str(&journal)?;
         let progress: ism_core::dto::OperationTaskProgress = serde_json::from_str(&progress)?;
         let action = parse_action(&action)?;
-        verify_folder_prerequisites(state, id, &journal, true).await?;
-        if let OperationAction::PublishUpload { upload_id } = &action {
+        reject_unsupported_recovery(&journal)?;
+        if !recovering
+            && (progress.steps.is_empty()
+                || progress.steps.iter().any(|step| step.status != "done"))
+        {
+            return Err(recovery_changed(
+                "completed execution steps are not verified",
+            ));
+        }
+        if recovering && let OperationAction::PublishUpload { upload_id } = &action {
             let publication =
                 authenticated_publish(state, id, item, upload_id, &journal, &progress).await?;
             verify_recovered_publish(state, id, item, &publication).await?;
@@ -1254,6 +1473,7 @@ async fn verify_recovery_completion(state: &AppState, id: &str) -> AppResult<()>
                 ));
             }
         }
+        verify_bookkeeping_postconditions(state, id, &action, &journal, &progress).await?;
         if matches!(
             action,
             OperationAction::Move { .. }
@@ -1295,13 +1515,41 @@ async fn verify_recovery_completion(state: &AppState, id: &str) -> AppResult<()>
             if !archive.done {
                 return Err(recovery_changed("recovery trash was not finalized"));
             }
-            recover_archive(state, id, &archive).await?;
+            if recovering {
+                recover_archive(state, id, &archive).await?;
+            } else {
+                let root = files::root(&state.db, &archive.record.root_id).await?;
+                root.ensure_available()?;
+                let quarantine = ism_core::paths::RelPath::parse(&format!(
+                    "{}/{}",
+                    archive.record.quarantine_rel, archive.record.path,
+                ))
+                .map_err(AppError::internal)?;
+                if RecoveryContent::read(&root.abs(&quarantine)?)?.as_ref()
+                    != Some(&archive.content)
+                {
+                    return Err(recovery_changed("retained recovery trash changed"));
+                }
+                verify_trash_record(state, id, &archive.record).await?;
+            }
         }
         let api_effects: Vec<(usize, ApiStep)> = journal
             .get("api_effects")
             .map(|value| serde_json::from_value(value.clone()))
             .transpose()?
             .unwrap_or_default();
+        if journal.get("api_effects").is_none()
+            && (journal["database"]
+                .as_array()
+                .is_none_or(|steps| !steps.is_empty())
+                || journal["steps"].as_array().is_none_or(|steps| {
+                    steps
+                        .iter()
+                        .any(|step| step.as_str().is_none_or(|step| step.starts_with("immich ")))
+                }))
+        {
+            return Err(recovery_changed("Immich postcondition evidence is missing"));
+        }
         for (_, step) in api_effects {
             if !verify_api_effect(state, &step).await? {
                 return Err(recovery_changed("final Immich effect is not verified"));
@@ -1324,6 +1572,289 @@ async fn verify_recovery_completion(state: &AppState, id: &str) -> AppResult<()>
     Ok(())
 }
 
+async fn verify_trash_record(
+    state: &AppState,
+    id: &str,
+    record: &plan::TrashRecord,
+) -> AppResult<()> {
+    let matches: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM trash WHERE id=$1 AND operation_id=$2
+            AND root_id=$3 AND path=$4 AND quarantine_rel=$5 AND is_folder=$6 AND size=$7
+            AND asset_ids_json::jsonb=$8::jsonb AND server_id IS NOT DISTINCT FROM $9
+            AND file_inventory_json::jsonb IS NOT DISTINCT FROM $10::jsonb
+            AND restored_at IS NULL AND purged_at IS NULL)",
+    )
+    .bind(&record.id)
+    .bind(id)
+    .bind(&record.root_id)
+    .bind(&record.path)
+    .bind(&record.quarantine_rel)
+    .bind(record.is_folder)
+    .bind(record.size as i64)
+    .bind(serde_json::to_string(&record.asset_ids)?)
+    .bind(&record.server_id)
+    .bind(
+        record
+            .file_inventory
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?,
+    )
+    .fetch_one(&state.db)
+    .await?;
+    if !matches {
+        return Err(recovery_changed(
+            "trash bookkeeping differs from the original journal",
+        ));
+    }
+    Ok(())
+}
+
+async fn verify_trash_content(state: &AppState, record: &plan::TrashRecord) -> AppResult<()> {
+    if record.quarantine_rel != format!("{}/{}", files::TRASH_DIR, record.id) {
+        return Err(recovery_changed("trash quarantine scope changed"));
+    }
+    let root = files::root(&state.db, &record.root_id).await?;
+    root.ensure_available()?;
+    let original = files::parse_rel(&record.path)?;
+    let quarantine =
+        ism_core::paths::RelPath::parse(&record.quarantine_rel).map_err(AppError::internal)?;
+    let expected = record
+        .file_inventory
+        .as_ref()
+        .ok_or_else(|| recovery_changed("trash content inventory is missing"))?;
+    if record.is_folder {
+        let rel = ism_core::paths::RelPath::parse(&format!("{quarantine}/{original}"))
+            .map_err(AppError::internal)?;
+        if RecoveryContent::read(&root.abs(&rel)?)?
+            != Some(RecoveryContent::Folder(expected.clone()))
+        {
+            return Err(recovery_changed("quarantined folder content changed"));
+        }
+    } else {
+        let parent = original
+            .parent()
+            .unwrap_or_else(ism_core::paths::RelPath::root);
+        let mut size = 0u64;
+        if expected.is_empty() {
+            return Err(recovery_changed("trash file inventory is empty"));
+        }
+        for entry in expected {
+            let file = parent.join(&entry.name).map_err(AppError::internal)?;
+            let rel = ism_core::paths::RelPath::parse(&format!("{quarantine}/{file}"))
+                .map_err(AppError::internal)?;
+            let Some(RecoveryContent::File {
+                size: length,
+                sha256,
+            }) = RecoveryContent::read(&root.abs(&rel)?)?
+            else {
+                return Err(recovery_changed("quarantined file is missing"));
+            };
+            if entry.sha256.as_ref() != Some(&sha256) {
+                return Err(recovery_changed("quarantined file content changed"));
+            }
+            size = size
+                .checked_add(length)
+                .ok_or_else(|| recovery_changed("trash content size overflow"))?;
+        }
+        if size != record.size {
+            return Err(recovery_changed("trash content size changed"));
+        }
+    }
+    Ok(())
+}
+
+async fn recover_trash_postconditions(
+    state: &AppState,
+    id: &str,
+    item: i64,
+    action: &OperationAction,
+    journal: &serde_json::Value,
+    progress: &ism_core::dto::OperationTaskProgress,
+) -> AppResult<Vec<usize>> {
+    if !matches!(
+        action,
+        OperationAction::Trash { .. }
+            | OperationAction::TrashIfAssetMatches { .. }
+            | OperationAction::TrashFolder { .. }
+    ) {
+        return Ok(Vec::new());
+    }
+    let record: plan::TrashRecord = serde_json::from_value(journal["trash_new"].clone())?;
+    verify_trash_content(state, &record).await?;
+    if progress.files.is_empty() {
+        return Err(recovery_changed("trash source inventory is missing"));
+    }
+    for file in &progress.files {
+        let source = file
+            .from
+            .as_ref()
+            .ok_or_else(|| recovery_changed("trash source inventory is missing"))?;
+        if source.root_id != record.root_id || file.copy || file.to.is_some() {
+            return Err(recovery_changed("trash source inventory changed"));
+        }
+        let (_, _, source) = files::locate(&state.db, source).await?;
+        if RecoveryContent::read(&source)?.is_some() {
+            return Err(recovery_changed(
+                "trash source remains; execution is not complete",
+            ));
+        }
+    }
+    let steps: Vec<Step> = serde_json::from_value(journal["execution_steps"].clone())?;
+    let root = files::root(&state.db, &record.root_id).await?;
+    recovery_window(state, id, &root).await?;
+    let mut verified = Vec::new();
+    for (index, step) in steps.iter().enumerate() {
+        if matches!(
+            step,
+            Step::Fs(_) | Step::CheckHash { .. } | Step::CheckTree { .. }
+        ) {
+            step_progress(state, id, item, index, "done").await;
+            verified.push(index);
+        }
+    }
+    Ok(verified)
+}
+
+async fn verify_bookkeeping_postconditions(
+    state: &AppState,
+    id: &str,
+    action: &OperationAction,
+    journal: &serde_json::Value,
+    progress: &ism_core::dto::OperationTaskProgress,
+) -> AppResult<()> {
+    if let Some(record) = journal.get("trash_new").filter(|value| !value.is_null()) {
+        let record: plan::TrashRecord = serde_json::from_value(record.clone())?;
+        verify_trash_content(state, &record).await?;
+        verify_trash_record(state, id, &record).await?;
+    }
+    match action {
+        OperationAction::CreateFolder { target } => {
+            let (_, _, path) = files::locate(&state.db, target).await?;
+            if !fs::symlink_metadata(path)?.is_dir() {
+                return Err(recovery_changed("created folder is not verified"));
+            }
+        }
+        OperationAction::Trash { .. }
+        | OperationAction::TrashIfAssetMatches { .. }
+        | OperationAction::TrashFolder { .. } => {
+            if journal["trash_new"].is_null() {
+                return Err(recovery_changed("trash bookkeeping evidence is missing"));
+            }
+            for file in &progress.files {
+                let source = file
+                    .from
+                    .as_ref()
+                    .ok_or_else(|| recovery_changed("trash source evidence is missing"))?;
+                let (_, _, path) = files::locate(&state.db, source).await?;
+                if RecoveryContent::read(&path)?.is_some() {
+                    return Err(recovery_changed("trashed source is still present"));
+                }
+                let (root, rel, _) = files::locate(&state.db, source).await?;
+                verified_file_absence_at_root(state, &root, &rel).await?;
+            }
+        }
+        OperationAction::PublishUpload { upload_id } => {
+            if journal["upload_done"].as_str() != Some(upload_id.as_str()) {
+                return Err(recovery_changed("upload bookkeeping evidence is missing"));
+            }
+            let raw: Option<String> = sqlx::query_scalar(
+                "SELECT u.request_json FROM uploads u JOIN operations o ON o.id=u.operation_id
+                 WHERE u.id=$1 AND o.id=$2 AND u.principal=o.principal AND u.status='committed'",
+            )
+            .bind(upload_id)
+            .bind(id)
+            .fetch_optional(&state.db)
+            .await?;
+            let request: ism_core::dto::CreateUpload = serde_json::from_str(
+                &raw.ok_or_else(|| recovery_changed("committed upload association changed"))?,
+            )?;
+            let checks = journal["verification"]
+                .as_array()
+                .ok_or_else(|| recovery_changed("upload content evidence is missing"))?;
+            if request.files.len() != checks.len() || checks.len() != progress.files.len() {
+                return Err(recovery_changed("upload inventory is incomplete"));
+            }
+            let mut expected = request
+                .files
+                .iter()
+                .map(|file| (file.size, file.sha256.to_ascii_lowercase()))
+                .collect::<Vec<_>>();
+            let mut actual = Vec::new();
+            for check in checks {
+                let RecoveryContent::File { size, sha256 } = RecoveryContent::from_check(check)?
+                else {
+                    return Err(recovery_changed("upload destination is not a file"));
+                };
+                actual.push((size, sha256));
+            }
+            expected.sort();
+            actual.sort();
+            if expected != actual {
+                return Err(recovery_changed(
+                    "upload inventory differs from authenticated bytes",
+                ));
+            }
+            for file in &progress.files {
+                let target = file
+                    .to
+                    .as_ref()
+                    .ok_or_else(|| recovery_changed("upload destination evidence is missing"))?;
+                if target.root_id != request.target.root_id
+                    || files::parse_rel(&target.path)?.parent()
+                        != Some(files::parse_rel(&request.target.path)?)
+                {
+                    return Err(recovery_changed("upload destination mapping changed"));
+                }
+                let (root, rel, _) = files::locate(&state.db, target).await?;
+                verified_asset_at_root(state, &root, &rel, file.role).await?;
+            }
+            let (root, _, _) = files::locate(&state.db, &request.target).await?;
+            let stage = plan::staging_dir(&root, upload_id)?;
+            match fs::symlink_metadata(&stage) {
+                Ok(metadata) if metadata.is_dir() && fs::read_dir(stage)?.next().is_none() => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+                Ok(_) => return Err(recovery_changed("committed upload retains staging entries")),
+            }
+        }
+        OperationAction::Restore { trash_id } | OperationAction::Purge { trash_id } => {
+            let restored = matches!(action, OperationAction::Restore { .. });
+            let outcome = if restored { "restored" } else { "purged" };
+            if journal["trash_done"] != json!([trash_id, outcome]) {
+                return Err(recovery_changed("trash outcome evidence is missing"));
+            }
+            let (root_id, quarantine, is_restored, is_purged): (String, String, bool, bool) =
+                sqlx::query_as(
+                    "SELECT root_id,quarantine_rel,restored_at IS NOT NULL,purged_at IS NOT NULL
+                     FROM trash WHERE id=$1",
+                )
+                .bind(trash_id)
+                .fetch_one(&state.db)
+                .await?;
+            if is_restored != restored
+                || is_purged == restored
+                || quarantine != format!("{}/{}", files::TRASH_DIR, trash_id)
+            {
+                return Err(recovery_changed("trash outcome bookkeeping changed"));
+            }
+            let root = files::root(&state.db, &root_id).await?;
+            root.ensure_available()?;
+            let quarantine =
+                ism_core::paths::RelPath::parse(&quarantine).map_err(AppError::internal)?;
+            if let Some(content) = RecoveryContent::read(&root.abs(&quarantine)?)?
+                && (!restored
+                    || !matches!(content, RecoveryContent::Folder(entries)
+                    if entries.iter().all(|entry| entry.sha256.is_none())))
+            {
+                return Err(recovery_changed("final quarantine is not empty"));
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct RecoveryArchive {
     movement: plan::FsMove,
@@ -1333,8 +1864,6 @@ struct RecoveryArchive {
     done: bool,
     #[serde(default)]
     source_upload: Option<String>,
-    #[serde(default)]
-    source_folder_prerequisite: bool,
 }
 
 struct RecoveryMove {
@@ -1354,768 +1883,6 @@ struct AuthenticatedPublish {
     staged: std::path::PathBuf,
     expected: RecoveryContent,
     role: FileRole,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-struct FrozenFolderRestore {
-    root_id: String,
-    source: String,
-    target: String,
-    directories: Vec<String>,
-    files: Vec<(String, String, u64)>,
-}
-
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-struct FolderPrerequisite {
-    upload_id: String,
-    target: ism_core::dto::Location,
-    staged: std::path::PathBuf,
-    expected: RecoveryContent,
-    role: FileRole,
-    asset_id: Option<String>,
-    done: bool,
-}
-
-async fn folder_parent(
-    state: &AppState,
-    id: &str,
-) -> AppResult<(
-    Principal,
-    OperationAction,
-    OperationStatus,
-    serde_json::Value,
-)> {
-    let (operation, key) = super::load(state, id).await?;
-    if operation.items.len() != 1 || operation.source != "peer" || !key.starts_with("peer:") {
-        return Err(recovery_changed(
-            "folder continuation requires one authenticated peer action",
-        ));
-    }
-    let principal = principal_from_key(state, &key).await?;
-    let Principal::Peer { peer_id } = &principal else {
-        return Err(recovery_changed(
-            "folder continuation has no peer principal",
-        ));
-    };
-    let known_peer: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM peers WHERE id=$1)")
-        .bind(peer_id)
-        .fetch_one(&state.db)
-        .await?;
-    if !known_peer {
-        return Err(recovery_changed("folder continuation peer is unavailable"));
-    }
-    let action: String = sqlx::query_scalar(
-        "SELECT action_json FROM operation_items WHERE operation_id=$1 AND idx=0",
-    )
-    .bind(id)
-    .fetch_one(&state.db)
-    .await?;
-    let action = parse_action(&action)?;
-    if !matches!(action, OperationAction::MoveFolder { .. })
-        || !matches!(
-            operation.status,
-            OperationStatus::Failed
-                | OperationStatus::RecoveryRequired
-                | OperationStatus::Completed
-        )
-    {
-        return Err(recovery_changed(
-            "original folder operation is not recoverable",
-        ));
-    }
-    let raw: Option<String> = sqlx::query_scalar(
-        "SELECT journal_json FROM operation_items WHERE operation_id=$1 AND idx=0",
-    )
-    .bind(id)
-    .fetch_one(&state.db)
-    .await?;
-    Ok((
-        principal,
-        action,
-        operation.status,
-        raw.map(|raw| serde_json::from_str(&raw))
-            .transpose()?
-            .unwrap_or_else(|| json!({})),
-    ))
-}
-
-impl FrozenFolderRestore {
-    fn inventory(&self) -> AppResult<Vec<plan::TrashEntry>> {
-        let source = files::parse_rel(&self.source)?;
-        let target = files::parse_rel(&self.target)?;
-        if source.is_root() || target.is_root() || target.starts_with(&source) {
-            return Err(recovery_changed(
-                "folder restoration has an unsafe original scope",
-            ));
-        }
-        let mut entries = BTreeMap::from([(String::new(), None)]);
-        for directory in &self.directories {
-            let mut directory = Some(files::parse_rel(directory)?);
-            while let Some(rel) = directory {
-                let name = rel
-                    .rebase(&source, &ism_core::paths::RelPath::root())
-                    .ok_or_else(|| {
-                        recovery_changed("restoration directory is outside the original source")
-                    })?;
-                entries.insert(name.to_string(), None);
-                if rel == source {
-                    break;
-                }
-                directory = rel.parent();
-            }
-        }
-        for (path, hash, _) in &self.files {
-            let rel = files::parse_rel(path)?;
-            let name = rel
-                .rebase(&source, &ism_core::paths::RelPath::root())
-                .filter(|rel| !rel.is_root())
-                .ok_or_else(|| {
-                    recovery_changed("restoration file is outside the original source")
-                })?;
-            if hash.len() != 64
-                || !hash.bytes().all(|byte| byte.is_ascii_hexdigit())
-                || entries
-                    .insert(name.to_string(), Some(hash.to_ascii_lowercase()))
-                    .is_some()
-            {
-                return Err(recovery_changed(
-                    "restoration inventory is ambiguous or lacks a valid checksum",
-                ));
-            }
-            let mut parent = rel.parent();
-            while let Some(directory) = parent {
-                let name = directory
-                    .rebase(&source, &ism_core::paths::RelPath::root())
-                    .ok_or_else(|| {
-                        recovery_changed("restoration parent is outside the original source")
-                    })?;
-                if entries.entry(name.to_string()).or_insert(None).is_some() {
-                    return Err(recovery_changed("restoration file overlaps a directory"));
-                }
-                if directory == source {
-                    break;
-                }
-                parent = directory.parent();
-            }
-        }
-        Ok(entries
-            .into_iter()
-            .map(|(name, sha256)| plan::TrashEntry { name, sha256 })
-            .collect())
-    }
-}
-
-async fn freeze_folder_restore(state: &AppState, id: &str) -> AppResult<FrozenFolderRestore> {
-    let remote: crate::peers::admin::VerifiedFolderRestore =
-        crate::peers::admin::verified_folder_restore(state, id).await?;
-    let mut frozen = FrozenFolderRestore {
-        root_id: remote.root_id,
-        source: remote.source.to_string(),
-        target: remote.target.to_string(),
-        directories: remote.directories.iter().map(ToString::to_string).collect(),
-        files: remote
-            .files
-            .iter()
-            .map(|(path, hash, size)| (path.to_string(), hash.to_ascii_lowercase(), *size))
-            .collect(),
-    };
-    frozen.directories.sort();
-    frozen.files.sort();
-    let (_, action, _, journal) = folder_parent(state, id).await?;
-    let OperationAction::MoveFolder { source, target } = action else {
-        return Err(recovery_changed("original action is not a folder move"));
-    };
-    if source.root_id != frozen.root_id
-        || target.root_id != frozen.root_id
-        || source.path != frozen.source
-        || target.path != frozen.target
-    {
-        return Err(recovery_changed(
-            "authenticated restoration manifest differs from the immutable folder action",
-        ));
-    }
-    let inventory = frozen.inventory()?;
-    if let Some(checks) = journal["verification"].as_array() {
-        let expected = checks
-            .iter()
-            .find(|check| check["location"] == json!(target))
-            .ok_or_else(|| {
-                recovery_changed("original folder journal has no destination inventory")
-            })?;
-        if RecoveryContent::from_check(expected)? != RecoveryContent::Folder(inventory) {
-            return Err(recovery_changed(
-                "authenticated restoration differs from the original folder inventory",
-            ));
-        }
-    }
-    if let Some(previous) = journal.get("folder_restore_manifest") {
-        if previous != &serde_json::to_value(&frozen)? {
-            return Err(recovery_changed("frozen restoration manifest changed"));
-        }
-    } else {
-        sqlx::query(
-            "UPDATE operation_items SET journal_json=jsonb_set(COALESCE(journal_json,'{}')::jsonb,'{folder_restore_manifest}',$1::jsonb)::text
-             WHERE operation_id=$2 AND idx=0",
-        ).bind(serde_json::to_string(&frozen)?).bind(id).execute(&state.db).await?;
-    }
-    Ok(frozen)
-}
-
-async fn prepare_folder_recovery(state: &AppState, id: &str, root: &files::Root) -> AppResult<()> {
-    let (_, _, status, _) = folder_parent(state, id).await?;
-    if status == OperationStatus::Failed {
-        let admitted: String =
-            sqlx::query_scalar("SELECT admitted_server_ids_json FROM operations WHERE id=$1")
-                .bind(id)
-                .fetch_one(&state.db)
-                .await?;
-        let admitted: Vec<String> = serde_json::from_str(&admitted)?;
-        if !admitted.is_empty() && admitted != root.server_id.iter().cloned().collect::<Vec<_>>() {
-            return Err(recovery_changed(
-                "original folder maintenance mapping changed",
-            ));
-        }
-        let mut tx = state.db.begin().await?;
-        sqlx::query(
-            "UPDATE operations SET status='recovery_required',recovery_resolved=FALSE,admitted_server_ids_json='[]'
-             WHERE id=$1 AND status='failed'",
-        ).bind(id).execute(&mut *tx).await?;
-        sqlx::query(
-            "UPDATE operation_items SET status='recovery_required' WHERE operation_id=$1 AND idx=0",
-        )
-        .bind(id)
-        .execute(&mut *tx)
-        .await?;
-        tx.commit().await?;
-        state.sync_wake.notify_waiters();
-    } else if status != OperationStatus::RecoveryRequired {
-        return Err(recovery_changed("folder continuation is no longer waiting"));
-    }
-    recovery_window(state, id, root).await?;
-    verify_publish_hold(state, id, root).await
-}
-
-async fn recorded_folder_prerequisite(
-    state: &AppState,
-    id: &str,
-    upload_id: &str,
-) -> AppResult<FolderPrerequisite> {
-    let (principal, action, _, journal) = folder_parent(state, id).await?;
-    let frozen: FrozenFolderRestore =
-        serde_json::from_value(journal["folder_restore_manifest"].clone())?;
-    let prerequisites: Vec<FolderPrerequisite> =
-        serde_json::from_value(journal["folder_prerequisites"].clone())?;
-    let prerequisite = prerequisites
-        .into_iter()
-        .find(|entry| entry.upload_id == upload_id)
-        .ok_or_else(|| {
-            recovery_changed("folder upload has no authenticated supplemental execution evidence")
-        })?;
-    let OperationAction::MoveFolder { source, target } = action else {
-        return Err(recovery_changed(
-            "folder prerequisite lost its original action",
-        ));
-    };
-    if source.root_id != frozen.root_id
-        || target.root_id != frozen.root_id
-        || source.path != frozen.source
-        || target.path != frozen.target
-    {
-        return Err(recovery_changed(
-            "recorded restoration scope differs from its original action",
-        ));
-    }
-    let (request, owner, status, operation): (String, String, String, Option<String>) =
-        sqlx::query_as(
-            "SELECT request_json,principal,status,operation_id FROM uploads WHERE id=$1",
-        )
-        .bind(upload_id)
-        .fetch_one(&state.db)
-        .await?;
-    let request: ism_core::dto::CreateUpload = serde_json::from_str(&request)?;
-    let (location, expected, role) = folder_upload_spec(&request, &frozen)?;
-    let root = files::root(&state.db, &frozen.root_id).await?;
-    if owner != principal.key()
-        || location != prerequisite.target
-        || expected != prerequisite.expected
-        || role != prerequisite.role
-        || verified_upload_stage(&root, upload_id)? != prerequisite.staged
-        || !(status == "receiving" && operation.is_none()
-            || status == "committed" && operation.as_deref() == Some(id))
-    {
-        return Err(recovery_changed(
-            "recorded folder upload association or staging changed",
-        ));
-    }
-    Ok(prerequisite)
-}
-
-fn folder_upload_spec(
-    request: &ism_core::dto::CreateUpload,
-    frozen: &FrozenFolderRestore,
-) -> AppResult<(ism_core::dto::Location, RecoveryContent, FileRole)> {
-    let [file] = request.files.as_slice() else {
-        return Err(recovery_changed(
-            "folder prerequisite must contain one file",
-        ));
-    };
-    let folder = files::parse_rel(&request.target.path)?;
-    let rel = folder.join(&file.name).map_err(AppError::internal)?;
-    files::parse_rel(rel.as_str())?;
-    if request.target.root_id != frozen.root_id
-        || request.on_conflict != ism_core::dto::OnConflict::Fail
-        || request.provenance.is_some()
-        || request.existing_original.is_some()
-        || file.expected_revision.is_some()
-        || file.expected_sha256.is_some()
-        || !frozen.files.iter().any(|(path, hash, size)| {
-            path == rel.as_str() && hash.eq_ignore_ascii_case(&file.sha256) && *size == file.size
-        })
-    {
-        return Err(recovery_changed(
-            "folder prerequisite differs from the authenticated frozen file",
-        ));
-    }
-    Ok((
-        ism_core::dto::Location {
-            root_id: frozen.root_id.clone(),
-            path: rel.to_string(),
-        },
-        RecoveryContent::File {
-            size: file.size,
-            sha256: file.sha256.to_ascii_lowercase(),
-        },
-        file.role,
-    ))
-}
-
-async fn persist_folder_prerequisites(
-    state: &AppState,
-    id: &str,
-    prerequisites: &[FolderPrerequisite],
-) -> AppResult<()> {
-    sqlx::query(
-        "UPDATE operation_items SET journal_json=jsonb_set(journal_json::jsonb,'{folder_prerequisites}',$1::jsonb)::text
-         WHERE operation_id=$2 AND idx=0",
-    ).bind(serde_json::to_string(prerequisites)?).bind(id).execute(&state.db).await?;
-    Ok(())
-}
-
-async fn verify_folder_prerequisites(
-    state: &AppState,
-    id: &str,
-    journal: &serde_json::Value,
-    at_destination: bool,
-) -> AppResult<()> {
-    let Some(manifest) = journal.get("folder_restore_manifest") else {
-        return Ok(());
-    };
-    let frozen: FrozenFolderRestore = serde_json::from_value(manifest.clone())?;
-    frozen.inventory()?;
-    let prerequisites: Vec<FolderPrerequisite> = journal
-        .get("folder_prerequisites")
-        .map(|value| serde_json::from_value(value.clone()))
-        .transpose()?
-        .unwrap_or_default();
-    let root = files::root(&state.db, &frozen.root_id).await?;
-    for entry in prerequisites {
-        let prerequisite = recorded_folder_prerequisite(state, id, &entry.upload_id).await?;
-        let committed: bool = sqlx::query_scalar(
-            "SELECT COALESCE(status='committed' AND operation_id=$1, FALSE) FROM uploads WHERE id=$2",
-        )
-        .bind(id)
-        .bind(&entry.upload_id)
-        .fetch_one(&state.db)
-        .await?;
-        if !prerequisite.done
-            || !committed
-            || RecoveryContent::read(&prerequisite.staged)?.is_some()
-        {
-            return Err(recovery_changed(
-                "folder prerequisite has not finished safely",
-            ));
-        }
-        let asset = if at_destination {
-            let rel = files::parse_rel(&prerequisite.target.path)?
-                .rebase(
-                    &files::parse_rel(&frozen.source)?,
-                    &files::parse_rel(&frozen.target)?,
-                )
-                .ok_or_else(|| recovery_changed("prerequisite escaped the original folder"))?;
-            if RecoveryContent::read(&root.abs(&rel)?)?.as_ref() != Some(&prerequisite.expected) {
-                return Err(recovery_changed("final prerequisite content changed"));
-            }
-            verified_asset_at_root(state, &root, &rel, prerequisite.role).await?
-        } else {
-            verify_prerequisite_asset(state, id, &root, &prerequisite.target, prerequisite.role)
-                .await?
-        };
-        if asset != prerequisite.asset_id {
-            return Err(recovery_changed("restored asset identity changed"));
-        }
-    }
-    Ok(())
-}
-
-async fn verify_prerequisite_asset(
-    state: &AppState,
-    id: &str,
-    root: &files::Root,
-    target: &ism_core::dto::Location,
-    role: FileRole,
-) -> AppResult<Option<String>> {
-    if root.server_id.is_none() || role != FileRole::Original {
-        return Ok(None);
-    }
-    let rel = files::parse_rel(&target.path)?;
-    let (_, _, _, journal) = folder_parent(state, id).await?;
-    let effects: Vec<(usize, ApiStep)> = journal
-        .get("api_effects")
-        .map(|value| serde_json::from_value(value.clone()))
-        .transpose()?
-        .unwrap_or_default();
-    let original = effects
-        .iter()
-        .find(|(_, effect)| match &effect.kind {
-            ApiKind::SyncMove { source_path, .. } => {
-                Some(source_path) == root.immich_path(&rel).as_ref()
-            }
-            _ => false,
-        })
-        .map(|(_, effect)| effect);
-    if let Some(effect) = original
-        && verify_api_effect(state, effect).await?
-        && let ApiKind::SyncMove {
-            asset_id: Some(id), ..
-        } = &effect.kind
-    {
-        return Ok(Some(id.clone()));
-    }
-    let asset = verified_asset_at_root(state, root, &rel, role).await?;
-    if let Some(ApiStep {
-        kind: ApiKind::SyncMove {
-            asset_id: Some(id), ..
-        },
-        ..
-    }) = original
-        && asset.as_ref() != Some(id)
-    {
-        return Err(recovery_changed(
-            "original folder asset identity changed before restoration",
-        ));
-    }
-    Ok(asset)
-}
-
-fn verify_folder_subset(root: &files::Root, frozen: &FrozenFolderRestore) -> AppResult<()> {
-    let path = root.abs(&files::parse_rel(&frozen.source)?)?;
-    if let Some(content) = RecoveryContent::read(&path)?
-        && !content.subset_of(&RecoveryContent::Folder(frozen.inventory()?))
-    {
-        return Err(recovery_changed(
-            "old folder contains unknown or changed restoration entries",
-        ));
-    }
-    Ok(())
-}
-
-async fn create_folder_restore_directories(
-    state: &AppState,
-    root: &files::Root,
-    frozen: &FrozenFolderRestore,
-) -> AppResult<()> {
-    verify_folder_subset(root, frozen)?;
-    let source = files::parse_rel(&frozen.source)?;
-    let mut steps = Vec::new();
-    for entry in frozen
-        .inventory()?
-        .into_iter()
-        .filter(|entry| entry.sha256.is_none())
-    {
-        let rel = files::parse_rel(&entry.name)?
-            .rebase(&ism_core::paths::RelPath::root(), &source)
-            .ok_or_else(|| recovery_changed("restoration directory cannot be scoped"))?;
-        steps.push(Step::Mkdir(root.abs(&rel)?));
-    }
-    let plan = Plan {
-        steps,
-        ..Default::default()
-    };
-    crate::watch::expect_writes(state, &expected_writes(&plan)).await?;
-    for step in &plan.steps {
-        apply(state, step)
-            .await
-            .map_err(|failure| AppError::conflict("recovery_filesystem", failure.message))?;
-    }
-    Ok(())
-}
-
-/// Restores one authenticated prerequisite inside its original operation's maintenance window.
-#[cfg(test)]
-pub(crate) async fn recover_folder_prerequisite_upload(
-    state: &AppState,
-    id: &str,
-    upload_id: &str,
-) -> AppResult<bool> {
-    recover_folder_prerequisite_upload_inner(state, id, upload_id, None).await
-}
-
-pub(crate) async fn recover_folder_prerequisite_upload_for_plan(
-    state: &AppState,
-    id: &str,
-    upload_id: &str,
-    expected_plan: &str,
-) -> AppResult<bool> {
-    recover_folder_prerequisite_upload_inner(state, id, upload_id, Some(expected_plan)).await
-}
-
-async fn recover_folder_prerequisite_upload_inner(
-    state: &AppState,
-    id: &str,
-    upload_id: &str,
-    expected_plan: Option<&str>,
-) -> AppResult<bool> {
-    let _replication_guard = state.replication_operation_lock.lock().await;
-    if let Some(expected_plan) = expected_plan
-        && !crate::peers::admin::restoration_plan_matches_locked(state, id, expected_plan).await?
-    {
-        return Err(recovery_changed(
-            "the restoration changed before recovering its prerequisite",
-        ));
-    }
-    let _upload_guard = state.lock_upload(upload_id).await;
-    if upload_id.is_empty()
-        || !upload_id
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"_-".contains(&byte))
-    {
-        return Err(recovery_changed("invalid prerequisite upload identity"));
-    }
-    let frozen = freeze_folder_restore(state, id).await?;
-    let root = files::root(&state.db, &frozen.root_id).await?;
-    root.ensure_available()?;
-    let (_, _, _, journal) = folder_parent(state, id).await?;
-    let mut prerequisites: Vec<FolderPrerequisite> = journal
-        .get("folder_prerequisites")
-        .map(|value| serde_json::from_value(value.clone()))
-        .transpose()?
-        .unwrap_or_default();
-    if !prerequisites
-        .iter()
-        .any(|entry| entry.upload_id == upload_id)
-    {
-        let request = crate::peers::admin::verified_restore_upload(state, id, upload_id).await?;
-        let (target, expected, role) = folder_upload_spec(&request, &frozen)?;
-        let (owner, operation, status): (String, Option<String>, String) =
-            sqlx::query_as("SELECT principal,operation_id,status FROM uploads WHERE id=$1")
-                .bind(upload_id)
-                .fetch_one(&state.db)
-                .await?;
-        let (principal, _, _, _) = folder_parent(state, id).await?;
-        if owner != principal.key() || operation.is_some() || status != "receiving" {
-            return Err(recovery_changed(
-                "prerequisite upload has a foreign principal or child operation",
-            ));
-        }
-        let staged = verified_upload_stage(&root, upload_id)?;
-        if RecoveryContent::read(&staged)?.as_ref() != Some(&expected) {
-            return Err(recovery_changed(
-                "prerequisite staging lacks the complete authenticated bytes",
-            ));
-        }
-        prepare_folder_recovery(state, id, &root).await?;
-        verify_folder_subset(&root, &frozen)?;
-        let asset_id = verify_prerequisite_asset(state, id, &root, &target, role).await?;
-        prerequisites.push(FolderPrerequisite {
-            upload_id: upload_id.to_owned(),
-            target,
-            staged,
-            expected,
-            role,
-            asset_id,
-            done: false,
-        });
-        persist_folder_prerequisites(state, id, &prerequisites).await?;
-    }
-    let prerequisite = recorded_folder_prerequisite(state, id, upload_id).await?;
-    prepare_folder_recovery(state, id, &root).await?;
-    let asset =
-        verify_prerequisite_asset(state, id, &root, &prerequisite.target, prerequisite.role)
-            .await?;
-    if asset != prerequisite.asset_id {
-        return Err(recovery_changed(
-            "folder prerequisite asset identity changed",
-        ));
-    }
-    verify_publish_hold(state, id, &root).await?;
-    create_folder_restore_directories(state, &root, &frozen).await?;
-    let target = root.abs(&files::parse_rel(&prerequisite.target.path)?)?;
-    let actual = RecoveryContent::read(&target)?;
-    let staged = RecoveryContent::read(&prerequisite.staged)?;
-    if actual
-        .as_ref()
-        .is_some_and(|actual| actual != &prerequisite.expected)
-        || staged
-            .as_ref()
-            .is_some_and(|actual| actual != &prerequisite.expected)
-        || actual.is_none() && staged.is_none()
-    {
-        return Err(recovery_changed(
-            "folder prerequisite endpoints are changed or incomplete",
-        ));
-    }
-    let mut archives: Vec<RecoveryArchive> = journal
-        .get("recovery_execution")
-        .map(|value| serde_json::from_value(value.clone()))
-        .transpose()?
-        .unwrap_or_default();
-    for archive in &mut archives {
-        recover_archive(state, id, archive).await?;
-        archive.done = true;
-    }
-    persist_recovery_archives(state, id, 0, &archives).await?;
-    if RecoveryContent::read(&target)?.as_ref() == Some(&prerequisite.expected) {
-        if let Some(content) = RecoveryContent::read(&prerequisite.staged)? {
-            retain_recovery_copy(
-                state,
-                id,
-                0,
-                RecoveryRetention {
-                    root: &root,
-                    path: &prerequisite.staged,
-                    logical_path: &target,
-                    source_upload: Some(upload_id),
-                    folder_prerequisite: true,
-                },
-                &content,
-                &mut archives,
-            )
-            .await?;
-        }
-    } else {
-        let plan = Plan {
-            steps: vec![Step::Fs(plan::FsMove {
-                from: prerequisite.staged.clone(),
-                to: target.clone(),
-                copy: false,
-            })],
-            ..Default::default()
-        };
-        crate::watch::expect_writes(state, &expected_writes(&plan)).await?;
-        apply(state, &plan.steps[0])
-            .await
-            .map_err(|failure| AppError::conflict("recovery_filesystem", failure.message))?;
-    }
-    if RecoveryContent::read(&target)?.as_ref() != Some(&prerequisite.expected)
-        || RecoveryContent::read(&prerequisite.staged)?.is_some()
-    {
-        return Err(recovery_changed(
-            "restored prerequisite content is not verified",
-        ));
-    }
-    let current = prerequisites
-        .iter_mut()
-        .find(|entry| entry.upload_id == upload_id)
-        .ok_or_else(|| recovery_changed("prerequisite evidence disappeared"))?;
-    current.done = true;
-    let directory = plan::staging_dir(&root, upload_id)?;
-    match fs::remove_dir(directory) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
-    }
-    let principal = folder_parent(state, id).await?.0.key();
-    let mut tx = crate::db::begin_write(&state.db, &format!("op:{id}")).await?;
-    sqlx::query(
-        "UPDATE operation_items SET journal_json=jsonb_set(journal_json::jsonb,'{folder_prerequisites}',$1::jsonb)::text
-         WHERE operation_id=$2 AND idx=0",
-    ).bind(serde_json::to_string(&prerequisites)?).bind(id).execute(&mut *tx).await?;
-    sqlx::query(
-        "UPDATE uploads SET status='committed',operation_id=$1 WHERE id=$2 AND principal=$3
-         AND (status='receiving' AND operation_id IS NULL OR status='committed' AND operation_id=$4)",
-    ).bind(id).bind(upload_id).bind(principal).bind(id)
-        .execute(&mut *tx).await?.rows_affected().eq(&1).then_some(())
-        .ok_or_else(|| recovery_changed("prerequisite upload changed before finalization"))?;
-    tx.commit().await?;
-    Ok(true)
-}
-
-/// Completes the immutable original folder action, never a child borrowing its barrier.
-#[cfg(test)]
-pub(crate) async fn resume_recovered_folder_operation(
-    state: &AppState,
-    id: &str,
-) -> AppResult<bool> {
-    resume_recovered_folder_operation_inner(state, id, None).await
-}
-
-pub(crate) async fn resume_recovered_folder_operation_for_plan(
-    state: &AppState,
-    id: &str,
-    expected_plan: &str,
-) -> AppResult<bool> {
-    resume_recovered_folder_operation_inner(state, id, Some(expected_plan)).await
-}
-
-async fn resume_recovered_folder_operation_inner(
-    state: &AppState,
-    id: &str,
-    expected_plan: Option<&str>,
-) -> AppResult<bool> {
-    let _replication_guard = state.replication_operation_lock.lock().await;
-    if let Some(expected_plan) = expected_plan
-        && !crate::peers::admin::restoration_resume_allowed_locked(state, id, expected_plan).await?
-    {
-        return Err(recovery_changed(
-            "the restoration decision changed before the folder operation resumed",
-        ));
-    }
-    let (principal, action, status, _) = folder_parent(state, id).await?;
-    if status == OperationStatus::Completed {
-        return Ok(true);
-    }
-    let frozen = freeze_folder_restore(state, id).await?;
-    let root = files::root(&state.db, &frozen.root_id).await?;
-    prepare_folder_recovery(state, id, &root).await?;
-    let (_, _, _, journal) = folder_parent(state, id).await?;
-    verify_folder_prerequisites(state, id, &journal, false).await?;
-    if journal.get("steps").is_some() {
-        // A published original destination is enough; do not recreate an already removed source.
-        let destination = root.abs(&files::parse_rel(&frozen.target)?)?;
-        if RecoveryContent::read(&destination)?.as_ref()
-            == Some(&RecoveryContent::Folder(frozen.inventory()?))
-        {
-            return recover_bookkeeping_locked(state, id).await;
-        }
-    }
-    create_folder_restore_directories(state, &root, &frozen).await?;
-    crate::peers::admin::verify_restored_folder_source(state, id).await?;
-    if journal.get("steps").is_some() {
-        return recover_bookkeeping_locked(state, id).await;
-    }
-    let request: String = sqlx::query_scalar("SELECT request_json FROM operations WHERE id=$1")
-        .bind(id)
-        .fetch_one(&state.db)
-        .await?;
-    let request: serde_json::Value = serde_json::from_str(&request)?;
-    let ctx = plan::Ctx::new(
-        state,
-        &principal,
-        request["allow_owner_transfer"].as_bool().unwrap_or(false),
-    )
-    .await?;
-    let plan = plan::plan(&ctx, &action).await?;
-    if let Some(blocker) = plan.blockers.first() {
-        return Err(AppError::conflict(
-            "recovery_plan_blocked",
-            blocker.message.clone(),
-        ));
-    }
-    self::journal(state, id, 0, &plan).await?;
-    execute(state, id, 0, &plan)
-        .await
-        .map_err(|failure| AppError::conflict("recovery_execution", failure.message))?;
-    recover_bookkeeping_locked(state, id).await
 }
 
 async fn authenticated_publish(
@@ -2390,33 +2157,37 @@ async fn publish_evidence(
             "publication contains unexpected Immich effects",
         ));
     }
-    let pending: Vec<(i64, String, String, Option<String>, String)> = sqlx::query_as(
-        "SELECT idx,share_id,kind,to_path,peer_id FROM pending_peer_ops WHERE operation_id=$1",
+    let work: Vec<(String, String, String, String, Option<String>)> = sqlx::query_as(
+        "SELECT share_id,rel_path,desired_json,peer_id,upload_id FROM sync_work WHERE operation_id=$1",
     )
     .bind(id)
     .fetch_all(&state.db)
     .await?;
-    if !pending.is_empty() {
-        let [(index, share_id, kind, to, pending_peer)] = pending.as_slice() else {
-            return Err(recovery_changed(
-                "publication has ambiguous peer bookkeeping",
-            ));
+    if !work.is_empty() {
+        let [(share_id, path, desired, work_peer, work_upload)] = work.as_slice() else {
+            return Err(recovery_changed("publication has ambiguous sync work"));
         };
+        let desired: serde_json::Value = serde_json::from_str(desired)?;
         let shares = crate::peers::shares(state).await?;
         let share = shares
             .iter()
             .find(|share| &share.id == share_id)
             .ok_or_else(|| recovery_changed("publication share is missing"))?;
-        if *index != item
-            || kind != "publish"
-            || pending_peer != peer_id
+        if work_peer != peer_id
+            || work_upload.as_deref() != Some(upload_id)
             || !share.enabled
             || !share.peer_ids.iter().any(|peer| peer == peer_id)
-            || share.rel_of(&target).is_none()
-            || share.rel_of(&target).as_ref() != to.as_ref()
+            || share.rel_of(&target).as_ref() != Some(path)
+            || desired["path"].as_str() != Some(path.as_str())
+            || desired["kind"].as_str() != Some("file")
+            || desired["deleted"].as_bool() != Some(false)
+            || desired["size"].as_u64() != Some(spec.size)
+            || !desired["sha256"]
+                .as_str()
+                .is_some_and(|hash| hash.eq_ignore_ascii_case(&spec.sha256))
         {
             return Err(recovery_changed(
-                "publication peer bookkeeping refers to a foreign destination",
+                "publication sync work differs from the authenticated destination or content",
             ));
         }
     }
@@ -2664,40 +2435,27 @@ async fn recover_archive(state: &AppState, id: &str, archive: &RecoveryArchive) 
     let root = files::root(&state.db, &archive.record.root_id).await?;
     root.ensure_available()?;
     let source = if let Some(upload_id) = &archive.source_upload {
-        if archive.source_folder_prerequisite {
-            let prerequisite = recorded_folder_prerequisite(state, id, upload_id).await?;
-            if prerequisite.target.root_id != archive.record.root_id
-                || prerequisite.target.path != archive.record.path
-                || archive.content != prerequisite.expected
-            {
-                return Err(recovery_changed(
-                    "retained stage differs from its authenticated folder prerequisite",
-                ));
-            }
-            prerequisite.staged
-        } else {
-            let (journal, progress): (String, String) = sqlx::query_as(
+        let (journal, progress): (String, String) = sqlx::query_as(
             "SELECT journal_json,progress_json FROM operation_items WHERE operation_id=$1 AND idx=0",
         ).bind(id).fetch_one(&state.db).await?;
-            let publication = authenticated_publish(
-                state,
-                id,
-                0,
-                upload_id,
-                &serde_json::from_str(&journal)?,
-                &serde_json::from_str(&progress)?,
-            )
-            .await?;
-            if publication.target.root_id != archive.record.root_id
-                || publication.target.path != archive.record.path
-                || archive.content != publication.expected
-            {
-                return Err(recovery_changed(
-                    "retained stage does not belong to the authenticated publication",
-                ));
-            }
-            publication.staged
+        let publication = authenticated_publish(
+            state,
+            id,
+            0,
+            upload_id,
+            &serde_json::from_str(&journal)?,
+            &serde_json::from_str(&progress)?,
+        )
+        .await?;
+        if publication.target.root_id != archive.record.root_id
+            || publication.target.path != archive.record.path
+            || archive.content != publication.expected
+        {
+            return Err(recovery_changed(
+                "retained stage does not belong to the authenticated publication",
+            ));
         }
+        publication.staged
     } else {
         root.abs(&files::parse_rel(&archive.record.path)?)?
     };
@@ -2776,7 +2534,6 @@ async fn retain_recovery_copy(
         path,
         logical_path,
         source_upload,
-        folder_prerequisite,
     } = retention;
     let rel = logical_path
         .strip_prefix(root.base())
@@ -2817,7 +2574,6 @@ async fn retain_recovery_copy(
         content: content.clone(),
         done: false,
         source_upload: source_upload.map(str::to_owned),
-        source_folder_prerequisite: folder_prerequisite,
     };
     archives.push(archive.clone());
     // Persist intent before moving bytes. Original action, plan and checks remain immutable.
@@ -2839,7 +2595,6 @@ struct RecoveryRetention<'a> {
     path: &'a std::path::Path,
     logical_path: &'a std::path::Path,
     source_upload: Option<&'a str>,
-    folder_prerequisite: bool,
 }
 
 async fn persist_recovery_archives(
@@ -3165,7 +2920,6 @@ async fn recover_moves(
                             &movement.movement.from
                         },
                         source_upload: movement.upload_id.as_deref(),
-                        folder_prerequisite: false,
                     },
                     &source,
                     &mut archives,
@@ -3183,7 +2937,6 @@ async fn recover_moves(
                         path: &movement.movement.to,
                         logical_path: &movement.movement.to,
                         source_upload: None,
-                        folder_prerequisite: false,
                     },
                     &destination,
                     &mut archives,
@@ -3945,7 +3698,7 @@ async fn apply(state: &AppState, step: &Step) -> Result<Option<Undo>, Failure> {
             let matches = super::tree::matches_inline(
                 path.clone(),
                 expected,
-                state.version_scan_limit.clone(),
+                state.folder_scan_limit.clone(),
             )
             .await
             .map_err(|error| match error.kind() {

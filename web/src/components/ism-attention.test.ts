@@ -13,14 +13,14 @@ import '@/components/ism-attention-bell';
 import '@/components/ism-blocker-banners';
 
 const item: AttentionItem = {
-  id: 'conflicts:one',
+  id: 'sync-work:decision:one',
   code: 'recovery_decision',
   owner: 'local',
   peerId: null,
   title: '1 file needs a choice',
   detail: 'Choose which version to keep.',
-  href: '/conflicts',
-  action: 'Open conflicts',
+  href: '/sync',
+  action: 'Open Sync',
   external: false,
   blocking: true,
   notifiable: true,
@@ -48,7 +48,7 @@ describe('admin attention', () => {
     expect(bell.textContent).toContain('1 file needs a choice');
     expect(bell.textContent).toContain('Another issue');
     expect(banners.textContent).toContain('1 file needs a choice');
-    expect(banners.querySelector('a')?.getAttribute('href')).toBe('/conflicts');
+    expect(banners.querySelector('a')?.getAttribute('href')).toBe('/sync');
   });
 
   it('warns when status cannot be checked instead of claiming everything is clear', async () => {
@@ -73,7 +73,7 @@ describe('admin attention', () => {
   });
 
   it('lets receiver links navigate outside the app router', async () => {
-    const remote = { ...item, href: 'https://receiver.example/conflicts', external: true };
+    const remote = { ...item, href: 'https://receiver.example/sync', external: true };
     blockers.value = [remote];
     displayedBlockers.value = [remote];
     notifications.value = [remote];

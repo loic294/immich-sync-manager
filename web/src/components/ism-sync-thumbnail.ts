@@ -11,15 +11,12 @@ export class IsmSyncThumbnail extends IsmElement {
   static override properties = {
     transfer: { attribute: false },
     failed: { state: true },
-    peerFallback: { state: true },
   };
   declare transfer: SyncActivity;
   declare failed: boolean;
-  declare peerFallback: boolean;
   constructor() {
     super();
     this.failed = false;
-    this.peerFallback = false;
   }
   protected override willUpdate(changes: PropertyValues) {
     const previous = changes.get('transfer') as SyncActivity | undefined;
@@ -31,7 +28,6 @@ export class IsmSyncThumbnail extends IsmElement {
         previous?.peer_id !== this.transfer?.peer_id)
     ) {
       this.failed = false;
-      this.peerFallback = false;
     }
   }
   protected override render() {
@@ -39,16 +35,14 @@ export class IsmSyncThumbnail extends IsmElement {
     if (!t) return nothing;
     const media = MEDIA.test(t.relative_path);
     const extension = t.relative_path.split('.').at(-1)?.toUpperCase() ?? 'FILE';
-    const local = (t.outgoing || t.status === 'completed') && !this.peerFallback;
     return html`<div class="flex size-12 shrink-0 flex-col items-center justify-center overflow-hidden rounded bg-base-200"
       title=${this.failed && media ? 'Preview unavailable. The file may not be indexed in Immich yet.' : t.relative_path}>
       ${
-        media && !this.failed
+        media && !this.failed && t.status === 'completed'
           ? html`<img class="size-full object-cover" loading="lazy" decoding="async" alt=""
-          src=${admin.syncThumbnail(t.share_name, t.relative_path, local ? undefined : t.peer_id)}
+          src=${admin.syncThumbnail(t.share_name, t.relative_path)}
           @error=${() => {
-            if (t.status === 'completed' && local) this.peerFallback = true;
-            else this.failed = true;
+            this.failed = true;
           }} />`
           : html`<ism-icon name=${media ? 'images' : 'file'} size="sm"></ism-icon><span class="max-w-12 truncate text-xs">${extension}</span>`
       }

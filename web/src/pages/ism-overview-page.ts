@@ -188,7 +188,7 @@ export class IsmOverviewPage extends IsmPage {
           ${this.stat('Operations running', o.operations_running, '/operations', 'activity')}
           ${this.stat('Operations needing attention', o.operations_attention, '/operations', 'triangle-alert', o.operations_attention > 0)}
           ${this.stat('Files queued for sync', o.transfers_queued, '/sync', 'arrow-left-right')}
-          ${this.stat('Open conflicts', o.conflicts_open, '/conflicts', 'git-compare-arrows', o.conflicts_open > 0)}
+          ${this.stat('Sync decisions', o.conflicts_open, '/sync', 'git-compare-arrows', o.conflicts_open > 0)}
           ${this.stat('Peers online', `${o.peers_online} / ${o.peers_total}`, '/peers', 'network', o.peers_online < o.peers_total)}
           ${this.stat('Unavailable folders', `${o.roots_unavailable} / ${o.roots_total}`, '/mappings', 'folder-sync', o.roots_unavailable > 0)}
           ${this.stat('Libraries without an account', o.uncovered_libraries, '/servers', 'users', o.uncovered_libraries > 0)}

@@ -37,6 +37,7 @@ pub(crate) async fn begin_write(
 }
 
 /// Begins a read-only transaction whose statements all see one consistent snapshot.
+#[cfg(test)]
 pub(crate) async fn begin_read_snapshot(
     pool: &PgPool,
 ) -> sqlx::Result<Transaction<'static, Postgres>> {

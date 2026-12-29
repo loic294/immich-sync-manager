@@ -110,11 +110,8 @@ describe('background activity', () => {
     ['recovery:job', 'Recovery execution', 'operation: example', 'Local'],
     ['peer:example', 'Peer synchronization', 'Peer B', 'Remote'],
     ['transfer:example', 'Peer file transfer', 'Peer B / Archive', 'Remote'],
-    ['outgoing:peer:archive:transfer', 'Outgoing peer synchronization', 'Peer B', 'Remote'],
-    ['peer-attention:example:waiting', 'Library synchronization', 'Peer B', 'Remote'],
-    ['conflict-decisions:share:peer', 'Files with different versions', 'Archive', 'Remote'],
-    ['recovery:conflict:waiting', 'Recovery verification', 'conflict', 'Remote'],
-    ['recovery:job', 'Recovery execution', 'transfer: example', 'Remote'],
+    ['receiver-unavailable:example', 'Receiver activity unavailable', 'Peer B', 'Remote'],
+    ['sync-work:peer:share:decision', 'Incoming sync needs a decision', 'Archive', 'Remote'],
   ])(
     'badges %s (%s) with its resource and operation type',
     async (task_key, title, resource, scope) => {
@@ -192,9 +189,9 @@ describe('background activity', () => {
       '/operations',
     ],
     [
-      'Received inventory awaits safe dependency verification',
+      'Waiting for a complete inventory scan',
       null,
-      'Waiting to check the file list from the other instance.',
+      'Waiting for a complete inventory scan',
       '/operations',
     ],
   ])('links waiting reason %s to its blocker information', async (phase, route, reason, href) => {
@@ -224,7 +221,7 @@ describe('background activity', () => {
       snapshot([
         {
           ...task,
-          task_key: 'peer-attention:peer-example:waiting',
+          task_key: 'receiver-unavailable:peer-example:waiting',
           status: 'waiting',
           phase: 'Waiting for allowed file-transfer hours',
           page: 'https://peer.example/ism/sync',
@@ -277,11 +274,11 @@ describe('background activity', () => {
   });
 
   it.each([
-    ['conflict-decisions:share:peer', 'blocked', 'Manual resolution'],
-    ['conflict-decisions:share:peer:waiting', 'waiting', 'Choices saved'],
-  ] as const)('labels a conflict group %s as %s / %s', async (task_key, status, badge) => {
+    ['sync-work:peer:share:decision', 'blocked', 'Manual resolution'],
+    ['sync-work:peer:share:waiting', 'waiting', 'Enumerating files'],
+  ] as const)('labels an incoming work group %s as %s / %s', async (task_key, status, badge) => {
     vi.spyOn(api, 'get').mockResolvedValue(
-      snapshot([{ ...task, task_key, status, page: '/conflicts', count: 222, unit: 'conflicts' }]),
+      snapshot([{ ...task, task_key, status, page: '/sync', count: 222, unit: 'items' }]),
     );
     const page = await mount('ism-background-activity');
     await vi.waitFor(() =>
@@ -292,8 +289,8 @@ describe('background activity', () => {
       ).toBe(badge),
     );
     expect(page.querySelectorAll('#activity-panel li > details')).toHaveLength(1);
-    expect(page.textContent).toContain('222 conflicts');
-    expect(page.querySelector('#activity-panel summary a[href="/conflicts"]')).not.toBeNull();
+    expect(page.textContent).toContain('222 items');
+    expect(page.querySelector('a[href^="/sync"]')).not.toBeNull();
   });
 
   it('keeps the selected status tab when running work gives way to waiting work', async () => {
@@ -617,26 +614,26 @@ describe('background activity', () => {
     expect(page.textContent).not.toContain('Peer B / Archive');
   });
 
-  it('links grouped conflict comparisons to Conflicts', async () => {
+  it('links grouped incoming decisions to Sync', async () => {
     vi.spyOn(api, 'get').mockResolvedValue(
       snapshot([
         {
           ...task,
-          id: 'state:conflict-evidence:blocked',
-          task_key: 'conflict-evidence:blocked',
-          title: 'Conflict evidence preparation',
-          resource: 'Conflicts',
+          id: 'state:sync-work:decision',
+          task_key: 'sync-work:decision',
+          title: 'Incoming sync needs a decision',
+          resource: 'Archive',
           status: 'blocked',
-          phase: 'The comparison cannot continue automatically',
-          unit: 'conflicts',
+          phase: 'No file mutation is performed until an explicit decision is made.',
+          unit: 'items',
           count: 3,
-          page: '/conflicts',
+          page: '/sync',
         },
       ]),
     );
     const page = await mount('ism-background-activity');
-    await vi.waitFor(() => expect(page.textContent).toContain('3 conflicts'));
-    expect(page.querySelector('a[href="/conflicts"]')?.textContent).toContain('Open conflicts');
+    await vi.waitFor(() => expect(page.textContent).toContain('3 items'));
+    expect(page.querySelector('a[href="/sync?view=attention"]')?.textContent).toContain('sync');
   });
 
   it('links remote blockers to the other instance without routing them locally', async () => {
@@ -644,42 +641,42 @@ describe('background activity', () => {
       snapshot([
         {
           ...task,
-          id: 'state:peer-attention:peer:conflict',
-          task_key: 'peer-attention:peer:conflict',
+          id: 'state:receiver-unavailable:peer',
+          task_key: 'receiver-unavailable:peer',
           status: 'blocked',
-          page: 'https://peer.example/ism/conflicts',
+          page: 'https://peer.example/ism/sync',
         },
       ]),
     );
     const page = await mount('ism-background-activity');
     await vi.waitFor(() => {
-      const link = page.querySelector('a[href="https://peer.example/ism/conflicts"]');
-      expect(link?.textContent).toContain('Open conflicts');
+      const link = page.querySelector('a[href="https://peer.example/ism/sync"]');
+      expect(link?.textContent).toContain('Open sync');
       expect(link?.getAttribute('rel')).toBe('external');
     });
   });
 
-  it('takes version decisions to Conflicts instead of the sync queue', async () => {
+  it('keeps new version decisions on the incoming Sync work view', async () => {
     vi.spyOn(api, 'get').mockResolvedValue(
       snapshot([
         {
           ...task,
-          task_key: 'recovery:conflict:needs_decision',
-          title: 'Recovery verification',
-          resource: 'conflict',
+          task_key: 'sync-work:peer:share:decision',
+          title: 'Incoming sync needs a decision',
+          resource: 'Archive',
           status: 'blocked',
-          phase: 'Waiting for an administrator to choose a version',
+          phase: 'Review the affected item in Sync.',
           page: '/sync',
         },
       ]),
     );
     const page = await mount('ism-background-activity');
-    await vi.waitFor(() => expect(page.textContent).toContain('Compare the versions in Conflicts'));
-    expect(page.querySelector('a[href="/conflicts"]')?.textContent).toContain('Open conflicts');
-    expect(page.querySelector('a[href="/sync?view=attention"]')).toBeNull();
+    await vi.waitFor(() => expect(page.textContent).toContain('Review the affected item in Sync.'));
+    expect(page.querySelector('a[href="/conflicts"]')).toBeNull();
+    expect(page.querySelector('a[href="/sync?view=attention"]')).not.toBeNull();
   });
 
-  it('explains newly reported waits and unknown comparison status in plain language', async () => {
+  it('shows inventory, initialization and unavailable receiver evidence without claiming freshness', async () => {
     const data = snapshot([
       {
         ...task,
@@ -691,94 +688,96 @@ describe('background activity', () => {
       },
       {
         ...task,
-        id: 'state:inbox',
-        task_key: 'inbox',
-        title: 'Peer event application',
+        id: 'state:inventory',
+        task_key: 'share-scan:example',
+        title: 'Shared file inventory',
         status: 'waiting',
-        phase: 'Received changes await dependency verification and application',
+        phase: 'Waiting for a complete inventory scan',
       },
       {
         ...task,
-        id: 'state:comparison',
-        task_key: 'comparison',
-        title: 'Conflict evidence preparation',
+        id: 'state:cutover',
+        task_key: 'sync-cutover',
+        title: 'Sync initialization needs verification',
         status: 'waiting',
-        phase: 'The saved comparison state or worker could not be verified',
+        phase: 'Uncertain prior mutations must be verified before fresh synchronization starts.',
       },
       {
         ...task,
-        id: 'state:slots',
-        task_key: 'slots',
-        title: 'Peer file transfer queue',
+        id: 'state:receiver',
+        task_key: 'receiver-unavailable:example',
+        title: 'Receiver activity unavailable',
         status: 'waiting',
-        phase: 'ISM records 2 running transfers (limit 2); queue readiness is not fully known',
+        phase: 'The receiving instance has not supplied current execution evidence.',
       },
     ]);
-    data.warnings = ['Some conflict comparison work has no verifiable worker or saved state.'];
+    data.warnings = ['Outgoing receiver evidence is unavailable.'];
     vi.spyOn(api, 'get').mockResolvedValue(data);
     const page = await mount('ism-background-activity');
     await vi.waitFor(() =>
       expect(page.textContent).toContain('Waiting for another file operation to finish'),
     );
+    expect(page.textContent).toContain('Waiting for a complete inventory scan');
+    expect(page.textContent).toContain('Sync initialization needs verification');
+    expect(page.textContent).toContain('Uncertain prior mutations must be verified');
     expect(page.textContent).toContain(
-      'Waiting to check and apply changes from the other instance',
+      'The receiving instance has not supplied current execution evidence.',
     );
-    expect(page.textContent).toContain('Comparing file versions');
-    expect(page.textContent).toContain("ISM can't confirm whether these comparisons are running");
-    expect(page.textContent).toContain('2 of 2 transfer slots in use');
-    expect(page.textContent).toContain("ISM can't confirm the status of some file comparisons");
+    expect(page.textContent).toContain('Outgoing receiver evidence is unavailable.');
     expect(page.textContent).not.toContain('bookkeeping');
     expect(page.textContent).not.toContain('dependency verification');
     expect(page.textContent).not.toContain('queue readiness');
     expect(page.textContent).not.toContain('evidence preparation');
   });
 
-  it('explains dependent work and version conflicts without internal jargon', async () => {
+  it('shows bounded incoming work reasons and explicit decisions in Sync', async () => {
     vi.spyOn(api, 'get').mockResolvedValue(
       snapshot([
         {
           ...task,
-          id: 'state:transfer-queue:peer:share',
-          title: 'Peer file transfer queue',
+          id: 'state:sync-work:peer:share',
+          task_key: 'sync-work:peer:share',
+          title: 'Incoming sync waiting',
           resource: 'Peer B / Archive',
           status: 'blocked',
-          phase:
-            'Next files in the queue are waiting: peer publication waits for a dependent inbox effect',
+          phase: 'Waiting for another managed file operation to finish.',
           count: 100,
-          reasons: [{ reason: 'peer publication waits for a dependent inbox effect', count: 6 }],
+          reasons: [{ reason: 'Waiting for another managed file operation to finish.', count: 6 }],
           examples: [
             {
               resource: 'trip/photo.example.jpg',
-              detail: 'peer publication waits for a dependent inbox effect',
+              detail: 'Waiting for another managed file operation to finish.',
             },
           ],
           page: '/sync',
         },
         {
           ...task,
-          id: 'state:inbox:peer:share',
-          task_key: 'inbox:peer:share',
-          title: 'Peer event application',
+          id: 'state:sync-work:decision:peer:share',
+          task_key: 'sync-work:decision:peer:share',
+          title: 'Incoming sync needs a decision',
           resource: 'Peer B / Archive',
           status: 'blocked',
-          phase: 'peer effect waits for conflict resolution',
+          phase: 'No file mutation is performed until an explicit decision is made.',
           page: '/sync',
         },
       ]),
     );
     const page = await mount('ism-background-activity');
     await vi.waitFor(() =>
-      expect(page.textContent).toContain('An earlier change to this file must finish first'),
+      expect(page.textContent).toContain('Waiting for another managed file operation to finish.'),
     );
-    expect(page.textContent).toContain('Check Sync issues if it needs attention.');
+    expect(page.textContent).toContain(
+      'No file mutation is performed until an explicit decision is made.',
+    );
     expect(page.textContent).not.toContain('ISM will continue automatically.');
     expect(page.textContent).toContain('Reasons (6 of 100)');
-    expect(page.textContent).toContain('Files have different versions');
+    expect(page.textContent).toContain('Incoming sync needs a decision');
     expect(page.textContent).not.toContain('dependent inbox');
     expect(page.textContent).not.toContain('peer publication');
     expect(page.textContent).not.toContain('peer effect');
     expect(page.querySelector('a[href="/sync?view=attention"]')?.textContent).toContain('sync');
-    expect(page.querySelector('a[href="/conflicts"]')?.textContent).toContain('Open conflicts');
+    expect(page.querySelector('a[href="/conflicts"]')).toBeNull();
   });
 
   it('explains saved transfer failures while preserving unknown details', async () => {
@@ -814,8 +813,8 @@ describe('background activity', () => {
     const data = snapshot([
       {
         ...task,
-        title: 'Peer inventory backfill',
-        phase: 'Fetching inventory pages and saving durable receipts',
+        title: 'Shared file inventory',
+        phase: 'Getting the list of files',
         unit: 'inventory entries checked',
       },
       {

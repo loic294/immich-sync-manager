@@ -92,15 +92,8 @@ pub fn router() -> Router<AppState> {
         .route("/sync/schedule", get(get_schedule).put(put_schedule))
         .route("/sync/overrides", get(list_overrides).post(create_override))
         .route("/sync/overrides/{id}", delete(revoke_override))
-        .route("/sync/transfers/{id}/retry", post(retry_transfer))
-        .route("/sync/transfers/{id}/cancel", post(cancel_transfer))
-        .route(
-            "/sync/operations/{id}/{idx}/readd",
-            post(readd_sync_operation),
-        )
-        .route("/conflicts", get(list_conflicts))
-        .route("/conflicts/page", get(conflicts_page))
-        .route("/conflicts/{id}/resolve", post(resolve_conflict))
+        .route("/sync/work/{id}/retry", post(retry_work))
+        .route("/sync/work/{id}/decision", post(decide_sync_work))
         .route("/audit", get(audit))
         .route("/events", get(events))
 }
@@ -121,7 +114,6 @@ pub(super) fn live_reads() -> Router<AppState> {
         .route("/sync", get(sync_status))
         .route("/sync/schedule", get(get_schedule))
         .route("/sync/overrides", get(list_overrides))
-        .route("/conflicts/page", get(conflicts_page))
 }
 
 fn actor(p: &Principal) -> String {
@@ -341,8 +333,8 @@ async fn overview(State(state): State<AppState>, Admin(_): Admin) -> AppResult<J
              ((status = 'recovery_required' AND NOT recovery_resolved) OR status IN ('failed','partial'))",
         )
         .await?,
-        transfers_queued: count("SELECT COUNT(*) FROM transfers WHERE status IN ('queued','running')").await?,
-        conflicts_open: count("SELECT COUNT(*) FROM conflicts WHERE status IN ('open','resolving')").await?,
+        transfers_queued: count("SELECT COUNT(*) FROM sync_work WHERE phase NOT IN ('complete','superseded')").await?,
+        conflicts_open: count("SELECT COUNT(*) FROM sync_work WHERE phase='decision'").await?,
         peers_online: count("SELECT COUNT(*) FROM peers WHERE status = 'online'").await?,
         peers_total: count("SELECT COUNT(*) FROM peers").await?,
         uncovered_libraries: count(
@@ -1331,7 +1323,7 @@ async fn recheck_operation(
     Admin(p): Admin,
     Path(id): Path<String>,
 ) -> AppResult<Response> {
-    crate::peers::transfer::recheck_publish_recovery(&state, &id).await?;
+    ops::exec::recover_bookkeeping(&state, &id).await?;
     db::audit(&state.db, &actor(&p), "operation.recheck", &id).await;
     Ok(no_content())
 }
@@ -1499,120 +1491,24 @@ async fn revoke_override(
     Ok(no_content())
 }
 
-async fn retry_transfer(
+async fn retry_work(
     State(state): State<AppState>,
     Admin(_): Admin,
     Path(id): Path<String>,
 ) -> AppResult<Response> {
-    peers::retry_transfer(&state, &id).await?;
+    peers::retry_work(&state, &id).await?;
     state.sync_wake.notify_waiters();
     Ok(no_content())
 }
 
-async fn cancel_transfer(
-    State(state): State<AppState>,
-    Admin(_): Admin,
-    Path(id): Path<String>,
-) -> AppResult<Response> {
-    peers::cancel_transfer(&state, &id).await?;
-    Ok(no_content())
-}
-
-async fn readd_sync_operation(
-    State(state): State<AppState>,
-    Admin(p): Admin,
-    Path((id, idx)): Path<(String, i64)>,
-) -> AppResult<Response> {
-    peers::readd_sync_operation(&state, &id, idx).await?;
-    db::audit(
-        &state.db,
-        &actor(&p),
-        "sync.operation.readd",
-        &format!("{id}:{idx}"),
-    )
-    .await;
-    Ok(no_content())
-}
-
-#[derive(Deserialize)]
-struct ConflictsQuery {
-    #[serde(default)]
-    include_resolved: bool,
-    #[serde(default)]
-    resolved_only: bool,
-    limit: Option<i64>,
-    offset: Option<i64>,
-    #[serde(default)]
-    share: String,
-    #[serde(default)]
-    folder: String,
-    #[serde(default)]
-    status: String,
-}
-
-async fn list_conflicts(
-    State(state): State<AppState>,
-    Admin(_): Admin,
-    Query(q): Query<ConflictsQuery>,
-) -> AppResult<Response> {
-    Ok(Json(peers::list_conflicts(&state, q.include_resolved).await?).into_response())
-}
-
-async fn conflicts_page(
-    State(state): State<AppState>,
-    Admin(_): Admin,
-    Query(q): Query<ConflictsQuery>,
-) -> AppResult<Response> {
-    if ![
-        "",
-        "needs_decision",
-        "waiting",
-        "queued",
-        "fixing",
-        "fixed",
-        "not_retryable",
-        "resolved",
-    ]
-    .contains(&q.status.as_str())
-    {
-        return Err(AppError::bad_request(
-            "invalid_conflict_status",
-            "unknown conflict status filter",
-        ));
-    }
-    let limit = q.limit.unwrap_or(50);
-    let offset = q.offset.unwrap_or(0);
-    if !(1..=5000).contains(&limit) || offset < 0 {
-        return Err(AppError::bad_request(
-            "invalid_page",
-            "limit must be 1-5000 and offset must be nonnegative",
-        ));
-    }
-    Ok(Json(
-        peers::page_conflicts(
-            &state,
-            limit,
-            offset,
-            &peers::ConflictFilterQuery {
-                include_resolved: q.include_resolved,
-                resolved_only: q.resolved_only,
-                share: q.share,
-                folder: q.folder,
-                status: q.status,
-            },
-        )
-        .await?,
-    )
-    .into_response())
-}
-
-async fn resolve_conflict(
+async fn decide_sync_work(
     State(state): State<AppState>,
     Admin(p): Admin,
     Path(id): Path<String>,
     Json(input): Json<ResolveConflictInput>,
 ) -> AppResult<Response> {
-    peers::resolve(&state, &actor(&p), &id, input.resolution).await?;
+    crate::peers::work::decide(&state, &id, input.resolution).await?;
+    db::audit(&state.db, &actor(&p), "sync.work.decision", &id).await;
     Ok(no_content())
 }
 

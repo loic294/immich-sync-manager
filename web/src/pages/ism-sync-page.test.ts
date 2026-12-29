@@ -4,6 +4,7 @@ import { ApiError } from '@/api/errors';
 import { events } from '@/api/events';
 import type { SyncActivity } from '@/api/generated/SyncActivity';
 import type { SyncProgress } from '@/api/generated/SyncProgress';
+import * as confirmation from '@/components/confirm';
 import { mount } from '@/test/helpers';
 import { mockLiveSnapshots } from '@/test/live';
 import '@/pages/ism-sync-page';
@@ -25,8 +26,7 @@ describe('ism-sync-page', () => {
       vi.spyOn(api, 'get').mockImplementation(async (path) => {
         if (path === '/api/admin/sync')
           return { allowed_now: true, override_active: null } as never;
-        if (path === '/api/admin/sync/page' || path === '/api/admin/recovery/page')
-          return { rows: [], total: 0 } as never;
+        if (path === '/api/admin/sync/page') return { rows: [], total: 0 } as never;
         if (path === '/api/admin/sync/schedule') return { timezone: 'UTC', windows: [] } as never;
         return [] as never;
       });
@@ -36,7 +36,9 @@ describe('ism-sync-page', () => {
           'true',
         ),
       );
-      expect(page.querySelector('ism-recovery-list')).not.toBeNull();
+      expect(page.querySelector('table')).not.toBeNull();
+      expect(page.querySelector('ism-recovery-list')).toBeNull();
+      expect(page.textContent).toContain('Waiting work retries automatically.');
     } finally {
       window.history.replaceState(null, '', original);
     }
@@ -80,7 +82,6 @@ describe('ism-sync-page', () => {
       queued_at: '2026-01-01T00:00:00Z',
       finished_at: null,
       operation_id: null,
-      readd_available: false,
     };
     let done = 25;
     const get = vi.spyOn(api, 'get').mockImplementation(async (path) => {
@@ -111,9 +112,7 @@ describe('ism-sync-page', () => {
       'Queued',
     );
     expect(page.querySelectorAll('th')).toHaveLength(5);
-    expect(page.querySelector('ism-sync-thumbnail img')?.getAttribute('src')).toContain(
-      'peer_id=p1',
-    );
+    expect(page.querySelector('ism-sync-thumbnail img')).toBeNull();
     expect(get).toHaveBeenCalledWith('/api/admin/sync/page', {
       query: { status: 'active', limit: 250, offset: 0 },
     });
@@ -149,9 +148,7 @@ describe('ism-sync-page', () => {
         query: { share: 'Photos', path: 'Trip/photo.jpg', peer_id: undefined },
       }),
     );
-    expect(page.querySelector('ism-sync-thumbnail img')?.getAttribute('src')).not.toContain(
-      'peer_id',
-    );
+    expect(page.querySelector('ism-sync-thumbnail img')).toBeNull();
     const buttons = [...page.querySelectorAll('ism-sync-detail button')].map(
       (button) => button.textContent,
     );
@@ -160,7 +157,7 @@ describe('ism-sync-page', () => {
     expect(page.textContent).not.toContain('Cannot verify the source folder');
   });
 
-  it('shows current-run file and byte totals, a byte-based progress bar, speed and ETA', async () => {
+  it('shows receiver totals and warns explicitly when outgoing progress is unavailable', async () => {
     const progress: SyncProgress = {
       files_total: 8,
       files_completed: 2,
@@ -182,10 +179,9 @@ describe('ism-sync-page', () => {
       return [] as never;
     });
     const page = await mount('ism-sync-page');
-    await vi.waitFor(() => expect(page.textContent).toContain('2 of 8 files transferred'));
+    await vi.waitFor(() => expect(page.textContent).toContain('2 of 8 items completed'));
     expect(page.textContent).toContain('4.0 MB of 10 MB');
-    expect(page.textContent).toContain('8.4 Mbps');
-    expect(page.textContent).toContain('last minute');
+    expect(page.textContent).toContain('Transfer speed is not measured');
     expect(page.textContent).toContain('6 sec remaining');
     expect(
       page.querySelector<HTMLProgressElement>('[aria-label="Total sync progress"]')?.value,
@@ -207,7 +203,7 @@ describe('ism-sync-page', () => {
     await page.reload();
     await page.updateComplete;
     expect(page.textContent).toContain('Finishing publication');
-    expect(page.textContent).toContain('7 of 8 files transferred');
+    expect(page.textContent).toContain('7 of 8 items completed');
     progress.publishing = 0;
     progress.files_completed = 8;
     warnings = ['Outgoing sync with Remote is not up to date.'];
@@ -224,9 +220,9 @@ describe('ism-sync-page', () => {
     expect(page.textContent).toContain('Complete');
   });
 
-  it('keeps failed peer operations visible until they are explicitly re-added', async () => {
+  it('retries waiting work through the fresh-sync worker without replaying old recovery', async () => {
     const failed: SyncActivity = {
-      id: 'operation:op-peer:0',
+      id: 'work-example',
       outgoing: false,
       peer_id: 'p1',
       share_name: 'Photos',
@@ -235,14 +231,13 @@ describe('ism-sync-page', () => {
       source: 'ISM: Remote',
       destination: 'ISM: Archive',
       destination_path: '/example/photos/Trip/new.jpg',
-      status: 'failed',
+      status: 'waiting',
       size: 0,
       bytes_done: 0,
       error: 'target already exists',
       queued_at: '2026-01-01T00:00:00Z',
       finished_at: '2026-01-01T00:01:00Z',
-      operation_id: 'op-peer',
-      readd_available: true,
+      operation_id: null,
     };
     vi.spyOn(api, 'get').mockImplementation(async (path) => {
       if (path === '/api/admin/sync') return { allowed_now: true, override_active: null } as never;
@@ -257,20 +252,15 @@ describe('ism-sync-page', () => {
     await vi.waitFor(() => expect(page.textContent).toContain('target already exists'));
     page.querySelector<HTMLButtonElement>('tbody button')?.click();
     await vi.waitFor(() =>
-      expect(page.querySelector('ism-sync-detail')?.textContent).toContain('Fix'),
+      expect(page.querySelector('ism-sync-detail')?.textContent).toContain('Retry waiting work'),
     );
     [...page.querySelectorAll<HTMLButtonElement>('ism-sync-detail button')]
-      .find((button) => button.textContent?.trim() === 'Fix')
+      .find((button) => button.textContent?.trim() === 'Retry waiting work')
       ?.click();
     await vi.waitFor(() =>
-      expect(post).toHaveBeenCalledWith('/api/admin/recovery', {
-        body: {
-          targets: [{ kind: 'operation', id: 'op-peer', peer_id: null }],
-          all: false,
-          resolution: null,
-        },
-      }),
+      expect(post).toHaveBeenCalledWith('/api/admin/sync/work/work-example/retry'),
     );
+    expect(page.querySelector('ism-sync-detail')?.textContent).not.toContain('Cancel transfer');
   });
 
   it('offers an explicit, initially closed replacement for a corrupt schedule', async () => {
@@ -309,5 +299,56 @@ describe('ism-sync-page', () => {
         },
       }),
     );
+  });
+
+  it('requires explicit confirmation before applying a fresh work decision', async () => {
+    const decision: SyncActivity = {
+      id: 'decision-example',
+      outgoing: false,
+      peer_id: 'p1',
+      share_name: 'Photos',
+      relative_path: 'Trip/photo.jpg',
+      location: { root_id: 'photos', path: 'Trip/photo.jpg' },
+      source: 'ISM: Remote',
+      destination: 'ISM: Archive',
+      destination_path: '/example/photos/Trip/photo.jpg',
+      status: 'decision',
+      size: 10,
+      bytes_done: 0,
+      error: 'Deletion overlaps a newer local edit.',
+      queued_at: '2026-01-01T00:00:00Z',
+      finished_at: null,
+      operation_id: null,
+    };
+    vi.spyOn(api, 'get').mockImplementation(async (path) => {
+      if (path === '/api/admin/sync/page') return { rows: [decision], total: 1 } as never;
+      if (path === '/api/admin/sync/files')
+        return { folder: '/example/photos/Trip', files: [] } as never;
+      throw new Error(`unexpected GET ${path}`);
+    });
+    const post = vi.spyOn(api, 'post').mockResolvedValue(undefined as never);
+    const confirm = vi.spyOn(confirmation, 'confirmAction').mockResolvedValue(false);
+    const detail = await mount('ism-sync-detail');
+    await detail.show(decision);
+    const choose = () =>
+      [...detail.querySelectorAll<HTMLButtonElement>('button')]
+        .find((button) => button.textContent?.trim() === 'Use peer version')
+        ?.click();
+    choose();
+    await vi.waitFor(() => expect(confirm).toHaveBeenCalledOnce());
+    expect(post).not.toHaveBeenCalled();
+    expect(confirm).toHaveBeenCalledWith(
+      expect.objectContaining({ danger: true, message: expect.stringContaining('ISM trash') }),
+    );
+    confirm.mockResolvedValue(true);
+    choose();
+    await vi.waitFor(() =>
+      expect(post).toHaveBeenCalledWith('/api/admin/sync/work/decision-example/decision', {
+        body: { resolution: 'keep_remote' },
+      }),
+    );
+    expect(post).toHaveBeenCalledOnce();
+    expect(detail.textContent).not.toContain('Retry waiting work');
+    expect(detail.textContent).not.toContain('Cancel transfer');
   });
 });

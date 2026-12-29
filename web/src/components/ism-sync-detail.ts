@@ -1,9 +1,11 @@
 import { html, nothing } from 'lit';
 import { createRef, ref } from 'lit/directives/ref.js';
 import { admin } from '@/api/admin';
+import type { ConflictResolution } from '@/api/generated/ConflictResolution';
 import type { SyncActivity } from '@/api/generated/SyncActivity';
 import type { SyncFileDetails } from '@/api/generated/SyncFileDetails';
 import { IsmPage } from '@/base/ism-page';
+import { confirmAction } from '@/components/confirm';
 import type { IsmOperationDetail } from '@/components/ism-operation-detail';
 import { formatBytes, formatDate, humanize, percent } from '@/util/format';
 import { statusBadge } from '@/util/status';
@@ -32,11 +34,7 @@ export class IsmSyncDetail extends IsmPage {
     this.dialog.value?.showModal();
     void this.reload();
     try {
-      const files = await admin.syncFiles(
-        transfer.share_name,
-        transfer.relative_path,
-        transfer.outgoing ? undefined : transfer.peer_id,
-      );
+      const files = await admin.syncFiles(transfer.share_name, transfer.relative_path);
       if (this.selectedId === transfer.id) this.files = files;
     } catch (error) {
       if (this.selectedId === transfer.id)
@@ -54,6 +52,24 @@ export class IsmSyncDetail extends IsmPage {
         'This transfer is no longer available. It may have been superseded by a newer version.',
       );
     this.transfer = transfer;
+  }
+  private async decide(resolution: ConflictResolution, label: string) {
+    const transfer = this.transfer;
+    if (transfer?.status !== 'decision') return;
+    if (
+      await confirmAction({
+        title: label,
+        message: `Apply this decision to ${transfer.share_name}/${transfer.relative_path}? The receiver revalidates the files before changing them. Peer changes may include a deletion; removed files go to ISM trash.`,
+        confirmLabel: label,
+        danger: resolution === 'keep_remote',
+      })
+    ) {
+      await this.act(
+        'decide',
+        () => admin.decideSyncWork(transfer.id, resolution),
+        'Decision recorded for verification.',
+      );
+    }
   }
   protected override render() {
     const t = this.transfer;
@@ -76,14 +92,16 @@ export class IsmSyncDetail extends IsmPage {
             <span class="text-sm">${formatBytes(t.bytes_done)} / ${formatBytes(t.size)}</span></div>
           <progress class="progress progress-primary w-full" aria-label="Transfer progress" value=${percent(t.bytes_done, t.size)} max="100"></progress>
           <dl class="my-4 grid grid-cols-1 gap-2 text-sm sm:grid-cols-[auto_1fr]">
-            <dt class="font-medium">Source folder</dt><dd class="break-all">${this.files?.folder ?? `Share ${t.share_name}/${t.relative_path.split('/').slice(0, -1).join('/')}`}</dd>
+            <dt class="font-medium">Shared folder</dt><dd class="break-all">${`Share ${t.share_name}/${t.relative_path.split('/').slice(0, -1).join('/')}`}</dd>
             <dt class="font-medium">Destination folder</dt><dd class="break-all">${t.destination_path.split('/').slice(0, -1).join('/')}</dd>
             <dt class="font-medium">Destination file</dt><dd class="break-all">${t.destination_path}</dd>
             <dt class="font-medium">Queued</dt><dd>${formatDate(t.queued_at)}</dd>
             <dt class="font-medium">Finished</dt><dd>${formatDate(t.finished_at)}</dd>
           </dl>
           ${t.error ? html`<details class="my-3 text-xs"><summary class="cursor-pointer">Technical details</summary><p class="mt-1 break-all">${t.error}</p></details>` : nothing}
-          <h3 class="font-semibold">File & related sidecars</h3>
+          <h3 class="font-semibold">Current local file & related sidecars</h3>
+          ${this.files ? html`<p class="break-all text-xs">${this.files.folder}</p>` : nothing}
+          <p class="text-xs text-base-content/70">This is the current destination, not a remote version preview. It may differ from queued incoming content.</p>
           ${this.fileError ? html`<details class="my-2 text-xs text-base-content/70"><summary class="cursor-pointer">Preview unavailable</summary><p class="mt-1 break-all">${this.fileError}</p></details>` : nothing}
           ${
             this.files
@@ -99,32 +117,23 @@ export class IsmSyncDetail extends IsmPage {
           <div class="modal-action flex-wrap">
             ${!t.outgoing && t.operation_id ? html`<button class="btn btn-sm" @click=${() => this.operation.value?.show(t.operation_id ?? '')}>View operation</button>` : nothing}
             ${
-              (t.recovery?.can_fix ?? t.status === 'failed')
+              !t.outgoing && t.status === 'waiting'
                 ? html`<button class="btn btn-primary btn-sm" ?disabled=${!!this.busy}
               @click=${() => {
                 void this.act(
-                  'fix',
-                  () =>
-                    admin.fixIssues({
-                      targets: [
-                        {
-                          kind: t.operation_id ? 'operation' : 'transfer',
-                          id: t.operation_id ?? t.id,
-                          peer_id: t.outgoing ? t.peer_id : null,
-                        },
-                      ],
-                      all: false,
-                      resolution: null,
-                    }),
-                  'Recovery queued on the receiving instance.',
+                  'retry',
+                  () => admin.retrySyncWork(t.id),
+                  'Retry requested; work is revalidated before execution.',
                 );
-              }}>${this.spin('fix')}Fix</button>`
+              }}>${this.spin('retry')}Retry waiting work</button>`
                 : nothing
             }
             ${
-              !t.outgoing && !t.operation_id && ['queued', 'running'].includes(t.status)
-                ? html`<button class="btn btn-sm" ?disabled=${!!this.busy}
-              @click=${() => this.act('cancel', () => admin.cancelTransfer(t.id), 'Transfer cancelled.')}>${this.spin('cancel')}Cancel transfer</button>`
+              !t.outgoing && t.status === 'decision'
+                ? html`<div class="w-full text-sm">Choose explicitly for this item. Ambiguous changes remain blocked if the receiver cannot safely apply your choice.</div>
+                <button class="btn btn-sm" ?disabled=${!!this.busy} @click=${() => this.decide('keep_local', 'Keep local version')}>Keep local version</button>
+                <button class="btn btn-sm" ?disabled=${!!this.busy} @click=${() => this.decide('keep_remote', 'Use peer version')}>Use peer version</button>
+                <button class="btn btn-sm" ?disabled=${!!this.busy} @click=${() => this.decide('keep_both', 'Preserve both versions')}>Preserve both versions</button>`
                 : nothing
             }
           </div>

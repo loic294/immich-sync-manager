@@ -93,7 +93,7 @@ describe('operations activity', () => {
     expect(get).toHaveBeenCalledTimes(calls);
   });
 
-  it('shows live subtasks and queues recovery instead of manual acknowledgment', async () => {
+  it('shows live subtasks and rechecks generic recovery without sync forwarding', async () => {
     let handled = false;
     vi.spyOn(api, 'get').mockImplementation(async (path) => {
       if (path === '/api/admin/operations/background') return BACKGROUND as never;
@@ -131,22 +131,16 @@ describe('operations activity', () => {
     page.querySelector<HTMLButtonElement>('ism-operation-table button')?.click();
     await vi.waitFor(() => expect(page.textContent).toContain('Move original.jpg'));
     expect(page.querySelector('dialog[open]')).not.toBeNull();
-    [...page.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Fix')?.click();
-    await vi.waitFor(() =>
-      expect(post).toHaveBeenCalledWith('/api/admin/recovery', {
-        body: {
-          targets: [{ kind: 'operation', id: 'op1', peer_id: null }],
-          all: false,
-          resolution: null,
-        },
-      }),
-    );
+    [...page.querySelectorAll('button')]
+      .find((b) => b.textContent?.trim() === 'Recheck operation')
+      ?.click();
+    await vi.waitFor(() => expect(post).toHaveBeenCalledWith('/api/admin/operations/op1/recheck'));
     expect(post).not.toHaveBeenCalledWith('/api/admin/operations/op1/handled');
     expect(post).not.toHaveBeenCalledWith('/api/admin/operations/op1/resolve');
     await vi.waitFor(() => expect(page.textContent).toContain('Handled'));
   });
 
-  it('uses the shared recovery workflow for interrupted publication', async () => {
+  it('resolves interrupted publication through generic verified recovery', async () => {
     vi.spyOn(api, 'get').mockImplementation(async (path) => {
       if (path === '/api/admin/operations/background') return BACKGROUND as never;
       if (path === '/api/admin/operations/op1/detail')
@@ -184,17 +178,9 @@ describe('operations activity', () => {
     page.querySelector<HTMLButtonElement>('ism-operation-table button')?.click();
     await vi.waitFor(() => expect(page.textContent).toContain('Record changes'));
     [...page.querySelectorAll('button')]
-      .find((button) => button.textContent?.trim() === 'Fix')
+      .find((button) => button.textContent?.trim() === 'Resolve recovery')
       ?.click();
-    await vi.waitFor(() =>
-      expect(post).toHaveBeenCalledWith('/api/admin/recovery', {
-        body: {
-          targets: [{ kind: 'operation', id: 'op1', peer_id: null }],
-          all: false,
-          resolution: null,
-        },
-      }),
-    );
+    await vi.waitFor(() => expect(post).toHaveBeenCalledWith('/api/admin/operations/op1/resolve'));
   });
 
   it('queues a failed pending upload without promising it has been fixed', async () => {
@@ -225,18 +211,12 @@ describe('operations activity', () => {
     const page = await mount('ism-operations-page');
     await vi.waitFor(() => expect(page.textContent).toContain('OPM: editor'));
     page.querySelector<HTMLButtonElement>('ism-operation-table button')?.click();
-    await vi.waitFor(() => expect(page.textContent).toContain('Fix'));
+    await vi.waitFor(() => expect(page.textContent).toContain('Retry publication'));
     [...page.querySelectorAll('button')]
-      .find((button) => button.textContent?.trim() === 'Fix')
+      .find((button) => button.textContent?.trim() === 'Retry publication')
       ?.click();
     await vi.waitFor(() =>
-      expect(post).toHaveBeenCalledWith('/api/admin/recovery', {
-        body: {
-          targets: [{ kind: 'operation', id: 'op1', peer_id: null }],
-          all: false,
-          resolution: null,
-        },
-      }),
+      expect(post).toHaveBeenCalledWith('/api/admin/operations/op1/retry-publication'),
     );
   });
 });

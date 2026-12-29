@@ -65,183 +65,6 @@ async fn mapping_watch_rules_and_manual_sync_require_admin_mutation_auth() {
 }
 
 #[tokio::test]
-async fn conflict_versions_batch_http_bounds_and_per_target_errors() {
-    let h = harness().await;
-    let auth = [("cookie", h.cookie.as_str()), ("x-ism-request", "1")];
-    let target = json!({"kind":"conflict","id":"missing","peer_id":null});
-    let path = "/api/admin/recovery/versions/batch";
-    let input = json!({"targets":[target],"all":false,"resolution":null});
-    let reply = send(&h.app, json_req("POST", path, &auth, &input)).await;
-    assert_eq!(reply.status, StatusCode::OK, "{}", reply.json());
-    assert_eq!(reply.json()["items"][0]["target"], target);
-    assert_eq!(reply.json()["items"][0]["state"], "unavailable");
-    assert_eq!(reply.json()["items"][0]["code"], "not_found");
-    for bad in [
-        json!({"targets":[],"all":false,"resolution":null}),
-        json!({"targets":[target],"all":true,"resolution":null}),
-        json!({"targets":[target,target],"all":false,"resolution":null}),
-        json!({"targets":[{"kind":"operation","id":"missing","peer_id":null}],"all":false,"resolution":null}),
-        json!({"targets":[target],"all":false,"resolution":"keep_both"}),
-        json!({"targets": (0..51).map(|i| json!({"kind":"conflict","id":format!("example-{i}"),"peer_id":null})).collect::<Vec<_>>(),
-            "all":false,"resolution":null}),
-    ] {
-        let reply = send(&h.app, json_req("POST", path, &auth, &bad)).await;
-        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.json());
-        assert_eq!(reply.json()["error"]["code"], "invalid_version_batch");
-    }
-}
-
-#[tokio::test]
-async fn conflict_http_filters_preserve_include_resolved_and_support_resolved_only() {
-    let h = harness().await;
-    h.map_root().await;
-    sqlx::query(
-        "INSERT INTO shares(id,name,root_id,path,peer_ids_json,enabled)
-         VALUES ('share','Archive','photos','','[]',TRUE)",
-    )
-    .execute(&h.state.db)
-    .await
-    .unwrap();
-    let side = json!({
-        "instance": "Example", "sha256": null, "size": null,
-        "modified_at": null, "deleted": false,
-    })
-    .to_string();
-    for (id, path, status) in [
-        ("open", "Trips/open.jpg", "open"),
-        ("resolved", "Archive/resolved.jpg", "resolved"),
-    ] {
-        sqlx::query(
-            "INSERT INTO conflicts(id,share_id,rel_path,kind,detail,local_json,remote_json,
-             remote_vv_json,peer_id,status,created_at)
-             VALUES ($1,'share',$2,'changed_on_both','synthetic conflict',$3,$4,'{}','former-peer',$5,$6)",
-        )
-        .bind(id)
-        .bind(path)
-        .bind(&side)
-        .bind(&side)
-        .bind(status)
-        .bind(crate::db::now())
-        .execute(&h.state.db)
-        .await
-        .unwrap();
-    }
-    let auth = [("cookie", h.cookie.as_str())];
-    for (query, expected, folders) in [
-        ("", vec!["open"], vec!["Trips"]),
-        ("?include_resolved=false", vec!["open"], vec!["Trips"]),
-        (
-            "?include_resolved=true",
-            vec!["open", "resolved"],
-            vec!["Archive", "Trips"],
-        ),
-        ("?resolved_only=true", vec!["resolved"], vec!["Archive"]),
-        (
-            "?include_resolved=true&resolved_only=true",
-            vec!["resolved"],
-            vec!["Archive"],
-        ),
-    ] {
-        let reply = send(
-            &h.app,
-            get(&format!("/api/admin/conflicts/page{query}"), &auth),
-        )
-        .await;
-        assert_eq!(reply.status, StatusCode::OK, "{query}: {}", reply.json());
-        let page = reply.json();
-        let mut statuses = page["rows"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|row| row["conflict"]["status"].as_str().unwrap())
-            .collect::<Vec<_>>();
-        statuses.sort_unstable();
-        assert_eq!(statuses, expected, "{query}");
-        assert_eq!(page["total"], expected.len(), "{query}");
-        assert_eq!(page["filters"][0]["folders"], json!(folders), "{query}");
-    }
-    let list = send(
-        &h.app,
-        get("/api/admin/conflicts?include_resolved=true", &auth),
-    )
-    .await;
-    assert_eq!(list.status, StatusCode::OK);
-    assert_eq!(list.json().as_array().unwrap().len(), 2);
-    let last = send(
-        &h.app,
-        get(
-            "/api/admin/conflicts/page?include_resolved=true&limit=1&offset=1",
-            &auth,
-        ),
-    )
-    .await;
-    assert_eq!(last.status, StatusCode::OK);
-    assert_eq!(last.json()["total"], 2);
-    assert_eq!(last.json()["rows"][0]["conflict"]["status"], "open");
-    for state in [
-        "needs_decision",
-        "waiting",
-        "queued",
-        "fixing",
-        "fixed",
-        "not_retryable",
-    ] {
-        sqlx::query(
-            "INSERT INTO sync_recovery(id,kind,target_id,state,created_at,updated_at)
-             VALUES ('status','conflict','open',$1,$2,$3)
-             ON CONFLICT(kind,target_id) DO UPDATE SET state=excluded.state",
-        )
-        .bind(state)
-        .bind(crate::db::now())
-        .bind(crate::db::now())
-        .execute(&h.state.db)
-        .await
-        .unwrap();
-        let reply = send(
-            &h.app,
-            get(
-                &format!("/api/admin/conflicts/page?status={state}&limit=1"),
-                &auth,
-            ),
-        )
-        .await;
-        assert_eq!(reply.status, StatusCode::OK, "{}", reply.json());
-        assert_eq!(reply.json()["total"], 1, "{state}");
-        assert_eq!(
-            reply.json()["rows"][0]["conflict"]["recovery"]["state"],
-            state
-        );
-        let empty = send(
-            &h.app,
-            get(
-                &format!("/api/admin/conflicts/page?status={state}&folder=Archive"),
-                &auth,
-            ),
-        )
-        .await;
-        assert_eq!(empty.json()["total"], 0);
-        let resolved = send(
-            &h.app,
-            get(
-                &format!("/api/admin/conflicts/page?resolved_only=true&status={state}"),
-                &auth,
-            ),
-        )
-        .await;
-        assert_eq!(resolved.json()["total"], 0);
-    }
-    assert_eq!(
-        send(
-            &h.app,
-            get("/api/admin/conflicts/page?status=unknown", &auth)
-        )
-        .await
-        .status,
-        StatusCode::BAD_REQUEST
-    );
-}
-
-#[tokio::test]
 async fn watch_snapshot_ranges_keep_exact_paths_without_adjacent_prefixes_or_duplicates() {
     let h = harness().await;
     sqlx::query(
@@ -353,7 +176,11 @@ async fn share_scan_failure_is_visible_in_attention_and_background_http() {
     .unwrap();
     let share = crate::peers::shares(&h.state).await.unwrap().remove(0);
     std::fs::remove_dir(h.root.join("2024")).unwrap();
-    assert!(crate::peers::scan_share(&h.state, &share).await.is_err());
+    assert!(
+        crate::peers::inventory::scan_share(&h.state, &share)
+            .await
+            .is_err()
+    );
     let auth = [("cookie", h.cookie.as_str())];
     let response = send(&h.app, get("/api/admin/attention", &auth)).await;
     assert_eq!(response.status, StatusCode::OK);
@@ -371,8 +198,7 @@ async fn share_scan_failure_is_visible_in_attention_and_background_http() {
     assert_eq!(item["href"], "/peers");
     assert!(!item["message"].as_str().unwrap().contains("permission"));
     let message = item["message"].as_str().unwrap();
-    assert!(message.contains("Waiting for a full shared-file scan"));
-    assert!(message.contains("ongoing file operations"));
+    assert!(message.contains("shared folder is unavailable"));
     assert!(!item.to_string().contains(&*h.root.to_string_lossy()));
     let background = send(&h.app, get("/api/admin/operations/background", &auth)).await;
     assert_eq!(background.status, StatusCode::OK);
@@ -380,7 +206,7 @@ async fn share_scan_failure_is_visible_in_attention_and_background_http() {
     let rows = rows["current"].as_array().unwrap();
     assert!(
         rows.iter()
-            .any(|item| item["task_key"] == format!("share:{}", share.id))
+            .any(|item| item["task_key"] == format!("share-scan:{}", share.id))
     );
     let evidence = rows
         .iter()
@@ -400,7 +226,9 @@ async fn share_scan_failure_is_visible_in_attention_and_background_http() {
             .any(|item| item["code"] == "share_scan_failed"),
         "restored access alone is not a complete successful share scan"
     );
-    crate::peers::scan_share(&h.state, &share).await.unwrap();
+    crate::peers::inventory::scan_share(&h.state, &share)
+        .await
+        .unwrap();
     let recovered = send(&h.app, get("/api/admin/attention", &auth))
         .await
         .json();
@@ -410,244 +238,6 @@ async fn share_scan_failure_is_visible_in_attention_and_background_http() {
             .unwrap()
             .iter()
             .any(|item| item["code"] == "share_scan_failed")
-    );
-}
-
-#[tokio::test]
-async fn chosen_conflict_is_waiting_instead_of_requesting_another_decision() {
-    let h = harness().await;
-    sqlx::query(
-        "INSERT INTO shares(id,name,root_id,path,peer_ids_json,enabled)
-         VALUES ('share','Archive','photos','','[]',TRUE)",
-    )
-    .execute(&h.state.db)
-    .await
-    .unwrap();
-    sqlx::query(
-        "INSERT INTO conflicts(id,share_id,rel_path,kind,detail,local_json,remote_json,
-                               remote_vv_json,peer_id,status,created_at)
-         VALUES ('chosen','share','photo.jpg','edit','synthetic','{}','{}','{}','peer','open',$1)",
-    )
-    .bind(crate::db::now())
-    .execute(&h.state.db)
-    .await
-    .unwrap();
-    sqlx::query(
-        "INSERT INTO sync_recovery(id,kind,target_id,state,resolution,created_at,updated_at)
-         VALUES ('conflict:chosen','conflict','chosen','queued','\"keep_remote\"',$1,$1)",
-    )
-    .bind(crate::db::now())
-    .execute(&h.state.db)
-    .await
-    .unwrap();
-    let auth = [("cookie", h.cookie.as_str())];
-    let attention = send(&h.app, get("/api/admin/attention", &auth))
-        .await
-        .json();
-    assert!(
-        attention["items"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|item| { item["code"] != "recovery_decision" || item["attention"] == "none" }),
-        "{attention}"
-    );
-    let background = send(&h.app, get("/api/admin/operations/background", &auth))
-        .await
-        .json();
-    let current = background["current"].as_array().unwrap();
-    assert!(
-        current
-            .iter()
-            .all(|row| row["title"] != "Resolve conflicts: Archive")
-    );
-    assert!(
-        current.iter().any(|row| {
-            row["task_key"] == "conflict-decisions:share:peer:waiting" && row["status"] == "waiting"
-        }),
-        "{background}"
-    );
-
-    // A worker can invalidate an old choice when evidence changes.
-    sqlx::query("UPDATE sync_recovery SET state='needs_decision' WHERE target_id='chosen'")
-        .execute(&h.state.db)
-        .await
-        .unwrap();
-    let attention = send(&h.app, get("/api/admin/attention", &auth))
-        .await
-        .json();
-    assert!(
-        attention["items"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|item| { item["code"] == "recovery_decision" && item["count"] == 1 })
-    );
-
-    for id in ["chosen", "another"] {
-        if id == "another" {
-            sqlx::query(
-                "INSERT INTO conflicts(id,share_id,rel_path,kind,detail,local_json,remote_json,
-                                       remote_vv_json,peer_id,status,created_at)
-                 SELECT 'another',share_id,'another.jpg',kind,detail,local_json,remote_json,
-                        remote_vv_json,peer_id,status,created_at FROM conflicts WHERE id='chosen'",
-            )
-            .execute(&h.state.db)
-            .await
-            .unwrap();
-        }
-        let run = crate::activity::Task::start(
-            &h.state,
-            format!("recovery:conflict:{id}"),
-            "Recovery execution",
-            &format!("conflict: {id}"),
-            Some("/sync"),
-        )
-        .await
-        .unwrap();
-        run.finish(&Err::<(), _>(crate::error::AppError::conflict(
-            "revision_changed",
-            "versions changed before the repair started",
-        )))
-        .await
-        .unwrap();
-    }
-    let background = send(&h.app, get("/api/admin/operations/background", &auth))
-        .await
-        .json();
-    let current = background["current"].as_array().unwrap();
-    assert!(
-        current.iter().all(|row| {
-            !row["task_key"]
-                .as_str()
-                .unwrap()
-                .starts_with("recovery:conflict:")
-        }),
-        "{background}"
-    );
-    let group = current
-        .iter()
-        .find(|row| row["task_key"] == "conflict-decisions:share:peer")
-        .unwrap();
-    assert_eq!(group["status"], "blocked");
-    assert_eq!(group["count"], 2);
-    assert_eq!(group["examples"].as_array().unwrap().len(), 2);
-
-    sqlx::query("UPDATE sync_recovery SET state='not_retryable',detail='No verified copy remains' WHERE target_id='chosen'")
-        .execute(&h.state.db).await.unwrap();
-    sqlx::query("UPDATE conflicts SET status='resolving' WHERE id='chosen'")
-        .execute(&h.state.db)
-        .await
-        .unwrap();
-    let background = send(&h.app, get("/api/admin/operations/background", &auth))
-        .await
-        .json();
-    assert!(
-        background["current"].as_array().unwrap().iter().any(|row| {
-            row["task_key"] == "recovery:conflict:not_retryable" && row["status"] == "blocked"
-        }),
-        "{background}"
-    );
-}
-
-#[tokio::test]
-async fn peer_dependency_waits_are_not_failed_operations_and_keep_shared_operation_links() {
-    let h = harness().await;
-    h.map_root().await;
-    sqlx::query(
-        "INSERT INTO peers(id,name,url,secret_enc,status,created_at)
-         VALUES ('peer','Peer example','https://peer.example','unused','online',$1)",
-    )
-    .bind(crate::db::now())
-    .execute(&h.state.db)
-    .await
-    .unwrap();
-    sqlx::query(
-        "INSERT INTO shares(id,name,root_id,path,peer_ids_json,enabled)
-         VALUES ('share','Archive','photos','','[\"peer\"]',TRUE)",
-    )
-    .execute(&h.state.db)
-    .await
-    .unwrap();
-    sqlx::query(
-        "INSERT INTO operations(id,idempotency_key,principal,source,request_json,status,created_at)
-         VALUES ('blocking','blocking','admin','admin',$1,'queued',$2)",
-    )
-    .bind(json!({"actions":[{"source":{"root_id":"photos","path":"folder"}}]}).to_string())
-    .bind(crate::db::now())
-    .execute(&h.state.db)
-    .await
-    .unwrap();
-    for (seq, path, error) in [
-        (
-            1_i64,
-            "conflict.jpg",
-            "peer effect waits for conflict resolution",
-        ),
-        (
-            2,
-            "folder/a.jpg",
-            "peer footprint waits for unresolved managed operations",
-        ),
-        (
-            3,
-            "folder/b.jpg",
-            "peer footprint waits for unresolved managed operations",
-        ),
-    ] {
-        let event = json!({
-            "seq": seq, "origin": "remote", "origin_seq": seq, "share": "Archive",
-            "kind": "file_deleted", "data": {"path": path, "vv": {}}
-        });
-        sqlx::query(
-            "INSERT INTO peer_inbox(peer_id,seq,origin,origin_seq,share_name,event_json,error)
-             VALUES ('peer',$1,'remote',$1,'Archive',$2,$3)",
-        )
-        .bind(seq)
-        .bind(event.to_string())
-        .bind(error)
-        .execute(&h.state.db)
-        .await
-        .unwrap();
-    }
-    let auth = [("cookie", h.cookie.as_str())];
-    let background = send(&h.app, get("/api/admin/operations/background", &auth))
-        .await
-        .json();
-    let rows: Vec<_> = background["current"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|row| row["title"] == "Peer event application")
-        .collect();
-    assert_eq!(rows.len(), 2, "{background}");
-    assert!(rows.iter().all(|row| row["status"] == "waiting"));
-    let operation = rows
-        .iter()
-        .find(|row| row["operation_id"] == "blocking")
-        .unwrap();
-    assert_eq!(operation["count"], 2);
-    assert_eq!(operation["page"], "/operations");
-    assert!(
-        operation["phase"]
-            .as_str()
-            .unwrap()
-            .contains("overlapping file operation")
-    );
-    let conflict = rows.iter().find(|row| row["page"] == "/conflicts").unwrap();
-    assert_eq!(
-        conflict["phase"],
-        "Waiting for conflict resolutions to finish"
-    );
-    let attention = send(&h.app, get("/api/admin/attention", &auth))
-        .await
-        .json();
-    assert!(
-        attention["items"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|item| item["code"] != "peer_inbox_failed")
     );
 }
 
@@ -700,12 +290,27 @@ async fn attention_covers_standalone_local_conditions_and_clears_resolved_source
     .execute(&h.state.db)
     .await
     .unwrap();
+    sqlx::query(
+        "INSERT INTO sync_scans(share_id,generation,ready,updated_at) VALUES('share',1,TRUE,$1)",
+    )
+    .bind(crate::db::now())
+    .execute(&h.state.db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO peers(id,name,url,secret_enc,status,created_at)
+        VALUES('former-peer','Example source','https://source.example','unused','online',$1)",
+    )
+    .bind(crate::db::now())
+    .execute(&h.state.db)
+    .await
+    .unwrap();
     let mut tx = h.state.db.begin().await.unwrap();
     for i in 0..1_000 {
         sqlx::query(
-            "INSERT INTO conflicts(id,share_id,rel_path,kind,detail,local_json,remote_json,
-                                   remote_vv_json,peer_id,status,created_at)
-             VALUES ($1,'share',$2,'edit','synthetic conflict','{}','{}','{}','former-peer','open',$3)",
+            "INSERT INTO sync_work(id,share_id,rel_path,source_path,desired_json,mapping_json,kind,phase,
+                peer_id,next_attempt_at,created_at,updated_at)
+             VALUES ($1,'share',$2,$2,'{}','{}','decision','decision','former-peer',$3,$3,$3)",
         ).bind(format!("decision-{i}")).bind(format!("photo-{i}.jpg"))
             .bind(crate::db::now()).execute(&mut *tx).await.unwrap();
     }
@@ -717,7 +322,7 @@ async fn attention_covers_standalone_local_conditions_and_clears_resolved_source
     assert_eq!(reply.status, StatusCode::OK, "{}", reply.json());
     assert!(reply.body.len() < 20_000);
     let snapshot = reply.json();
-    assert_eq!(snapshot["completeness"], "complete");
+    assert_eq!(snapshot["completeness"], "partial");
     let items = snapshot["items"].as_array().unwrap();
     for (id, code, href) in [
         ("maintenance:server", "maintenance_blocked", "/servers"),
@@ -726,9 +331,9 @@ async fn attention_covers_standalone_local_conditions_and_clears_resolved_source
         ("watch:photos", "watcher_paused", "/mappings"),
         ("library:library", "library_scan_failed", "/mappings"),
         (
-            "conflict-decisions:share:former-peer",
+            "sync-work:former-peer:share:decision:decision:false",
             "recovery_decision",
-            "/conflicts",
+            "/sync",
         ),
     ] {
         let item = items.iter().find(|item| item["id"] == id).unwrap();
@@ -789,7 +394,7 @@ async fn attention_covers_standalone_local_conditions_and_clears_resolved_source
     for key in [
         "mapping:photos",
         "compatibility:server",
-        "conflict-decisions:share:former-peer",
+        "sync-work:former-peer:share:decision:decision:false",
     ] {
         assert!(
             background["current"]
@@ -829,8 +434,7 @@ async fn attention_covers_standalone_local_conditions_and_clears_resolved_source
         .execute(&h.state.db)
         .await
         .unwrap();
-    // A chosen decision in progress must not ask for another decision.
-    sqlx::query("UPDATE conflicts SET status='resolving'")
+    sqlx::query("UPDATE sync_work SET phase='superseded'")
         .execute(&h.state.db)
         .await
         .unwrap();
@@ -846,7 +450,7 @@ async fn attention_covers_standalone_local_conditions_and_clears_resolved_source
             .all(|item| item["attention"] == "none"),
         "{cleared}"
     );
-    assert_eq!(cleared["completeness"], "complete");
+    assert_eq!(cleared["completeness"], "partial");
 
     sqlx::query(
         "INSERT INTO peers(id,name,url,secret_enc,status,created_at)
@@ -1118,134 +722,6 @@ async fn attention_keeps_timed_out_mapping_checks_unknown_and_bounded() {
 }
 
 #[tokio::test]
-async fn attention_rechecks_override_expiry_allowed_hours_and_retry_eligibility() {
-    let h = harness().await;
-    h.map_root().await;
-    sqlx::query(
-        "INSERT INTO peers(id,name,url,secret_enc,status,created_at)
-         VALUES ('peer','Example','https://peer.example','unused','online',$1)",
-    )
-    .bind(crate::db::now())
-    .execute(&h.state.db)
-    .await
-    .unwrap();
-    sqlx::query(
-        "INSERT INTO shares(id,name,root_id,path,peer_ids_json,enabled)
-         VALUES ('share','Archive','photos','','[]',TRUE)",
-    )
-    .execute(&h.state.db)
-    .await
-    .unwrap();
-    sqlx::query(
-        "INSERT INTO transfers(id,peer_id,share_id,rel_path,sha256,size,vv_json,status,queued_at,updated_at)
-         VALUES ('transfer','peer','share','photo.jpg','synthetic',1,'{}','queued',$1,$2)",
-    ).bind(crate::db::now()).bind(crate::db::now()).execute(&h.state.db).await.unwrap();
-    crate::db::set_setting(
-        &h.state.db,
-        "sync_schedule",
-        &json!({"timezone":"UTC","windows":[{"days":[],"start":"00:00","end":"00:00"}]})
-            .to_string(),
-    )
-    .await
-    .unwrap();
-    let until = crate::db::ts(chrono::Utc::now() + chrono::Duration::minutes(5));
-    sqlx::query(
-        "INSERT INTO overrides(id,share_id,peer_id,until,reason,created_at)
-         VALUES ('override','share','peer',$1,'synthetic',$2)",
-    )
-    .bind(&until)
-    .bind(crate::db::now())
-    .execute(&h.state.db)
-    .await
-    .unwrap();
-    let auth = [("cookie", h.cookie.as_str())];
-    let allowed = send(&h.app, get("/api/admin/attention", &auth))
-        .await
-        .json();
-    let item = allowed["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|item| item["code"] == "transfer_evidence_unavailable")
-        .unwrap();
-    assert_eq!(item["recheck_at"], until);
-    assert!(
-        !allowed["items"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|item| item["code"] == "transfer_scheduled")
-    );
-    sqlx::query("UPDATE overrides SET revoked_at=$1")
-        .bind(crate::db::now())
-        .execute(&h.state.db)
-        .await
-        .unwrap();
-    let closed = send(&h.app, get("/api/admin/attention", &auth))
-        .await
-        .json();
-    let item = closed["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|item| item["code"] == "transfer_scheduled")
-        .unwrap();
-    assert!(item["next_at"].is_null());
-    assert_eq!(item["blocks_work"], true);
-
-    let now = chrono::Utc::now();
-    let start = (now - chrono::Duration::hours(1))
-        .format("%H:%M")
-        .to_string();
-    let end = (now + chrono::Duration::hours(1))
-        .format("%H:%M")
-        .to_string();
-    crate::db::set_setting(
-        &h.state.db,
-        "sync_schedule",
-        &json!({"timezone":"UTC","windows":[{"days":[0,1,2,3,4,5,6],"start":start,"end":end}]})
-            .to_string(),
-    )
-    .await
-    .unwrap();
-    let allowed = send(&h.app, get("/api/admin/attention", &auth))
-        .await
-        .json();
-    let item = allowed["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|item| item["code"] == "transfer_evidence_unavailable")
-        .unwrap();
-    let transition = crate::db::parse_ts(item["recheck_at"].as_str().unwrap()).unwrap();
-    assert!(transition > now && transition <= now + chrono::Duration::hours(1));
-    assert_eq!(transition.format("%H:%M").to_string(), end);
-    sqlx::query("UPDATE transfers SET attempts=1,updated_at=$1")
-        .bind(crate::db::now())
-        .execute(&h.state.db)
-        .await
-        .unwrap();
-    let retry = send(&h.app, get("/api/admin/attention", &auth))
-        .await
-        .json();
-    let item = retry["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|item| item["code"] == "transfer_backoff")
-        .unwrap();
-    assert!(item["next_at"].is_string());
-    assert_eq!(item["recheck_at"], item["next_at"]);
-    assert_eq!(retry["completeness"], "partial");
-    assert!(retry["warnings"].as_array().unwrap().iter().any(|warning| {
-        warning
-            .as_str()
-            .unwrap()
-            .contains("Shared-folder attention")
-    }));
-}
-
-#[tokio::test]
 async fn attention_requires_admin_and_distinguishes_recovery_from_historical_failure() {
     let h = harness().await;
     let uri = "/api/admin/attention";
@@ -1323,884 +799,6 @@ async fn attention_requires_admin_and_distinguishes_recovery_from_historical_fai
     );
 }
 
-#[tokio::test]
-async fn attention_reports_queue_scope_and_invalid_schedule_without_guessing_stalls() {
-    let h = harness().await;
-    h.map_root().await;
-    for (id, status) in [
-        ("ordinary-peer", "online"),
-        ("override-peer", "online"),
-        ("offline-peer", "offline"),
-        ("unknown-peer", "unknown"),
-    ] {
-        sqlx::query(
-            "INSERT INTO peers(id,name,url,instance_id,secret_enc,status,created_at)
-             VALUES ($1,$2,$3,$4,'unused',$5,$6)",
-        )
-        .bind(id)
-        .bind(id)
-        .bind(format!("https://{id}.example"))
-        .bind(format!("instance-{id}"))
-        .bind(status)
-        .bind(crate::db::now())
-        .execute(&h.state.db)
-        .await
-        .unwrap();
-    }
-    sqlx::query(
-        "INSERT INTO shares(id,name,root_id,path,peer_ids_json,enabled)
-         VALUES ('share','Archive','photos','','[]',TRUE)",
-    )
-    .execute(&h.state.db)
-    .await
-    .unwrap();
-    let mut tx = h.state.db.begin().await.unwrap();
-    for (peer, count) in [
-        ("ordinary-peer", 15),
-        ("override-peer", 4),
-        ("offline-peer", 3),
-        ("unknown-peer", 2),
-    ] {
-        for i in 0..count {
-            sqlx::query(
-                "INSERT INTO transfers(id,peer_id,share_id,rel_path,sha256,size,vv_json,status,queued_at,updated_at)
-                 VALUES ($1,$2,'share',$3,'example',10,'{}','queued',$4,$5)",
-            )
-            .bind(format!("{peer}-{i}"))
-            .bind(peer)
-            .bind(format!("photo-{i}.example.jpg"))
-            .bind(crate::db::now())
-            .bind(crate::db::now())
-            .execute(&mut *tx)
-            .await
-            .unwrap();
-        }
-    }
-    sqlx::query(
-        "INSERT INTO transfers(id,peer_id,share_id,rel_path,sha256,size,vv_json,status,error,queued_at,updated_at)
-         VALUES ('failed-transfer','ordinary-peer','share','failed.example.jpg','example',10,'{}','failed',
-                 'synthetic diagnostic detail',$1,$2)",
-    )
-    .bind(crate::db::now())
-    .bind(crate::db::now())
-    .execute(&mut *tx)
-    .await
-    .unwrap();
-    sqlx::query(
-        "INSERT INTO overrides(id,peer_id,until,reason,created_at)
-         VALUES ('override','override-peer',$1,'test',$2)",
-    )
-    .bind(crate::db::ts(
-        chrono::Utc::now() + chrono::Duration::days(1),
-    ))
-    .bind(crate::db::now())
-    .execute(&mut *tx)
-    .await
-    .unwrap();
-    tx.commit().await.unwrap();
-    crate::db::set_setting(&h.state.db, "sync_schedule", "not-json")
-        .await
-        .unwrap();
-
-    let auth = [("cookie", h.cookie.as_str())];
-    let response = send(
-        &h.app,
-        get("/api/admin/operations/background?limit=25", &auth),
-    )
-    .await;
-    assert_eq!(response.status, StatusCode::OK, "{}", response.json());
-    let background = response.json();
-    let override_row = background["current"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|item| item["task_key"] == "transfer-batch:override-peer:share:")
-        .unwrap();
-    assert_eq!(override_row["status"], "waiting");
-
-    let response = send(&h.app, get("/api/admin/attention", &auth)).await;
-    assert_eq!(response.status, StatusCode::OK, "{}", response.json());
-    let snapshot = response.json();
-    let items = snapshot["items"].as_array().unwrap();
-    let invalid = items
-        .iter()
-        .find(|item| {
-            item["code"] == "transfer_schedule_invalid" && item["peer_id"] == "ordinary-peer"
-        })
-        .unwrap();
-    assert_eq!(invalid["count"], 15);
-    assert_eq!(invalid["blocks_work"], true);
-    assert_eq!(invalid["attention"], "action_required");
-    assert_eq!(invalid["href"], "/sync");
-    assert!(!items.iter().any(|item| {
-        item["code"] == "transfer_schedule_invalid" && item["peer_id"] == "override-peer"
-    }));
-    let offline = items
-        .iter()
-        .find(|item| item["code"] == "peer_offline" && item["peer_id"] == "offline-peer")
-        .unwrap();
-    assert_eq!(offline["count"], 3);
-    assert_eq!(offline["state"], "waiting");
-    assert_eq!(offline["attention"], "notice");
-    assert_eq!(offline["blocks_work"], true);
-    let failure = items
-        .iter()
-        .find(|item| item["code"] == "transfer_failed")
-        .unwrap();
-    assert_eq!(failure["count"], 1);
-    assert_eq!(failure["blocks_work"], true);
-    assert!(
-        !failure["message"]
-            .as_str()
-            .unwrap()
-            .contains("synthetic diagnostic detail")
-    );
-    let unknown = items
-        .iter()
-        .find(|item| {
-            item["code"] == "transfer_evidence_unavailable" && item["peer_id"] == "override-peer"
-        })
-        .unwrap();
-    assert_eq!(unknown["completeness"], "partial");
-    assert_eq!(unknown["blocks_work"], false);
-    let unknown_peer = items
-        .iter()
-        .find(|item| {
-            item["code"] == "peer_evidence_unavailable" && item["peer_id"] == "unknown-peer"
-        })
-        .unwrap();
-    assert_eq!(unknown_peer["blocks_work"], false);
-    assert_eq!(unknown_peer["completeness"], "partial");
-    assert!(
-        !items
-            .iter()
-            .any(|item| item["code"] == "peer_offline" && item["peer_id"] == "unknown-peer")
-    );
-    assert!(items.iter().all(|item| item["state"] != "stalled"));
-
-    sqlx::query("UPDATE overrides SET revoked_at=$1 WHERE id='override'")
-        .bind(crate::db::now())
-        .execute(&h.state.db)
-        .await
-        .unwrap();
-    let snapshot = send(&h.app, get("/api/admin/attention", &auth))
-        .await
-        .json();
-    assert!(snapshot["items"].as_array().unwrap().iter().any(|item| {
-        item["code"] == "transfer_schedule_invalid"
-            && item["peer_id"] == "override-peer"
-            && item["count"] == 4
-    }));
-    sqlx::query(
-        "UPDATE overrides SET revoked_at=NULL,until='2000-01-01T00:00:00.000Z' WHERE id='override'",
-    )
-    .execute(&h.state.db)
-    .await
-    .unwrap();
-    let snapshot = send(&h.app, get("/api/admin/attention", &auth))
-        .await
-        .json();
-    assert!(snapshot["items"].as_array().unwrap().iter().any(|item| {
-        item["code"] == "transfer_schedule_invalid" && item["peer_id"] == "override-peer"
-    }));
-
-    for (id, updated_at) in [
-        ("ordinary-peer-0", crate::db::now()),
-        ("ordinary-peer-1", chrono::Utc::now().to_rfc3339()),
-    ] {
-        sqlx::query("UPDATE transfers SET attempts=2,updated_at=$1 WHERE id=$2")
-            .bind(updated_at)
-            .bind(id)
-            .execute(&h.state.db)
-            .await
-            .unwrap();
-    }
-    let snapshot = send(&h.app, get("/api/admin/attention", &auth))
-        .await
-        .json();
-    let backoff = snapshot["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|item| item["code"] == "transfer_backoff" && item["peer_id"] == "ordinary-peer")
-        .unwrap();
-    assert_eq!(backoff["count"], 1);
-    assert_eq!(backoff["total_count"], 15);
-    assert_eq!(backoff["completeness"], "partial");
-    assert_eq!(backoff["blocks_work"], true);
-    assert!(backoff["next_at"].is_null());
-
-    let permits = tokio::time::timeout(
-        Duration::from_secs(2),
-        h.state
-            .queue_root_probes
-            .clone()
-            .acquire_many_owned(crate::queue_evidence::ROOT_PROBE_LIMIT as u32),
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    let snapshot = tokio::time::timeout(
-        Duration::from_secs(2),
-        send(&h.app, get("/api/admin/attention", &auth)),
-    )
-    .await
-    .unwrap()
-    .json();
-    assert!(!snapshot["items"].as_array().unwrap().iter().any(|item| {
-        item["id"] == "transfer-root:ordinary-peer:share"
-            || item["id"] == "transfer-root-evidence:ordinary-peer:share"
-    }));
-    drop(permits);
-
-    sqlx::query(
-        "INSERT INTO operations(id,idempotency_key,principal,source,request_json,status,created_at)
-         VALUES ('active','active','admin','admin','{}','running',$1)",
-    )
-    .bind(crate::db::now())
-    .execute(&h.state.db)
-    .await
-    .unwrap();
-    let waits_for_operation = |snapshot: &serde_json::Value| {
-        snapshot["items"].as_array().unwrap().iter().any(|item| {
-            item["code"] == "transfer_dependency"
-                && item["title"] == "Transfers wait for a managed operation"
-        })
-    };
-    for status in ["running", "waiting_maintenance"] {
-        sqlx::query("UPDATE operations SET status=$1 WHERE id='active'")
-            .bind(status)
-            .execute(&h.state.db)
-            .await
-            .unwrap();
-        let snapshot = send(&h.app, get("/api/admin/attention", &auth))
-            .await
-            .json();
-        assert!(!waits_for_operation(&snapshot), "{status}");
-    }
-}
-
-#[tokio::test]
-async fn attention_distinguishes_fresh_receiver_failures_from_stale_peer_evidence() {
-    let h = harness().await;
-    for (peer, updated) in [
-        ("fresh-peer", crate::db::now()),
-        ("stale-peer", "2000-01-01T00:00:00.000Z".into()),
-        (
-            "future-peer",
-            crate::db::ts(chrono::Utc::now() + chrono::Duration::hours(1)),
-        ),
-        ("error-peer", crate::db::now()),
-    ] {
-        sqlx::query(
-            "INSERT INTO peers(id,name,url,instance_id,secret_enc,status,created_at)
-             VALUES ($1,$2,$3,$4,'unused','online',$5)",
-        )
-        .bind(peer)
-        .bind(peer)
-        .bind(format!("https://{peer}.example"))
-        .bind(format!("instance-{peer}"))
-        .bind(crate::db::now())
-        .execute(&h.state.db)
-        .await
-        .unwrap();
-        let progress = serde_json::to_string(&ism_core::dto::SyncProgress::default()).unwrap();
-        sqlx::query(
-            "INSERT INTO peer_sync_state(peer_id,cursor,progress_json,updated_at)
-             VALUES ($1,0,$2,$3)",
-        )
-        .bind(peer)
-        .bind(progress)
-        .bind(updated)
-        .execute(&h.state.db)
-        .await
-        .unwrap();
-        let transfer = json!({
-            "id": format!("{peer}-file"),
-            "outgoing": true,
-            "peer_id": peer,
-            "share_name": "Archive",
-            "relative_path": "photo.example.jpg",
-            "location": { "root_id": "photos", "path": "photo.example.jpg" },
-            "source": "ISM: Local",
-            "destination": "ISM: Peer",
-            "destination_path": "photo.example.jpg",
-            "status": "failed",
-            "size": 10,
-            "bytes_done": 0,
-            "error": "synthetic receiver detail",
-            "queued_at": crate::db::now(),
-            "finished_at": null,
-            "operation_id": null
-        });
-        sqlx::query("INSERT INTO outgoing_sync(peer_id,id,activity_json) VALUES ($1,$2,$3)")
-            .bind(peer)
-            .bind(format!("{peer}-file"))
-            .bind(transfer.to_string())
-            .execute(&h.state.db)
-            .await
-            .unwrap();
-    }
-    sqlx::query("UPDATE peer_sync_state SET error='synthetic connection failure' WHERE peer_id='error-peer'")
-            .execute(&h.state.db)
-            .await
-            .unwrap();
-    sqlx::query(
-            "INSERT INTO outgoing_sync(peer_id,id,activity_json) VALUES ('fresh-peer','bad-record','{}')",
-    )
-    .execute(&h.state.db)
-    .await
-    .unwrap();
-
-    let auth = [("cookie", h.cookie.as_str())];
-    let response = send(&h.app, get("/api/admin/attention", &auth)).await;
-    assert_eq!(response.status, StatusCode::OK, "{}", response.json());
-    let snapshot = response.json();
-    assert_eq!(snapshot["completeness"], "partial");
-    let items = snapshot["items"].as_array().unwrap();
-    let failure = items
-        .iter()
-        .find(|item| item["code"] == "receiver_transfer_failed" && item["peer_id"] == "fresh-peer")
-        .unwrap();
-    assert_eq!(failure["owner"], "receiver");
-    assert_eq!(failure["state"], "failed");
-    assert_eq!(failure["blocks_work"], true);
-    assert_eq!(failure["completeness"], "partial");
-    assert!(
-        !failure["message"]
-            .as_str()
-            .unwrap()
-            .contains("synthetic receiver detail")
-    );
-    let unknown = items
-        .iter()
-        .find(|item| item["code"] == "peer_evidence_unavailable" && item["peer_id"] == "stale-peer")
-        .unwrap();
-    assert_eq!(unknown["owner"], "receiver");
-    assert_eq!(unknown["state"], "unavailable");
-    assert_eq!(unknown["blocks_work"], false);
-    for peer in ["future-peer", "error-peer"] {
-        assert!(items.iter().any(|item| {
-            item["code"] == "peer_evidence_unavailable"
-                && item["peer_id"] == peer
-                && item["blocks_work"] == false
-        }));
-        assert!(
-            !items.iter().any(|item| {
-                item["code"] == "receiver_transfer_failed" && item["peer_id"] == peer
-            })
-        );
-    }
-    assert!(items.iter().any(|item| {
-        item["code"] == "peer_evidence_unavailable"
-            && item["peer_id"] == "fresh-peer"
-            && item["count"] == 1
-    }));
-    assert!(!items.iter().any(|item| {
-        item["code"] == "receiver_transfer_failed" && item["peer_id"] == "stale-peer"
-    }));
-}
-
-#[tokio::test]
-async fn partially_received_peer_snapshot_is_not_reported_as_current() {
-    use std::sync::Arc;
-    use tokio::sync::Notify;
-
-    let h = harness().await;
-    let second_page = Arc::new(Notify::new());
-    let finish = Arc::new(Notify::new());
-    let peer_app = Router::new().route(
-        "/api/peer/v1/sync-activity",
-        axum::routing::get({
-            let second_page = second_page.clone();
-            let finish = finish.clone();
-            move |axum::extract::Query(query): axum::extract::Query<
-                std::collections::HashMap<String, String>,
-            >| {
-                let second_page = second_page.clone();
-                let finish = finish.clone();
-                async move {
-                    if query.get("after").is_some_and(|after| after == "0") {
-                        axum::Json(json!({
-                            "cursor": 1,
-                            "more": true,
-                            "changes": [{ "id": "removed", "activity": null }],
-                            "progress": ism_core::dto::SyncProgress::default()
-                        }))
-                    } else {
-                        second_page.notify_one();
-                        finish.notified().await;
-                        axum::Json(json!({
-                            "cursor": 1,
-                            "more": false,
-                            "changes": [],
-                            "progress": ism_core::dto::SyncProgress::default()
-                        }))
-                    }
-                }
-            }
-        }),
-    );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    let server = tokio::spawn(async move {
-        axum::serve(listener, peer_app).await.unwrap();
-    });
-    sqlx::query(
-        "INSERT INTO peers(id,name,url,instance_id,secret_enc,status,created_at)
-         VALUES ('peer','Peer example',$1,'remote','unused','online',$2)",
-    )
-    .bind(&url)
-    .bind(crate::db::now())
-    .execute(&h.state.db)
-    .await
-    .unwrap();
-    sqlx::query(
-        "INSERT INTO peer_sync_state(peer_id,cursor,progress_json,updated_at)
-         VALUES ('peer',0,$1,$2)",
-    )
-    .bind(serde_json::to_string(&ism_core::dto::SyncProgress::default()).unwrap())
-    .bind(crate::db::now())
-    .execute(&h.state.db)
-    .await
-    .unwrap();
-    let cached = json!({
-        "id": "cached-file",
-        "outgoing": true,
-        "peer_id": "peer",
-        "share_name": "Archive",
-        "relative_path": "photo.example.jpg",
-        "location": { "root_id": "photos", "path": "photo.example.jpg" },
-        "source": "ISM: Local",
-        "destination": "ISM: Peer example",
-        "destination_path": "photo.example.jpg",
-        "status": "failed",
-        "size": 10,
-        "bytes_done": 0,
-        "error": "synthetic receiver detail",
-        "queued_at": crate::db::now(),
-        "finished_at": null,
-        "operation_id": null
-    });
-    sqlx::query(
-        "INSERT INTO outgoing_sync(peer_id,id,activity_json) VALUES ('peer','cached-file',$1)",
-    )
-    .bind(cached.to_string())
-    .execute(&h.state.db)
-    .await
-    .unwrap();
-    let peer = crate::peers::net::Peer {
-        id: "peer".into(),
-        name: "Peer example".into(),
-        url,
-        instance_id: Some("remote".into()),
-        secret: "synthetic-secret".into(),
-        cursor: 0,
-    };
-    let state = h.state.clone();
-    let refresh = tokio::spawn(async move { crate::peers::activity::refresh(&state, &peer).await });
-    tokio::time::timeout(Duration::from_secs(3), second_page.notified())
-        .await
-        .unwrap();
-    let auth = [("cookie", h.cookie.as_str())];
-    let partial = send(&h.app, get("/api/admin/attention", &auth))
-        .await
-        .json();
-    let items = partial["items"].as_array().unwrap();
-    assert!(
-        items.iter().any(|item| {
-            item["code"] == "peer_evidence_unavailable" && item["peer_id"] == "peer"
-        })
-    );
-    assert!(
-        !items
-            .iter()
-            .any(|item| item["code"] == "receiver_transfer_failed")
-    );
-    finish.notify_one();
-    refresh.await.unwrap().unwrap();
-    let complete = send(&h.app, get("/api/admin/attention", &auth))
-        .await
-        .json();
-    assert!(
-        complete["items"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|item| item["code"] == "receiver_transfer_failed")
-    );
-    server.abort();
-    let _ = server.await;
-}
-
-#[tokio::test]
-async fn malformed_peer_activity_does_not_hide_other_attention_or_background_work() {
-    let h = harness().await;
-    sqlx::query(
-        "INSERT INTO peers(id,name,url,instance_id,secret_enc,status,created_at)
-         VALUES ('peer','Peer example','https://peer.example','remote','unused','online',$1)",
-    )
-    .bind(crate::db::now())
-    .execute(&h.state.db)
-    .await
-    .unwrap();
-    sqlx::query(
-        "INSERT INTO outgoing_sync(peer_id,id,activity_json) VALUES ('peer','bad-record','{}')",
-    )
-    .execute(&h.state.db)
-    .await
-    .unwrap();
-    sqlx::query(
-        "INSERT INTO operations(id,idempotency_key,principal,source,request_json,status,created_at)
-         VALUES ('failure','failure','admin','admin','{}','failed',$1)",
-    )
-    .bind(crate::db::now())
-    .execute(&h.state.db)
-    .await
-    .unwrap();
-    let auth = [("cookie", h.cookie.as_str())];
-    let attention = send(&h.app, get("/api/admin/attention", &auth)).await;
-    assert_eq!(attention.status, StatusCode::OK, "{}", attention.json());
-    let snapshot = attention.json();
-    assert_ne!(snapshot["completeness"], "complete");
-    assert!(
-        snapshot["items"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|item| item["operation_id"] == "failure")
-    );
-    let unknown = snapshot["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|item| item["code"] == "peer_evidence_unavailable")
-        .unwrap();
-    assert_eq!(unknown["blocks_work"], false);
-    let background = send(
-        &h.app,
-        get("/api/admin/operations/background?limit=25", &auth),
-    )
-    .await;
-    assert_eq!(background.status, StatusCode::OK, "{}", background.json());
-    assert!(!background.json()["warnings"].as_array().unwrap().is_empty());
-}
-
-#[tokio::test]
-async fn retained_peer_failures_are_grouped_and_scoped_to_pending_work() {
-    let h = harness().await;
-    h.map_root().await;
-    sqlx::query(
-        "INSERT INTO peers(id,name,url,instance_id,secret_enc,status,created_at)
-         VALUES ('peer','Peer example','https://peer.example','remote','unused','online',$1)",
-    )
-    .bind(crate::db::now())
-    .execute(&h.state.db)
-    .await
-    .unwrap();
-    sqlx::query(
-        "INSERT INTO shares(id,name,root_id,path,peer_ids_json,enabled)
-         VALUES ('share','Archive','photos','','[\"peer\"]',TRUE)",
-    )
-    .execute(&h.state.db)
-    .await
-    .unwrap();
-    let mut tx = h.state.db.begin().await.unwrap();
-    for seq in 1..=125 {
-        let folder = seq <= 120;
-        let path = if folder {
-            format!("folder-{seq}")
-        } else {
-            format!("photo-{seq}.example.jpg")
-        };
-        let event = json!({
-            "seq": seq,
-            "origin": "remote",
-            "origin_seq": seq,
-            "share": "Archive",
-            "kind": if folder { "folder_pruned" } else { "file_deleted" },
-            "data": { "path": path, "vv": {} }
-        });
-        let error = if folder {
-            Some(crate::peers::inbox::folder_pruned_message(
-                "Peer example",
-                "Archive",
-                &path,
-            ))
-        } else if seq < 125 {
-            Some(format!("Last attempt failed for {path}"))
-        } else {
-            None
-        };
-        sqlx::query(
-            "INSERT INTO peer_inbox(peer_id,seq,origin,origin_seq,share_name,event_json,error,attempted_at)
-             VALUES ('peer',$1,'remote',$2,'Archive',$3,$4,$5)",
-        )
-        .bind(seq)
-        .bind(seq)
-        .bind(event.to_string())
-        .bind(error)
-        .bind(crate::db::now())
-        .execute(&mut *tx)
-        .await
-        .unwrap();
-    }
-    sqlx::query(
-        "INSERT INTO peer_inbox(peer_id,seq,origin,origin_seq,share_name,event_json)
-         VALUES ('peer',200,'remote',200,'Archive','not-json')",
-    )
-    .execute(&mut *tx)
-    .await
-    .unwrap();
-    let invalid_identity = json!({
-        "seq": 201,
-        "origin": "",
-        "origin_seq": 201,
-        "share": "Archive",
-        "kind": "folder_pruned",
-        "data": { "path": "unverifiable", "vv": {} }
-    });
-    sqlx::query(
-        "INSERT INTO peer_inbox(peer_id,seq,origin,origin_seq,share_name,event_json)
-         VALUES ('peer',201,'',201,'Archive',$1)",
-    )
-    .bind(invalid_identity.to_string())
-    .execute(&mut *tx)
-    .await
-    .unwrap();
-    for path in ["inventory-1.example.jpg", "inventory-2.example.jpg"] {
-        let inventory = json!({
-            "path": path,
-            "sha256": null,
-            "size": 0,
-            "mtime_ns": 0,
-            "deleted": true,
-            "vv": {}
-        });
-        sqlx::query(
-            "INSERT INTO peer_backfill_inbox(peer_id,share_id,path,entry_json,error)
-             VALUES ('peer','share',$1,$2,$3)",
-        )
-        .bind(path)
-        .bind(inventory.to_string())
-        .bind(format!("Could not apply {path}"))
-        .execute(&mut *tx)
-        .await
-        .unwrap();
-    }
-    tx.commit().await.unwrap();
-
-    let auth = [("cookie", h.cookie.as_str())];
-    let attention = send(&h.app, get("/api/admin/attention", &auth)).await;
-    assert_eq!(attention.status, StatusCode::OK, "{}", attention.json());
-    let snapshot = attention.json();
-    let items = snapshot["items"].as_array().unwrap();
-    let folder = items
-        .iter()
-        .find(|item| item["code"] == "folder_removal_failed")
-        .unwrap();
-    assert_eq!(folder["count"], 120);
-    assert_eq!(folder["peer_id"], "peer");
-    assert_eq!(folder["share_id"], "share");
-    assert_eq!(folder["blocks_work"], true);
-    assert!(
-        folder["message"]
-            .as_str()
-            .unwrap()
-            .contains("Other folders")
-    );
-    let event = items
-        .iter()
-        .find(|item| item["code"] == "peer_inbox_failed")
-        .unwrap();
-    assert_eq!(event["count"], 4);
-    assert_eq!(event["blocks_work"], false);
-    assert_eq!(event["completeness"], "partial");
-    let inventory = items
-        .iter()
-        .find(|item| item["code"] == "peer_inventory_failed")
-        .unwrap();
-    assert_eq!(inventory["count"], 2);
-    assert_eq!(inventory["blocks_work"], false);
-    assert_eq!(inventory["completeness"], "partial");
-    let unknown = items
-        .iter()
-        .find(|item| {
-            item["code"] == "peer_evidence_unavailable"
-                && item["title"] == "Saved peer work could not be verified"
-        })
-        .unwrap();
-    assert_eq!(unknown["count"], 2);
-    assert_eq!(unknown["blocks_work"], false);
-
-    let background = send(
-        &h.app,
-        get("/api/admin/operations/background?limit=25", &auth),
-    )
-    .await;
-    assert_eq!(background.status, StatusCode::OK, "{}", background.json());
-    let snapshot = background.json();
-    let current = snapshot["current"].as_array().unwrap();
-    let folder = current
-        .iter()
-        .find(|item| item["task_key"] == folder["id"])
-        .unwrap();
-    assert_eq!(folder["status"], "blocked");
-    assert_eq!(folder["count"], 120);
-    assert_eq!(folder["reasons"][0]["count"], 120);
-    assert_eq!(folder["examples"].as_array().unwrap().len(), 5);
-    let generic_event = current
-        .iter()
-        .find(|item| item["task_key"] == event["id"])
-        .unwrap();
-    assert_eq!(generic_event["status"], "failed");
-    assert_eq!(
-        current
-            .iter()
-            .filter(|item| item["title"] == "Peer event application")
-            .count(),
-        4
-    );
-    assert!(!snapshot["warnings"].as_array().unwrap().is_empty());
-
-    sqlx::query("UPDATE peer_inbox SET status='done'")
-        .execute(&h.state.db)
-        .await
-        .unwrap();
-    sqlx::query("DELETE FROM peer_backfill_inbox")
-        .execute(&h.state.db)
-        .await
-        .unwrap();
-    let snapshot = send(&h.app, get("/api/admin/attention", &auth))
-        .await
-        .json();
-    assert!(snapshot["items"].as_array().unwrap().iter().all(|item| {
-        !matches!(
-            item["code"].as_str(),
-            Some("folder_removal_failed" | "peer_inbox_failed" | "peer_inventory_failed")
-        )
-    }));
-}
-
-#[tokio::test]
-async fn unsaved_transfer_outcome_remains_visible_until_the_running_row_changes() {
-    let h = harness().await;
-    h.map_root().await;
-    sqlx::query(
-        "INSERT INTO peers(id,name,url,instance_id,secret_enc,status,created_at)
-         VALUES ('peer','Peer example','https://peer.example','remote','invalid','online',$1)",
-    )
-    .bind(crate::db::now())
-    .execute(&h.state.db)
-    .await
-    .unwrap();
-    sqlx::query(
-        "INSERT INTO shares(id,name,root_id,path,peer_ids_json,enabled)
-         VALUES ('share','Archive','photos','','[\"peer\"]',TRUE)",
-    )
-    .execute(&h.state.db)
-    .await
-    .unwrap();
-    sqlx::query(
-        "INSERT INTO transfers(id,peer_id,share_id,rel_path,sha256,size,vv_json,status,queued_at,updated_at)
-         VALUES ('transfer','peer','share','photo.example.jpg','example',10,'{}','queued',$1,$2)",
-    )
-    .bind(crate::db::now())
-    .bind(crate::db::now())
-    .execute(&h.state.db)
-    .await
-    .unwrap();
-    sqlx::raw_sql(
-        "CREATE FUNCTION reject_transfer_outcome() RETURNS trigger AS $$
-         BEGIN RAISE EXCEPTION 'synthetic outcome write failure'; END $$ LANGUAGE plpgsql;
-         CREATE TRIGGER reject_transfer_outcome BEFORE UPDATE OF status ON transfers
-         FOR EACH ROW WHEN (OLD.status = 'running') EXECUTE FUNCTION reject_transfer_outcome()",
-    )
-    .execute(&h.state.db)
-    .await
-    .unwrap();
-
-    let worker = tokio::spawn(crate::peers::transfer::run(h.state.clone()));
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            if h.state
-                .worker_evidence
-                .transfer_failures()
-                .contains_key("transfer")
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the dispatcher must attempt and fail to save the outcome");
-    let status: String = sqlx::query_scalar("SELECT status FROM transfers WHERE id='transfer'")
-        .fetch_one(&h.state.db)
-        .await
-        .unwrap();
-    assert_eq!(status, "running");
-
-    let auth = [("cookie", h.cookie.as_str())];
-    let snapshot = send(&h.app, get("/api/admin/attention", &auth))
-        .await
-        .json();
-    let failure = snapshot["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|item| item["id"] == "transfer-worker:peer:share:outcome-not-saved")
-        .unwrap();
-    assert_eq!(failure["code"], "worker_stopped");
-    assert_eq!(failure["blocks_work"], true);
-    assert_eq!(failure["count"], 1);
-    let background = send(
-        &h.app,
-        get("/api/admin/operations/background?limit=25", &auth),
-    )
-    .await
-    .json();
-    let transfer = background["current"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|item| item["task_key"] == "transfer:transfer" && item["status"] == "blocked")
-        .unwrap();
-    assert!(
-        transfer["phase"]
-            .as_str()
-            .unwrap()
-            .contains("outcome could not be saved")
-    );
-
-    worker.abort();
-    let _ = worker.await;
-    sqlx::query("DROP TRIGGER reject_transfer_outcome ON transfers")
-        .execute(&h.state.db)
-        .await
-        .unwrap();
-    sqlx::query("UPDATE transfers SET status='failed' WHERE id='transfer'")
-        .execute(&h.state.db)
-        .await
-        .unwrap();
-    let snapshot = send(&h.app, get("/api/admin/attention", &auth))
-        .await
-        .json();
-    assert!(
-        snapshot["items"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|item| item["id"] != "transfer-worker:peer:share:outcome-not-saved")
-    );
-    assert!(
-        !h.state
-            .worker_evidence
-            .transfer_failures()
-            .contains_key("transfer")
-    );
-}
-
 impl Reply {
     fn json(&self) -> Value {
         serde_json::from_slice(&self.body).unwrap_or(Value::Null)
@@ -2244,6 +842,10 @@ async fn unconfigured_harness() -> Harness {
     let pool = crate::db::connect(dir.path()).await.unwrap();
     let secrets = SecretBox::open_or_create(dir.path()).unwrap();
     let state = AppState::new(config, pool, secrets).await.unwrap();
+    sqlx::query("UPDATE sync_cutover SET ready=TRUE,error=NULL")
+        .execute(&state.db)
+        .await
+        .unwrap();
     let app = super::router(state.clone());
     let root = dir.path().join("photos");
     std::fs::create_dir_all(root.join("2024")).unwrap();
@@ -2515,26 +1117,31 @@ async fn activity_websocket_requires_a_session_and_same_origin_and_streams_chang
         snapshot["status"], 404,
         "live transport must not expose mutations"
     );
-    socket.send(tokio_tungstenite::tungstenite::Message::Text(
-        r#"{"type":"subscribe","id":3,"url":"/recovery/versions/batch","body":{"targets":[{"kind":"conflict","id":"missing","peer_id":null}],"all":false,"resolution":null}}"#.into(),
-    )).await.unwrap();
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            r#"{"type":"subscribe","id":3,"url":"/sync/page?status=attention"}"#.into(),
+        ))
+        .await
+        .unwrap();
     let (mut socket, snapshot) = next_snapshot(socket).await;
     assert_eq!(snapshot["id"], 3);
     assert_eq!(
         snapshot["status"], 200,
-        "batched evidence must be available without HTTP requests"
+        "incoming work must be available without HTTP requests"
     );
-    assert_eq!(snapshot["data"]["items"][0]["state"], "unavailable");
+    assert_eq!(snapshot["data"]["total"], 0);
     socket
         .send(tokio_tungstenite::tungstenite::Message::Text(
-            r#"{"type":"subscribe","id":5,"url":"/recovery/page?share=Photos&folder=Trips&status=waiting&kind=transfer"}"#.into(),
+            r#"{"type":"subscribe","id":5,"url":"/recovery/page"}"#.into(),
         ))
         .await
         .unwrap();
     let (mut socket, snapshot) = next_snapshot(socket).await;
     assert_eq!(snapshot["id"], 5);
-    assert_eq!(snapshot["status"], 200);
-    assert_eq!(snapshot["data"]["total"], 0);
+    assert_eq!(
+        snapshot["status"], 404,
+        "legacy recovery must not be served by live transport"
+    );
     socket
         .send(tokio_tungstenite::tungstenite::Message::Text(
             r#"{"type":"subscribe","id":4,"url":"/settings","body":{"instance_name":"Unwanted"}}"#
@@ -2550,6 +1157,198 @@ async fn activity_websocket_requires_a_session_and_same_origin_and_streams_chang
     );
     socket.close(None).await.unwrap();
     server.abort();
+}
+
+async fn fresh_reporting_harness() -> Harness {
+    let h = harness().await;
+    h.map_root().await;
+    for peer in ["fresh-peer", "other-peer"] {
+        sqlx::query(
+            "INSERT INTO peers(id,name,url,secret_enc,status,created_at)
+            VALUES($1,$1,'https://peer.example','unused','online',$2)",
+        )
+        .bind(peer)
+        .bind(crate::db::now())
+        .execute(&h.state.db)
+        .await
+        .unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO shares(id,name,root_id,path,peer_ids_json,enabled)
+        VALUES('fresh-share','Archive','photos','','[\"fresh-peer\",\"other-peer\"]',TRUE)",
+    )
+    .execute(&h.state.db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO sync_scans(share_id,generation,ready,updated_at)
+        VALUES('fresh-share',1,TRUE,$1)",
+    )
+    .bind(crate::db::now())
+    .execute(&h.state.db)
+    .await
+    .unwrap();
+    h
+}
+
+async fn fresh_reporting_work(h: &Harness, id: &str, phase: &str, peer: &str) {
+    let desired = json!({
+        "path": id, "kind": "file", "sha256": "a".repeat(64), "size": 10,
+        "mtime_ns": 1, "deleted": false, "vv": {}, "move_from": null, "move_vv": null
+    });
+    sqlx::query(
+        "INSERT INTO sync_work(id,peer_id,share_id,rel_path,source_path,desired_json,
+        mapping_json,kind,phase,bytes_done,next_attempt_at,created_at,updated_at,finished_at)
+        VALUES($1,$2,'fresh-share',$1,$1,$3,'{}','copy',$4,10,$5,$5,$5,
+            CASE WHEN $4='complete' THEN $5 ELSE NULL END)",
+    )
+    .bind(id)
+    .bind(peer)
+    .bind(desired.to_string())
+    .bind(phase)
+    .bind(crate::db::now())
+    .execute(&h.state.db)
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn fresh_sync_activity_pages_verified_work_without_inventing_outgoing_progress() {
+    let h = fresh_reporting_harness().await;
+    for (id, phase, peer) in [
+        ("queued.jpg", "queued", "fresh-peer"),
+        ("waiting.jpg", "waiting", "fresh-peer"),
+        ("decision.jpg", "decision", "fresh-peer"),
+        ("staged.jpg", "staged", "fresh-peer"),
+        ("running.jpg", "downloading", "fresh-peer"),
+        ("complete.jpg", "complete", "fresh-peer"),
+        ("superseded.jpg", "superseded", "fresh-peer"),
+        ("other.jpg", "complete", "other-peer"),
+    ] {
+        fresh_reporting_work(&h, id, phase, peer).await;
+    }
+    let page = send(
+        &h.app,
+        get("/api/admin/sync/page?status=active&limit=2", &h.admin()),
+    )
+    .await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.json());
+    let page = page.json();
+    assert_eq!(page["total"], 5);
+    assert_eq!(page["rows"][0]["id"], "running.jpg");
+    assert_eq!(page["rows"][1]["id"], "staged.jpg");
+    assert_eq!(page["rows"][1]["status"], "publishing");
+    assert_eq!(page["progress"]["files_completed"], 2);
+    assert_eq!(page["progress"]["files_total"], 7);
+    assert_eq!(page["progress"]["bytes_per_second"], 0.0);
+    assert!(page["progress"]["eta_seconds"].is_null());
+    assert!(
+        page["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|warning| warning.as_str().unwrap().contains("incoming work only"))
+    );
+    assert!(
+        page["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["outgoing"] == false)
+    );
+    let completed = send(
+        &h.app,
+        get("/api/admin/sync/page?status=completed", &h.admin()),
+    )
+    .await
+    .json();
+    assert_eq!(completed["total"], 2);
+    assert!(
+        completed["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["status"] == "completed")
+    );
+    let attention = send(
+        &h.app,
+        get("/api/admin/sync/page?status=attention", &h.admin()),
+    )
+    .await
+    .json();
+    assert_eq!(attention["total"], 2);
+    let scoped = crate::peers::activity::peer_page(&h.state, "fresh-peer", "all", 2, 0)
+        .await
+        .unwrap();
+    assert_eq!(scoped.total, 6);
+    assert_eq!(scoped.progress.files_completed, 1);
+    assert!(scoped.rows.iter().all(|row| row.peer_id == "fresh-peer"));
+}
+
+#[tokio::test]
+async fn fresh_sync_reports_cutover_scan_and_schedule_blockers_without_blocking_management() {
+    let h = fresh_reporting_harness().await;
+    fresh_reporting_work(&h, "remote.jpg", "queued", "fresh-peer").await;
+    fresh_reporting_work(&h, "local.jpg", "queued", "fresh-peer").await;
+    sqlx::query("UPDATE sync_work SET kind='adopt',source_local=TRUE WHERE id='local.jpg'")
+        .execute(&h.state.db)
+        .await
+        .unwrap();
+    crate::db::set_setting(&h.state.db, "sync_schedule", "unreadable")
+        .await
+        .unwrap();
+    sqlx::query("UPDATE sync_cutover SET ready=FALSE,error='Prior mutation requires verification'")
+        .execute(&h.state.db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE sync_scans SET ready=FALSE,error='Shared folder is unavailable'")
+        .execute(&h.state.db)
+        .await
+        .unwrap();
+    let snapshot = send(&h.app, get("/api/admin/attention", &h.admin()))
+        .await
+        .json();
+    let items = snapshot["items"].as_array().unwrap();
+    assert!(
+        items
+            .iter()
+            .any(|item| item["id"] == "sync-cutover" && item["blocks_work"] == true)
+    );
+    assert!(
+        items
+            .iter()
+            .any(|item| item["id"] == "share-scan:fresh-share" && item["state"] == "failed")
+    );
+    let copies = items
+        .iter()
+        .find(|item| item["id"] == "sync-work:fresh-peer:fresh-share:queued:copy:false")
+        .unwrap();
+    assert_eq!(copies["code"], "transfer_schedule_invalid");
+    let management = items
+        .iter()
+        .find(|item| item["id"] == "sync-work:fresh-peer:fresh-share:queued:adopt:true")
+        .unwrap();
+    assert_eq!(management["code"], "transfer_ready");
+    let page = send(&h.app, get("/api/admin/sync/page", &h.admin()))
+        .await
+        .json();
+    assert!(
+        page["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|warning| warning.as_str().unwrap().contains("previous mutations"))
+    );
+    for obsolete in [
+        "/api/admin/recovery/page",
+        "/api/admin/conflicts",
+        "/api/peer/v1/hello",
+    ] {
+        assert_eq!(
+            send(&h.app, get(obsolete, &h.admin())).await.status,
+            StatusCode::NOT_FOUND
+        );
+    }
 }
 
 #[tokio::test]
@@ -2648,179 +1447,6 @@ async fn activity_pages_are_bounded_stable_and_handling_does_not_resolve_recover
 }
 
 #[tokio::test]
-async fn recovery_filters_page_and_fix_only_matching_local_and_peer_issues() {
-    let h = harness().await;
-    h.map_root().await;
-    let secret = h
-        .state
-        .secrets
-        .encrypt(crate::peers::net::SECRET_PURPOSE, "synthetic-key")
-        .unwrap();
-    sqlx::query("INSERT INTO peers(id,name,url,instance_id,secret_enc,status,created_at) VALUES('peer1','Remote','https://peer.example','remote',$1,'online',$2)")
-        .bind(secret).bind(crate::db::now()).execute(&h.state.db).await.unwrap();
-    sqlx::query("INSERT INTO shares(id,name,root_id,path,peer_ids_json,enabled) VALUES('share1','Photos','photos','2024','[\"peer1\"]',TRUE)")
-        .execute(&h.state.db).await.unwrap();
-    for (id, path) in [
-        ("a", "Trips/a.jpg"),
-        ("b", "Trips/Coast/b.jpg"),
-        ("outside", "Trips-extra/c.jpg"),
-        ("uncoded", "Trips/uncoded.jpg"),
-    ] {
-        sqlx::query(
-            "INSERT INTO transfers(id,peer_id,share_id,rel_path,sha256,size,vv_json,status,queued_at,updated_at)
-             VALUES($1,'peer1','share1',$2,'hash',1,'{}','failed',$3,$4)",
-        )
-        .bind(id)
-        .bind(path)
-        .bind(crate::db::now())
-        .bind(crate::db::now())
-        .execute(&h.state.db)
-        .await
-        .unwrap();
-    }
-    crate::peers::recovery::discover(&h.state).await.unwrap();
-    sqlx::query("UPDATE sync_recovery SET state='waiting',code=CASE WHEN target_id='uncoded' THEN NULL ELSE 'peer_unreachable' END")
-        .execute(&h.state.db).await.unwrap();
-    sqlx::query("INSERT INTO peer_recovery_state(peer_id,updated_at) VALUES('peer1',$1)")
-        .bind(crate::db::now())
-        .execute(&h.state.db)
-        .await
-        .unwrap();
-    for (id, scope) in [
-        (
-            "remote",
-            json!([{"share_name":"Photos","path":"Trips/Coast/remote.jpg"}]),
-        ),
-        ("legacy", json!([])),
-    ] {
-        let view = json!({
-            "target":{"kind":"transfer","id":id,"peer_id":null},
-            "title":format!("{id}.jpg"),"state":"waiting","code":"peer_unreachable",
-            "detail":null,"can_fix":true,"can_dismiss":false,"replacement_operation_id":null,
-            "scopes":scope
-        });
-        sqlx::query("INSERT INTO outgoing_recovery(peer_id,kind,target_id,view_json) VALUES('peer1','transfer',$1,$2)")
-            .bind(id).bind(view.to_string()).execute(&h.state.db).await.unwrap();
-    }
-    let legacy_conflict = json!({
-        "target":{"kind":"conflict","id":"legacy-conflict","peer_id":null},
-        "title":"Trips/legacy.jpg","state":"needs_decision","code":"choose_version",
-        "detail":null,"can_fix":false,"can_dismiss":false,"replacement_operation_id":null,
-        "conflict_scope":{"share_name":"Photos","path":"Trips/legacy.jpg"}
-    });
-    sqlx::query("INSERT INTO outgoing_recovery(peer_id,kind,target_id,view_json) VALUES('peer1','conflict','legacy-conflict',$1)")
-        .bind(legacy_conflict.to_string()).execute(&h.state.db).await.unwrap();
-
-    let filter =
-        "share=Photos&folder=Trips&issue_type=code%3Apeer_unreachable&status=waiting&kind=transfer";
-    let mut ids = Vec::new();
-    for offset in 0..3 {
-        let response = send(
-            &h.app,
-            get(
-                &format!("/api/admin/recovery/page?{filter}&limit=1&offset={offset}"),
-                &h.admin(),
-            ),
-        )
-        .await;
-        assert_eq!(response.status, StatusCode::OK, "{:?}", response.json());
-        let body = response.json();
-        assert_eq!(body["total"], 3);
-        ids.push(body["rows"][0]["target"]["id"].as_str().unwrap().to_owned());
-        assert!(
-            body["filters"][0]["folders"]
-                .as_array()
-                .unwrap()
-                .contains(&json!("Trips/Coast"))
-        );
-        assert!(
-            body["issue_types"]
-                .as_array()
-                .unwrap()
-                .contains(&Value::Null)
-        );
-    }
-    assert_eq!(ids, ["a", "b", "remote"]);
-    let uncoded = send(
-        &h.app,
-        get(
-            "/api/admin/recovery/page?share=Photos&folder=Trips&issue_type=none",
-            &h.admin(),
-        ),
-    )
-    .await;
-    assert_eq!(uncoded.json()["total"], 1);
-    assert_eq!(uncoded.json()["rows"][0]["target"]["id"], "uncoded");
-    let legacy = send(
-        &h.app,
-        get(
-            "/api/admin/recovery/page?share=Photos&folder=Trips&kind=conflict",
-            &h.admin(),
-        ),
-    )
-    .await;
-    assert_eq!(legacy.json()["total"], 1);
-    assert_eq!(legacy.json()["rows"][0]["target"]["id"], "legacy-conflict");
-
-    let invalid = send(
-        &h.app,
-        get("/api/admin/recovery/page?folder=Trips", &h.admin()),
-    )
-    .await;
-    assert_eq!(invalid.status, StatusCode::BAD_REQUEST);
-    let invalid = send(
-        &h.app,
-        get("/api/admin/recovery/page?status=unknown", &h.admin()),
-    )
-    .await;
-    assert_eq!(invalid.status, StatusCode::BAD_REQUEST);
-    let invalid = send(
-        &h.app,
-        json_req(
-            "POST",
-            &format!("/api/admin/recovery?{filter}"),
-            &h.admin(),
-            &json!({"targets":[{"kind":"transfer","id":"outside","peer_id":null}],"all":false,"resolution":null}),
-        ),
-    )
-    .await;
-    assert_eq!(invalid.status, StatusCode::BAD_REQUEST);
-
-    let fixed = send(
-        &h.app,
-        json_req(
-            "POST",
-            &format!("/api/admin/recovery?{filter}"),
-            &h.admin(),
-            &json!({"targets":[],"all":true,"resolution":null}),
-        ),
-    )
-    .await;
-    assert_eq!(fixed.status, StatusCode::OK, "{:?}", fixed.json());
-    assert_eq!(fixed.json()["items"].as_array().unwrap().len(), 3);
-    let rows: Vec<(String, String)> =
-        sqlx::query_as("SELECT target_id,state FROM sync_recovery ORDER BY target_id")
-            .fetch_all(&h.state.db)
-            .await
-            .unwrap();
-    assert_eq!(
-        rows,
-        [
-            ("a".into(), "queued".into()),
-            ("b".into(), "queued".into()),
-            ("outside".into(), "waiting".into()),
-            ("uncoded".into(), "waiting".into()),
-        ]
-    );
-    let forwarded: Vec<String> =
-        sqlx::query_scalar("SELECT target_id FROM outgoing_recovery_requests")
-            .fetch_all(&h.state.db)
-            .await
-            .unwrap();
-    assert_eq!(forwarded, ["remote"]);
-}
-
-#[tokio::test]
 async fn activity_details_include_original_sidecars_and_live_step_states() {
     let h = harness().await;
     h.map_root().await;
@@ -2869,73 +1495,6 @@ async fn activity_details_include_original_sidecars_and_live_step_states() {
     .await;
     assert_eq!(detail.json()["tasks"][0]["steps"][1]["status"], "running");
     assert_eq!(detail.json()["tasks"][0]["steps"][2]["status"], "pending");
-}
-
-#[tokio::test]
-async fn sync_activity_keeps_running_first_and_pages_completed_publications_separately() {
-    let h = harness().await;
-    h.map_root().await;
-    sqlx::query("INSERT INTO peers (id,name,url,secret_enc,status,created_at) VALUES ('peer1','Remote','https://peer.example','unused','online',$1)")
-        .bind(crate::db::now()).execute(&h.state.db).await.unwrap();
-    sqlx::query("INSERT INTO shares (id,name,root_id,path,peer_ids_json,enabled) VALUES ('share1','Photos','photos','2024','[\"peer1\"]',TRUE)")
-        .execute(&h.state.db).await.unwrap();
-    for (id, status) in [
-        ("a-queued", "queued"),
-        ("b-running", "running"),
-        ("c-queued", "queued"),
-        ("d-failed", "failed"),
-    ] {
-        sqlx::query(
-            "INSERT INTO transfers (id,peer_id,share_id,rel_path,sha256,size,vv_json,status,bytes_done,queued_at,updated_at)
-             VALUES ($1, 'peer1','share1',$2,'hash',100,'{}',$3,50,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
-        ).bind(id).bind(format!("{id}.jpg")).bind(status).execute(&h.state.db).await.unwrap();
-    }
-    sqlx::query("INSERT INTO operations (id,idempotency_key,principal,source,request_json,status,created_at) VALUES ('publish1','publish-key','peer:peer1','peer','{}','running',$1)")
-        .bind(crate::db::now()).execute(&h.state.db).await.unwrap();
-    for (id, operation) in [("history1", None), ("history2", Some("publish1"))] {
-        sqlx::query(
-            "INSERT INTO transfer_history (id,peer_id,share_id,rel_path,sha256,size,queued_at,finished_at,operation_id)
-             VALUES ($1,'peer1','share1',$2,'hash',100,'2026-01-01T00:00:00Z','2026-01-02T00:00:00Z',$3)",
-        ).bind(id).bind(format!("{id}.jpg")).bind(operation).execute(&h.state.db).await.unwrap();
-    }
-    let response = send(&h.app, get("/api/admin/sync/page?limit=2", &h.admin())).await;
-    assert_eq!(response.status, StatusCode::OK, "{:?}", response.json());
-    assert_eq!(response.json()["total"], 5);
-    assert_eq!(response.json()["rows"][0]["id"], "b-running");
-    assert_eq!(response.json()["rows"][1]["id"], "history2");
-    assert!(response.json()["rows"][1]["finished_at"].is_null());
-    assert_eq!(response.json()["rows"][0]["source"], "ISM: Remote");
-    assert_eq!(response.json()["rows"][0]["destination"], "ISM: Test");
-    let response = send(
-        &h.app,
-        get("/api/admin/sync/page?limit=2&offset=2", &h.admin()),
-    )
-    .await;
-    assert_eq!(response.json()["rows"][0]["id"], "a-queued");
-    assert_eq!(response.json()["rows"][1]["id"], "c-queued");
-    let response = send(
-        &h.app,
-        get("/api/admin/sync/page?status=completed", &h.admin()),
-    )
-    .await;
-    assert_eq!(response.json()["total"], 1);
-    sqlx::query("UPDATE operations SET status='completed',finished_at='2026-01-03T00:00:00Z' WHERE id='publish1'")
-        .execute(&h.state.db).await.unwrap();
-    let response = send(
-        &h.app,
-        get("/api/admin/sync/page?status=completed", &h.admin()),
-    )
-    .await;
-    assert_eq!(response.json()["total"], 2);
-    assert_eq!(response.json()["rows"][0]["id"], "history2");
-    let response = send(&h.app, get("/api/admin/sync/page?id=history2", &h.admin())).await;
-    assert_eq!(response.json()["rows"][0]["status"], "completed");
-    let response = send(
-        &h.app,
-        get("/api/admin/sync/files?share=Photos&path=", &h.admin()),
-    )
-    .await;
-    assert_eq!(response.status, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]

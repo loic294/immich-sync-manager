@@ -5,7 +5,6 @@ pub mod admin;
 pub mod client;
 mod live;
 pub mod peer;
-mod peer_events;
 
 use std::convert::Infallible;
 use std::path::Path;
@@ -34,7 +33,7 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .nest("/api/v1", client::router())
         .nest("/api/admin", admin::router())
-        .nest("/api/peer/v1", peer::router())
+        .nest("/api/peer/v2", peer::router())
         .route("/healthz", axum::routing::get(|| async { "ok" }))
         .fallback_service(spa)
         .layer(DefaultBodyLimit::max(MAX_BODY))

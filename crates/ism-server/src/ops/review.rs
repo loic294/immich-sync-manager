@@ -269,7 +269,7 @@ pub async fn capture(
         &principal.key(),
         location,
         path,
-        state.version_scan_limit.clone(),
+        state.folder_scan_limit.clone(),
     )
     .await
 }
@@ -386,7 +386,7 @@ pub async fn verify(
         id,
         manifest.entry_count,
         path,
-        state.version_scan_limit.clone(),
+        state.folder_scan_limit.clone(),
     )
     .await?;
     recall(&state.db, &principal.key(), location, id, revision).await?;

@@ -14,6 +14,7 @@ use ism_core::dto::{
     OperationAction, PlannedAsset, PlannedFile, PreviewItem,
 };
 use ism_core::paths::{RelPath, split_ext};
+use ism_core::reconcile::{Entry, Kind};
 use ism_core::sidecar::{CompanionRole, companions_of, is_companion_name, renamed_companion};
 
 use crate::auth::Principal;
@@ -177,8 +178,7 @@ pub struct Ctx<'a> {
     pub roots: Vec<Root>,
     pub companions: Vec<String>,
     pub servers: Vec<Server>,
-    peer_deletions: HashSet<(String, String)>,
-    operation_id: Option<String>,
+    individual_files: bool,
 }
 
 impl<'a> Ctx<'a> {
@@ -194,8 +194,7 @@ impl<'a> Ctx<'a> {
             roots: files::load_roots(&state.db).await?,
             companions: state.sidecar_extensions(),
             servers: registry::servers(state).await?,
-            peer_deletions: HashSet::new(),
-            operation_id: None,
+            individual_files: matches!(principal, Principal::Peer { .. }),
         })
     }
 
@@ -206,40 +205,95 @@ impl<'a> Ctx<'a> {
         operation_id: &str,
     ) -> AppResult<Self> {
         let mut ctx = Self::new(state, principal, allow_owner_transfer).await?;
-        ctx.operation_id = Some(operation_id.to_owned());
         if matches!(principal, Principal::Peer { .. } | Principal::Admin { .. }) {
             let peer_id = match principal {
                 Principal::Peer { peer_id } => Some(peer_id.as_str()),
                 _ => None,
             };
-            let deletions: Vec<(String, String, String)> = sqlx::query_as(
-                "SELECT p.share_id,p.to_path,i.action_json FROM pending_peer_ops p
-                 JOIN operation_items i ON i.operation_id=p.operation_id AND i.idx=p.idx
-                 WHERE p.operation_id=$1 AND p.kind='delete'
-                 AND (p.peer_id=$2 OR ($3 AND EXISTS(SELECT 1 FROM conflicts c WHERE
-                    c.id=p.conflict_id AND c.peer_id=p.peer_id AND c.status='resolving'
-                    AND (c.remote_json::jsonb)->>'deleted'='true')))",
+            let work: Vec<(String, String, String, Option<String>, String)> = sqlx::query_as(
+                "SELECT share_id,rel_path,desired_json,expected_json,peer_id FROM sync_work
+                 WHERE operation_id=$1",
             )
             .bind(operation_id)
-            .bind(peer_id)
-            .bind(matches!(principal, Principal::Admin { .. }))
             .fetch_all(&state.db)
             .await?;
-            let shares = crate::peers::shares(state).await?;
-            for (share_id, path, action) in deletions {
-                let share = shares.iter().find(|s| s.id == share_id).ok_or_else(|| {
+            if !work.is_empty() {
+                ctx.individual_files = true;
+                let [(share_id, path, desired, expected, owner)] = work.as_slice() else {
+                    return Err(AppError::conflict(
+                        "peer_deletion_changed",
+                        "a sync operation must have exactly one desired work record",
+                    ));
+                };
+                let desired: Entry = serde_json::from_str(desired)?;
+                if peer_id.is_some_and(|peer| peer != owner) {
+                    return Err(AppError::conflict(
+                        "peer_deletion_changed",
+                        "the sync work belongs to another peer",
+                    ));
+                }
+                if !desired.deleted {
+                    return Ok(ctx);
+                }
+                if desired.path != *path {
+                    return Err(AppError::conflict(
+                        "peer_deletion_changed",
+                        "the desired deletion must name the exact work entry",
+                    ));
+                }
+                let expected: Entry =
+                    serde_json::from_str(expected.as_deref().ok_or_else(|| {
+                        AppError::conflict(
+                            "peer_deletion_changed",
+                            "deletion requires an expected local entry",
+                        )
+                    })?)?;
+                if expected.path != *path || expected.deleted {
+                    return Err(AppError::conflict(
+                        "peer_deletion_changed",
+                        "deletion requires the exact live local entry",
+                    ));
+                }
+                let shares = crate::peers::shares(state).await?;
+                let share = shares.iter().find(|s| &s.id == share_id).ok_or_else(|| {
                     AppError::conflict("share_disabled", "the deletion share is unavailable")
                 })?;
-                let source = share.location(&path)?;
-                let action: OperationAction = serde_json::from_str(&action)?;
-                if !matches!(action, OperationAction::Trash { source: ref actual, .. } if *actual == source)
+                if !share.enabled || !share.peer_ids.contains(owner) {
+                    return Err(AppError::conflict(
+                        "share_disabled",
+                        "the deletion share is not enabled for this peer",
+                    ));
+                }
+                let source = share.location(path)?;
+                let actions: Vec<String> = sqlx::query_scalar(
+                    "SELECT action_json FROM operation_items WHERE operation_id=$1 ORDER BY idx",
+                )
+                .bind(operation_id)
+                .fetch_all(&state.db)
+                .await?;
+                if actions.len() != 1
+                    || !match (
+                        expected.kind,
+                        serde_json::from_str::<OperationAction>(&actions[0])?,
+                    ) {
+                        (Kind::File, OperationAction::Trash { source: actual, .. }) => {
+                            actual == source
+                        }
+                        (
+                            Kind::Directory,
+                            OperationAction::TrashFolder {
+                                source: actual,
+                                expected_entries: Some(entries),
+                            },
+                        ) => actual == source && entries.is_empty(),
+                        _ => false,
+                    }
                 {
                     return Err(AppError::conflict(
                         "peer_deletion_changed",
                         "the announced deletion does not match its managed action",
                     ));
                 }
-                ctx.peer_deletions.insert((source.root_id, source.path));
             }
         }
         Ok(ctx)
@@ -528,9 +582,7 @@ async fn plan_move_file(
     }
     let src_name = src_rel.name().unwrap_or_default().to_owned();
     let dst_name = dst_rel.name().unwrap_or_default().to_owned();
-    if is_companion_name(&src_name, &ctx.companions)
-        && !matches!(ctx.principal, Principal::Peer { .. })
-    {
+    if is_companion_name(&src_name, &ctx.companions) && !ctx.individual_files {
         plan.block(
             "not_an_original",
             "move the original file; its sidecars follow automatically",
@@ -546,7 +598,7 @@ async fn plan_move_file(
         return Ok(());
     }
 
-    // The group: original first, then companions.
+    // User operations move the group; sync work owns only its individually announced file.
     let mut group: Vec<(String, String, FileRole, bool)> = vec![(
         src_name.clone(),
         dst_name.clone(),
@@ -554,9 +606,11 @@ async fn plan_move_file(
             .map_or(FileRole::Original, |role| role_of(&role)),
         false,
     )];
-    for c in companions_of(&src_name, &sibling_names(&src_dir), &ctx.companions) {
-        let new_name = renamed_companion(&c.name, &src_name, &dst_name);
-        group.push((c.name.clone(), new_name, role_of(&c.role), c.shared));
+    if !ctx.individual_files {
+        for c in companions_of(&src_name, &sibling_names(&src_dir), &ctx.companions) {
+            let new_name = renamed_companion(&c.name, &src_name, &dst_name);
+            group.push((c.name.clone(), new_name, role_of(&c.role), c.shared));
+        }
     }
     // Names leaving the source folder don't block a rename within it (case-only renames).
     let leaving: HashSet<String> = if same_dir {
@@ -971,16 +1025,8 @@ async fn trash_fingerprint(path: PathBuf) -> AppResult<(String, String)> {
 }
 
 pub(crate) fn folder_inventory(path: &Path) -> io::Result<Vec<TrashEntry>> {
-    folder_inventory_with_limit(path, None)
-}
-
-pub(crate) fn folder_inventory_bounded(path: &Path, limit: usize) -> io::Result<Vec<TrashEntry>> {
-    folder_inventory_with_limit(path, Some(limit))
-}
-
-fn folder_inventory_with_limit(path: &Path, limit: Option<usize>) -> io::Result<Vec<TrashEntry>> {
     let mut inventory = Vec::new();
-    super::tree::walk(path, limit, |entry| {
+    super::tree::walk(path, None, |entry| {
         inventory.push(TrashEntry {
             name: entry.name,
             sha256: entry.sha256,
@@ -1115,21 +1161,15 @@ async fn plan_trash(
     }
     let trash_id = crate::crypto::new_id("trash");
     let quarantine = |r: &RelPath| format!("{TRASH_DIR}/{trash_id}/{r}");
-    let announced_only = ctx
-        .peer_deletions
-        .contains(&(source.root_id.clone(), source.path.clone()));
-    let role = if announced_only {
+    let announced_only = ctx.individual_files;
+    let role = if announced_only && !folder {
         ism_core::sidecar::companion_role(rel.name().unwrap_or_default(), &ctx.companions)
             .map_or(FileRole::Original, |role| role_of(&role))
     } else {
         FileRole::Original
     };
     let mut moved: Vec<(RelPath, FileRole)> = vec![(rel.clone(), role)];
-    if !folder
-        && !ctx
-            .peer_deletions
-            .contains(&(source.root_id.clone(), source.path.clone()))
-    {
+    if !folder && !announced_only {
         let name = rel.name().unwrap_or_default();
         if is_companion_name(name, &ctx.companions) {
             plan.block(
@@ -1161,19 +1201,6 @@ async fn plan_trash(
         let to = root.abs(&to_rel)?;
         if folder {
             inventory = load_folder_inventory(from.clone()).await?;
-            if let Some(operation_id) = &ctx.operation_id
-                && let Some(reviewed) =
-                    crate::peers::admin::reviewed_trash_inventory(ctx.state, operation_id, source)
-                        .await?
-            {
-                if inventory != reviewed {
-                    plan.block(
-                        "revision_changed",
-                        "folder contents changed after review; review the conflict again",
-                    );
-                }
-                inventory = reviewed;
-            }
             if let TrashExpect::Entries(Some(expected)) = &expect {
                 let path = from.clone();
                 let actual = tokio::task::spawn_blocking(move || folder_revisions(&path))

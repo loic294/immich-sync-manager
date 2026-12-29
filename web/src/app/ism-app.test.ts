@@ -127,9 +127,8 @@ describe('ism-app', () => {
         } as never;
       if (path === '/api/admin/operations/background')
         return { current: [], history: [], total: 0, observed_at: '', warnings: [] } as never;
-      if (path === '/api/admin/operations/page' || path === '/api/admin/recovery/page')
-        return { rows: [], total: 0 } as never;
-      if (path === '/api/admin/conflicts' || path === '/api/admin/mappings') return [] as never;
+      if (path === '/api/admin/operations/page') return { rows: [], total: 0 } as never;
+      if (path === '/api/admin/mappings') return [] as never;
       throw new Error(`unexpected GET ${path}`);
     });
     const app = await mount('ism-app', { routes });
@@ -181,14 +180,16 @@ describe('ism-app', () => {
     await until(() => expect(app.querySelector('ism-blocker-banners')).toBeNull());
   });
 
-  it('opens sync issues from background activity and navigates to Conflicts', async () => {
+  it('opens incoming sync decisions from background activity without a legacy conflicts page', async () => {
+    displayedBlockers.value = [];
+    displayedAttentionError.value = false;
     const activity: BackgroundActivity = {
       id: 'blocked-transfer',
-      task_key: 'transfer:example',
-      title: 'Peer file transfer queue',
+      task_key: 'sync-work:example',
+      title: 'Incoming sync needs a decision',
       resource: 'Example share',
       status: 'blocked',
-      phase: 'peer publication waits for a dependent inbox effect',
+      phase: 'Review the affected item in Sync.',
       done: 0,
       total: null,
       unit: 'files',
@@ -207,6 +208,8 @@ describe('ism-app', () => {
       if (path === '/api/admin/session')
         return { ...BASE, authenticated: true, username: 'admin' } as never;
       if (path === '/api/admin/overview') return undefined as never;
+      if (path === '/api/admin/attention')
+        return { completeness: 'complete', warnings: [], coverage: [], items: [] } as never;
       if (path === '/api/admin/operations/background')
         return {
           current: [activity],
@@ -217,21 +220,6 @@ describe('ism-app', () => {
         } as never;
       if (path === '/api/admin/sync') return { allowed_now: true, override_active: null } as never;
       if (path === '/api/admin/sync/schedule') return { timezone: 'UTC', windows: [] } as never;
-      if (path === '/api/admin/recovery/page')
-        return {
-          rows: [
-            {
-              target: { kind: 'conflict', id: 'conflict-1', peer_id: null },
-              title: 'photo.jpg',
-              state: 'needs_decision',
-              code: 'choose_version',
-              detail: null,
-              can_fix: false,
-            },
-          ],
-          total: 1,
-        } as never;
-      if (path === '/api/admin/conflicts') return [] as never;
       if (path.endsWith('/page')) return { rows: [], total: 0 } as never;
       if (
         path === '/api/admin/sync/overrides' ||
@@ -253,12 +241,8 @@ describe('ism-app', () => {
       expect(app.querySelector('#sync-tab-attention')?.getAttribute('aria-selected')).toBe('true'),
     );
     expect(window.location.pathname + window.location.search).toBe('/sync?view=attention');
-    expect(app.querySelector('ism-recovery-list')).not.toBeNull();
-    await until(() =>
-      expect(app.querySelector('ism-recovery-list a[href="/conflicts"]')).not.toBeNull(),
-    );
-    app.querySelector<HTMLAnchorElement>('ism-recovery-list a[href="/conflicts"]')?.click();
-    await until(() => expect(app.querySelector('ism-conflicts-page')).not.toBeNull());
-    expect(window.location.pathname).toBe('/conflicts');
+    expect(app.querySelector('ism-sync-page table')).not.toBeNull();
+    expect(app.querySelector('ism-recovery-list')).toBeNull();
+    expect(app.querySelector('a[href="/conflicts"]')).toBeNull();
   });
 });

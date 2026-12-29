@@ -15,8 +15,9 @@ relying on it, and keep backups.
   batches by Open Photo Manager or the local app, with progress streamed back. Asset IDs, albums
   and favorites are preserved, rather than treating moves as deletes and new files.
 - **Peer sync between instances.** Several ISM instances (each next to its own Immich) replicate
-  chosen folders over a private network such as Netbird: management events right away, file contents
-  during allowed hours, conflicts resolved in the UI.
+  chosen folders over a private network such as Netbird. Independent inventory comparisons drive
+  durable, verified work; file contents respect allowed hours. Concurrent file versions are both
+  preserved automatically instead of stopping a share behind a conflict.
 
 ## Maintenance barrier
 
@@ -134,13 +135,16 @@ HTTP polling fallback. See [WebSocket troubleshooting](docs/install.md#live-upda
 for proxy configuration and connection checks. The existing SSE
 endpoints remain available to API clients.
 
-Sync has **Active & queued**, **Sync issues**, and **Completed syncs** tabs. Downloads currently
-running and managed publication operations come first, followed by queued files in FIFO order;
-offline peers, retry delays and transfer-hour restrictions can defer individual files. Completed
-history starts with this version and is retained in ISM's database. Thumbnails come from Immich,
-including video thumbnails; unindexed or unavailable previews display a file-type icon. Source-folder and sidecar inspection
-requires both peers to run a version supporting activity previews. Configure allowed hours and
-temporary overrides under **Hours & overrides**.
+Sync has **Active & queued**, **Sync issues**, and **Completed syncs** tabs. One work record follows
+each desired revision through staging, managed publication and verification. Offline peers, retry
+delays, transfer-hour restrictions and explicit dependencies defer individual files, not an entire
+share. Configure allowed hours and temporary overrides under **Hours & overrides**.
+
+This version requires a **fresh synchronization baseline on both instances**. It preserves files,
+trash, pairings, mappings and configuration, but does not resume the former event, transfer,
+conflict or recovery queues. Unfinished library mutations must pass cutover verification first.
+The inactive `sync_archive` schema is diagnostic history only. Upgrade both peers together:
+the replacement protocol is `/api/peer/v2`, with no legacy protocol fallback.
 
 Operations show background work, grouped blockers, and live per-action file and Immich steps.
 Waiting activities show two badges: the waiting reason and a link to the blocking operation

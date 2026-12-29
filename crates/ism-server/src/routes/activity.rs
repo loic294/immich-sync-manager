@@ -19,7 +19,6 @@ use crate::error::{AppError, AppResult};
 use crate::files;
 use crate::immich::registry;
 use crate::ops;
-use crate::peers::net;
 use crate::state::{AppState, ServerEvent};
 
 pub fn router() -> Router<AppState> {
@@ -33,12 +32,6 @@ pub fn router() -> Router<AppState> {
         .route("/sync/page", get(sync))
         .route("/sync/files", get(sync_files))
         .route("/sync/thumbnail", get(sync_thumbnail))
-        .route("/recovery/page", get(recovery_page))
-        .route("/recovery/versions", get(recovery_versions))
-        .route("/recovery/versions/batch", post(recovery_versions_batch))
-        .route("/recovery/preview", get(recovery_preview))
-        .route("/recovery/decisions", post(recovery_decisions))
-        .route("/recovery", post(recover))
 }
 
 pub(super) fn live_reads() -> Router<AppState> {
@@ -48,9 +41,6 @@ pub(super) fn live_reads() -> Router<AppState> {
         .route("/operations/background", get(background))
         .route("/operations/{id}/detail", get(operation_detail))
         .route("/sync/page", get(sync))
-        .route("/recovery/page", get(recovery_page))
-        .route("/recovery/versions", get(recovery_versions))
-        .route("/recovery/versions/batch", post(recovery_versions_batch))
 }
 
 #[derive(Default, Deserialize)]
@@ -261,114 +251,18 @@ async fn operation_detail(
         })
         .collect::<Result<Vec<_>, _>>()?;
     Ok(Json(OperationDetail {
-        recovery: crate::peers::recovery::get(&state, ism_core::dto::RecoveryKind::Operation, &id)
-            .await?,
         operation,
         activity,
         tasks,
     }))
 }
 
-#[derive(Default, Deserialize)]
-#[serde(default)]
-struct RecoveryPageQuery {
-    limit: Option<i64>,
-    offset: Option<i64>,
-    share: String,
-    folder: String,
-    issue_type: String,
-    status: String,
-    kind: String,
-}
-
-async fn recovery_page(
-    State(state): State<AppState>,
-    Admin(_): Admin,
-    Query(q): Query<RecoveryPageQuery>,
-) -> AppResult<Json<ism_core::dto::RecoveryPage>> {
-    let (limit, offset) = PageQuery {
-        limit: q.limit,
-        offset: q.offset,
-        ..Default::default()
-    }
-    .bounds()?;
-    let filter = crate::peers::recovery_filters::RecoveryFilter {
-        share: q.share,
-        folder: q.folder,
-        issue_type: q.issue_type,
-        status: q.status,
-        kind: q.kind,
-    };
-    Ok(Json(
-        crate::peers::recovery::page_filtered(&state, limit, offset, &filter).await?,
-    ))
-}
-
-async fn recover(
-    State(state): State<AppState>,
-    Admin(_): Admin,
-    Query(filter): Query<crate::peers::recovery_filters::RecoveryFilter>,
-    Json(input): Json<ism_core::dto::RecoveryBatchInput>,
-) -> AppResult<Json<ism_core::dto::RecoveryBatchResult>> {
-    Ok(Json(
-        crate::peers::recovery::submit_filtered(&state, input, &filter).await?,
-    ))
-}
-
-async fn recovery_versions(
-    State(state): State<AppState>,
-    Admin(_): Admin,
-    Query(query): Query<crate::peers::versions::Query>,
-) -> AppResult<Json<ism_core::dto::RecoveryVersions>> {
-    Ok(Json(
-        crate::peers::versions::get_bounded(&state, &query.target()).await?,
-    ))
-}
-
-async fn recovery_versions_batch(
-    State(state): State<AppState>,
-    Admin(_): Admin,
-    Json(input): Json<ism_core::dto::RecoveryBatchInput>,
-) -> AppResult<Json<ism_core::dto::RecoveryVersionsBatch>> {
-    crate::peers::versions::validate_batch(&input)?;
-    Ok(Json(
-        crate::peers::versions::get_batch(&state, &input.targets).await?,
-    ))
-}
-
-async fn recovery_preview(
-    State(state): State<AppState>,
-    Admin(_): Admin,
-    Query(query): Query<crate::peers::versions::PreviewQuery>,
-) -> AppResult<Response> {
-    crate::peers::versions::preview(&state, &query).await
-}
-
-async fn recovery_decisions(
-    State(state): State<AppState>,
-    Admin(_): Admin,
-    Json(input): Json<ism_core::dto::RecoveryDecisionInput>,
-) -> AppResult<Json<ism_core::dto::RecoveryBatchResult>> {
-    Ok(Json(
-        crate::peers::recovery::submit_decisions(&state, input).await?,
-    ))
-}
 async fn mark_handled(
     State(state): State<AppState>,
     Admin(_): Admin,
     Path(id): Path<String>,
 ) -> AppResult<Response> {
     let op = ops::load(&state, &id).await?.0;
-    crate::peers::recovery::discover(&state).await?;
-    if crate::peers::recovery::get(&state, ism_core::dto::RecoveryKind::Operation, &id)
-        .await?
-        .is_some_and(|recovery| !recovery.can_dismiss)
-    {
-        return Err(AppError::conflict(
-            "recovery_not_exhausted",
-            "recovery must finish before this issue can be dismissed",
-        ));
-    }
     if !matches!(
         op.status,
         OperationStatus::Failed | OperationStatus::Partial | OperationStatus::RecoveryRequired
@@ -396,11 +290,12 @@ async fn sync(
     let (limit, offset) = q.bounds()?;
     let status = match q.status.as_deref() {
         None | Some("active") => "active",
+        Some("attention") => "attention",
         Some("completed") => "completed",
         _ => {
             return Err(AppError::bad_request(
                 "invalid_status",
-                "use active or completed",
+                "use active, attention or completed",
             ));
         }
     };
@@ -574,66 +469,16 @@ pub(crate) async fn image_response(mut response: reqwest::Response) -> AppResult
     Ok(([(header::CONTENT_TYPE, content_type)], bytes).into_response())
 }
 
-async fn remote_file(
-    state: &AppState,
-    peer_id: &str,
-    endpoint: &str,
-    q: &SyncFileQuery,
-) -> AppResult<reqwest::Response> {
-    let peer = net::peer(state, peer_id).await?;
-    // Verify that this peer is allowed to see the same share before proxying.
-    shared_location(state, Some(peer_id), q).await?;
-    let query = reqwest::Url::parse_with_params(
-        "http://ism.example",
-        [("share", &q.share), ("path", &q.path)],
-    )
-    .map_err(AppError::internal)?;
-    let path = format!(
-        "/api/peer/v1/{endpoint}?{}",
-        query.query().unwrap_or_default()
-    );
-    let response = net::request(
-        state,
-        &peer.url,
-        &peer.secret,
-        reqwest::Method::GET,
-        &path,
-        None,
-    )
-    .send()
-    .await
-    .map_err(|e| AppError::conflict("peer_unreachable", net::net_error(&e)))?;
-    if !response.status().is_success() {
-        let status = response.status();
-        let error: serde_json::Value = response.json().await.map_err(AppError::internal)?;
-        if status == reqwest::StatusCode::NOT_FOUND && error["error"]["code"] == "not_found" {
-            return Err(AppError::not_found(
-                "this file is no longer at its recorded path",
-            ));
-        }
-        return Err(AppError::conflict(
-            "peer_preview_unavailable",
-            format!(
-                "The peer preview is unavailable (HTTP {}).",
-                status.as_u16()
-            ),
-        ));
-    }
-    Ok(response)
-}
-
 async fn sync_files(
     State(state): State<AppState>,
     Admin(_): Admin,
     Query(q): Query<SyncFileQuery>,
 ) -> AppResult<Json<SyncFileDetails>> {
-    if let Some(peer_id) = &q.peer_id {
-        let details = remote_file(&state, peer_id, "file-info", &q)
-            .await?
-            .json()
-            .await
-            .map_err(AppError::internal)?;
-        return Ok(Json(details));
+    if q.peer_id.is_some() {
+        return Err(AppError::conflict(
+            "remote_details_unavailable",
+            "Peer file previews are not part of the inventory protocol.",
+        ));
     }
     let location = shared_location(&state, None, &q).await?;
     Ok(Json(file_details(&state, &location).await?))
@@ -644,9 +489,11 @@ async fn sync_thumbnail(
     Admin(_): Admin,
     Query(q): Query<SyncFileQuery>,
 ) -> AppResult<Response> {
-    if let Some(peer_id) = &q.peer_id {
-        let response = remote_file(&state, peer_id, "thumbnail", &q).await?;
-        return image_response(response).await;
+    if q.peer_id.is_some() {
+        return Err(AppError::conflict(
+            "remote_preview_unavailable",
+            "Peer file previews are not part of the inventory protocol.",
+        ));
     }
     let location = shared_location(&state, None, &q).await?;
     thumbnail(&state, &location).await

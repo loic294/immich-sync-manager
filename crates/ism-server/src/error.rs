@@ -15,7 +15,6 @@ pub struct AppError {
     status: StatusCode,
     code: Cow<'static, str>,
     message: String,
-    io_kind: Option<std::io::ErrorKind>,
     diagnostic: Option<String>,
 }
 
@@ -25,7 +24,6 @@ impl AppError {
             status,
             code: Cow::Borrowed(code),
             message: message.into(),
-            io_kind: None,
             diagnostic: None,
         }
     }
@@ -63,7 +61,6 @@ impl AppError {
             status,
             code: Cow::Owned(code),
             message,
-            io_kind: None,
             diagnostic: None,
         }
     }
@@ -104,10 +101,6 @@ impl AppError {
 
     pub fn message(&self) -> &str {
         &self.message
-    }
-
-    pub(crate) fn io_kind(&self) -> Option<std::io::ErrorKind> {
-        self.io_kind
     }
 
     pub(crate) fn with_diagnostic(mut self, cause: impl fmt::Display) -> Self {
@@ -201,10 +194,7 @@ impl From<sqlx::Error> for AppError {
 
 impl From<std::io::Error> for AppError {
     fn from(e: std::io::Error) -> Self {
-        let kind = e.kind();
-        let mut error = Self::internal(e);
-        error.io_kind = Some(kind);
-        error
+        Self::internal(e)
     }
 }
 

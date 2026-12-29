@@ -161,10 +161,6 @@ impl Fixture {
         .execute(&self.state.db)
         .await
         .unwrap();
-        sqlx::query(
-            "INSERT INTO pending_peer_ops(operation_id,idx,share_id,kind,to_path,vv_json,peer_id)
-             VALUES('op-1',0,'share-1','publish','moved/photo.jpg','{\"peer-instance\":1}','peer-1')",
-        ).execute(&self.state.db).await.unwrap();
         let source = self.base.join("photo.jpg");
         let hash = files::sha256_file(&source).unwrap();
         let size = fs::metadata(&source).unwrap().len();
@@ -195,6 +191,18 @@ impl Fixture {
         .execute(&self.state.db)
         .await
         .unwrap();
+        sqlx::query(
+            "INSERT INTO sync_work(id,operation_id,share_id,rel_path,source_path,desired_json,
+                expected_json,mapping_json,peer_id,upload_id,kind,phase,next_attempt_at,created_at,updated_at)
+             VALUES('work-1','op-1','share-1','moved/photo.jpg','moved/photo.jpg',$1,
+                NULL,'{}','peer-1','up-1','copy','verifying',$2,$2,$2)",
+        )
+        .bind(json!({
+            "path":"moved/photo.jpg","kind":"file","sha256":hash,"size":size,
+            "mtime_ns":0,"deleted":false,"vv":{"peer-instance":1},
+            "move_from":null,"move_vv":null,
+        }).to_string())
+        .bind(db::now()).execute(&self.state.db).await.unwrap();
         let root = files::root(&self.state.db, "root-1").await.unwrap();
         let staged = plan::staging_dir(&root, "up-1").unwrap().join("0");
         fs::create_dir_all(staged.parent().unwrap()).unwrap();
@@ -277,544 +285,6 @@ impl Fixture {
             .await
             .unwrap();
     }
-
-    async fn folder_restore(&self, retained_journal: bool) -> Vec<String> {
-        use ism_core::dto::{CreateUpload, OnConflict, OperationRequest, UploadFileSpec};
-        sqlx::query(
-            "INSERT INTO peers(id,name,url,instance_id,secret_enc,status,created_at)
-             VALUES('peer-1','Synthetic peer','https://peer.example','peer-instance',$1,'offline',$2)",
-        )
-        .bind(self.state.secrets.encrypt(crate::peers::net::SECRET_PURPOSE, "synthetic-key").unwrap())
-        .bind(db::now()).execute(&self.state.db).await.unwrap();
-        sqlx::query(
-            "INSERT INTO shares(id,name,root_id,path,peer_ids_json,enabled)
-             VALUES('share-1','Synthetic share','root-1','','[\"peer-1\"]',TRUE)",
-        )
-        .execute(&self.state.db)
-        .await
-        .unwrap();
-        let request = serde_json::to_string(&OperationRequest {
-            idempotency_key: "synthetic-folder".into(),
-            label: None,
-            actions: vec![self.action.clone()],
-            allow_owner_transfer: false,
-            allow_partial: false,
-        })
-        .unwrap();
-        sqlx::query(
-            "UPDATE operations SET principal='peer:peer-1',source='peer',request_json=$1 WHERE id='op-1'",
-        ).bind(&request).execute(&self.state.db).await.unwrap();
-        let root = files::root(&self.state.db, "root-1").await.unwrap();
-        let mut directories = Vec::new();
-        let mut contents = Vec::new();
-        let mut uploads = BTreeMap::new();
-        for entry in plan::folder_inventory(&self.base.join("album")).unwrap() {
-            let remote = if entry.name.is_empty() {
-                "moved/album".to_owned()
-            } else {
-                format!("moved/album/{}", entry.name)
-            };
-            let Some(hash) = entry.sha256 else {
-                directories.push(remote);
-                continue;
-            };
-            let old = self.base.join("album").join(&entry.name);
-            let size = fs::metadata(&old).unwrap().len();
-            let upload_id = format!("restore-{}", uploads.len());
-            let rel = files::parse_rel(&format!("album/{}", entry.name)).unwrap();
-            let spec = CreateUpload {
-                idempotency_key: None,
-                target: Location {
-                    root_id: "root-1".into(),
-                    path: rel.parent().unwrap().to_string(),
-                },
-                files: vec![UploadFileSpec {
-                    name: entry.name.rsplit('/').next().unwrap().into(),
-                    role: if entry.name.ends_with(".xmp") {
-                        FileRole::Sidecar
-                    } else {
-                        FileRole::Original
-                    },
-                    size,
-                    sha256: hash.clone(),
-                    expected_revision: None,
-                    expected_sha256: None,
-                }],
-                provenance: None,
-                on_conflict: OnConflict::Fail,
-                existing_original: None,
-            };
-            sqlx::query(
-                "INSERT INTO uploads(id,principal,request_json,status,created_at)
-                 VALUES($1,'peer:peer-1',$2,'receiving',$3)",
-            )
-            .bind(&upload_id)
-            .bind(serde_json::to_string(&spec).unwrap())
-            .bind(db::now())
-            .execute(&self.state.db)
-            .await
-            .unwrap();
-            let stage = plan::staging_dir(&root, &upload_id).unwrap().join("0");
-            fs::create_dir_all(stage.parent().unwrap()).unwrap();
-            fs::rename(old, stage).unwrap();
-            contents.push(json!({
-                "path":remote,"sha256":hash,"size":size,
-                "vv":{"peer-instance":1},"download":true,
-            }));
-            uploads.insert(remote, upload_id);
-        }
-        fs::remove_dir_all(self.base.join("album")).unwrap();
-        let manifest = json!({
-            "operation_id":"op-1","share_id":"share-1","peer_id":"peer-1",
-            "original_request":request,"source":"album","target":"moved/album",
-            "remote":{
-                "destination":"moved/album","location":"moved/album",
-                "version":{"peer-instance":1},"source":"album",
-                "event_identity":["peer-instance",1],"files":contents,
-                "directories":directories,
-            },
-            "uploads":uploads,
-        });
-        sqlx::query(
-            "INSERT INTO pending_peer_ops(operation_id,idx,share_id,kind,vv_json,peer_id)
-             VALUES('folder-restore:op-1',0,'share-1','folder_restore',$1,'peer-1')",
-        )
-        .bind(manifest.to_string())
-        .execute(&self.state.db)
-        .await
-        .unwrap();
-        if !retained_journal {
-            sqlx::query("UPDATE operation_items SET journal_json=NULL,progress_json=NULL,status='failed' WHERE operation_id='op-1'")
-                .execute(&self.state.db).await.unwrap();
-            sqlx::query("UPDATE operations SET status='failed' WHERE id='op-1'")
-                .execute(&self.state.db)
-                .await
-                .unwrap();
-        }
-        uploads.into_values().collect()
-    }
-}
-
-#[tokio::test]
-async fn folder_resume_rejects_reopened_or_superseded_manifest_before_mutating() {
-    for empty in [false, true] {
-        let fixture = Fixture::new(true, false).await;
-        if empty {
-            fs::remove_file(fixture.base.join("album/nested/photo.jpg")).unwrap();
-            fs::remove_file(fixture.base.join("album/nested/photo.jpg.xmp")).unwrap();
-        }
-        let uploads = fixture.folder_restore(false).await;
-        assert_eq!(uploads.is_empty(), empty);
-        let before: String = sqlx::query_scalar(
-            "SELECT vv_json FROM pending_peer_ops WHERE operation_id='folder-restore:op-1'",
-        )
-        .fetch_one(&fixture.state.db)
-        .await
-        .unwrap();
-        sqlx::query(
-            "INSERT INTO conflicts(id,share_id,rel_path,kind,detail,local_json,remote_json,remote_vv_json,peer_id,status,created_at)
-             VALUES('cf-test','share-1','moved/album','folder_restore','Synthetic changed evidence','{}','{}','{}','peer-1','open',$1)",
-        )
-        .bind(db::now())
-        .execute(&fixture.state.db)
-        .await
-        .unwrap();
-        sqlx::query(
-            "UPDATE pending_peer_ops SET conflict_id='cf-test',
-             vv_json=((vv_json::jsonb) || jsonb_build_object('conflict_id','cf-test','evidence_generation',1,
-                'generations',jsonb_build_array(jsonb_build_object(
-                    'resolution','keep_both','remote',(vv_json::jsonb)->'remote'))))::text
-             WHERE operation_id='folder-restore:op-1'",
-        )
-        .execute(&fixture.state.db)
-        .await
-        .unwrap();
-        let reopened: String = sqlx::query_scalar(
-            "SELECT vv_json FROM pending_peer_ops WHERE operation_id='folder-restore:op-1'",
-        )
-        .fetch_one(&fixture.state.db)
-        .await
-        .unwrap();
-        for expected in [&before, &reopened] {
-            assert!(
-                resume_recovered_folder_operation_for_plan(&fixture.state, "op-1", expected)
-                    .await
-                    .is_err(),
-                "superseded or open evidence must not authorize resume; empty={empty}"
-            );
-            assert!(!fixture.base.join("album").exists());
-            assert!(!fixture.base.join("moved/album").exists());
-            let operation: String =
-                sqlx::query_scalar("SELECT status FROM operations WHERE id='op-1'")
-                    .fetch_one(&fixture.state.db)
-                    .await
-                    .unwrap();
-            assert_eq!(operation, "failed");
-        }
-        sqlx::query(
-            "UPDATE pending_peer_ops SET conflict_id=NULL,vv_json=$1 WHERE operation_id='folder-restore:op-1'",
-        )
-        .bind(&before)
-        .execute(&fixture.state.db)
-        .await
-        .unwrap();
-        sqlx::query("DELETE FROM conflicts WHERE id='cf-test'")
-            .execute(&fixture.state.db)
-            .await
-            .unwrap();
-        for upload in &uploads {
-            assert!(
-                recover_folder_prerequisite_upload_for_plan(
-                    &fixture.state,
-                    "op-1",
-                    upload,
-                    &before
-                )
-                .await
-                .unwrap()
-            );
-        }
-        assert!(
-            resume_recovered_folder_operation_for_plan(&fixture.state, "op-1", &before)
-                .await
-                .unwrap()
-        );
-        assert!(fixture.base.join("moved/album/nested/empty").is_dir());
-        if !empty {
-            assert_eq!(
-                fs::read(fixture.base.join("moved/album/nested/photo.jpg")).unwrap(),
-                b"synthetic photo"
-            );
-        }
-    }
-}
-
-#[tokio::test]
-async fn authenticated_folder_prerequisites_resume_the_original_after_restart() {
-    for retained_journal in [false, true] {
-        let mut fixture = Fixture::new(true, false).await;
-        let uploads = fixture.folder_restore(retained_journal).await;
-        for upload in &uploads {
-            assert!(
-                recover_folder_prerequisite_upload(&fixture.state, "op-1", upload)
-                    .await
-                    .unwrap()
-            );
-            fixture.assert_waiting().await;
-        }
-        fixture.restart().await;
-        for upload in &uploads {
-            assert!(
-                recover_folder_prerequisite_upload(&fixture.state, "op-1", upload)
-                    .await
-                    .unwrap()
-            );
-        }
-        assert!(
-            resume_recovered_folder_operation(&fixture.state, "op-1")
-                .await
-                .unwrap()
-        );
-        assert!(!fixture.base.join("album").exists());
-        assert_eq!(
-            fs::read(fixture.base.join("moved/album/nested/photo.jpg")).unwrap(),
-            b"synthetic photo"
-        );
-        assert!(fixture.base.join("moved/album/nested/empty").is_dir());
-        assert_eq!(
-            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM operations")
-                .fetch_one(&fixture.state.db)
-                .await
-                .unwrap(),
-            1
-        );
-        assert!(
-            resume_recovered_folder_operation(&fixture.state, "op-1")
-                .await
-                .unwrap()
-        );
-    }
-}
-
-#[tokio::test]
-async fn folder_prerequisite_restarts_between_filesystem_and_atomic_finalization() {
-    let mut fixture = Fixture::new(true, false).await;
-    let uploads = fixture.folder_restore(false).await;
-    fail_trigger(
-        &fixture.state.db,
-        "fail_restore_finalization",
-        "uploads",
-        "UPDATE OF status",
-        Some("NEW.status='committed'"),
-        "synthetic restoration interruption",
-    )
-    .await;
-    assert!(
-        recover_folder_prerequisite_upload(&fixture.state, "op-1", &uploads[0])
-            .await
-            .is_err()
-    );
-    let (_, _, _, evidence) = folder_parent(&fixture.state, "op-1").await.unwrap();
-    assert_eq!(evidence["folder_prerequisites"][0]["done"], false);
-    drop_fail_trigger(&fixture.state.db, "fail_restore_finalization", "uploads").await;
-    fixture.restart().await;
-    for upload in uploads {
-        assert!(
-            recover_folder_prerequisite_upload(&fixture.state, "op-1", &upload)
-                .await
-                .unwrap()
-        );
-    }
-    assert!(
-        resume_recovered_folder_operation(&fixture.state, "op-1")
-            .await
-            .unwrap()
-    );
-}
-
-#[tokio::test]
-async fn folder_restoration_refuses_tampering_foreign_references_and_unfinished_prerequisites() {
-    for corruption in ["stage", "foreign", "extra", "done"] {
-        let fixture = Fixture::new(true, false).await;
-        let uploads = fixture.folder_restore(true).await;
-        match corruption {
-            "stage" => {
-                let root = files::root(&fixture.state.db, "root-1").await.unwrap();
-                fs::write(
-                    plan::staging_dir(&root, &uploads[0]).unwrap().join("0"),
-                    b"changed",
-                )
-                .unwrap();
-            }
-            "foreign" => {
-                sqlx::query("UPDATE uploads SET principal='peer:foreign' WHERE id=$1")
-                    .bind(&uploads[0])
-                    .execute(&fixture.state.db)
-                    .await
-                    .unwrap();
-            }
-            "extra" => {
-                fs::create_dir(fixture.base.join("album")).unwrap();
-                fs::write(fixture.base.join("album/unknown.jpg"), b"unknown").unwrap();
-            }
-            "done" => {
-                for upload in &uploads {
-                    recover_folder_prerequisite_upload(&fixture.state, "op-1", upload)
-                        .await
-                        .unwrap();
-                }
-                fs::write(fixture.base.join("album/nested/photo.jpg"), b"changed").unwrap();
-            }
-            _ => unreachable!(),
-        }
-        assert!(
-            recover_folder_prerequisite_upload(&fixture.state, "op-1", &uploads[0])
-                .await
-                .is_err(),
-            "{corruption}"
-        );
-        assert!(
-            resume_recovered_folder_operation(&fixture.state, "op-1")
-                .await
-                .is_err(),
-            "{corruption}"
-        );
-        assert!(!fixture.base.join("moved/album").exists());
-        fixture.assert_waiting().await;
-    }
-}
-
-#[tokio::test]
-async fn empty_authenticated_folder_restoration_needs_no_upload_or_child() {
-    let fixture = Fixture::new(true, false).await;
-    fs::remove_file(fixture.base.join("album/nested/photo.jpg")).unwrap();
-    fs::remove_file(fixture.base.join("album/nested/photo.jpg.xmp")).unwrap();
-    assert!(fixture.folder_restore(false).await.is_empty());
-    assert!(
-        resume_recovered_folder_operation(&fixture.state, "op-1")
-            .await
-            .unwrap()
-    );
-    assert!(fixture.base.join("moved/album/nested/empty").is_dir());
-    assert!(!fixture.base.join("album").exists());
-}
-
-#[tokio::test]
-async fn redundant_folder_prerequisite_bytes_are_retained_without_trashing_assets() {
-    let mut fixture = Fixture::new(true, false).await;
-    let uploads = fixture.folder_restore(true).await;
-    let root = files::root(&fixture.state.db, "root-1").await.unwrap();
-    fs::create_dir_all(fixture.base.join("album/nested")).unwrap();
-    fs::copy(
-        plan::staging_dir(&root, &uploads[0]).unwrap().join("0"),
-        fixture.base.join("album/nested/photo.jpg"),
-    )
-    .unwrap();
-    for upload in &uploads {
-        recover_folder_prerequisite_upload(&fixture.state, "op-1", upload)
-            .await
-            .unwrap();
-    }
-    fixture.restart().await;
-    assert!(
-        resume_recovered_folder_operation(&fixture.state, "op-1")
-            .await
-            .unwrap()
-    );
-    let trash = fixture.trash().await;
-    assert_eq!(trash.len(), 1);
-    assert_eq!(fs::read(&trash[0].0).unwrap(), b"synthetic photo");
-    assert_eq!(trash[0].1, "[]");
-    assert!(trash[0].2.is_none());
-}
-
-#[tokio::test]
-async fn linked_folder_prerequisites_preserve_the_journaled_asset_and_original_hold() {
-    for valid_owner in [false, true] {
-        let server = MockServer::start().await;
-        let mut fixture = Fixture::new(true, false).await;
-        fixture.immich(&server).await;
-        sqlx::query(
-            "INSERT INTO immich_libraries(id,server_id,name,owner_user_id,import_paths_json,refreshed_at)
-             VALUES('library-1','server-1','Synthetic library','owner-1','[\"/library\"]',$1)",
-        ).bind(db::now()).execute(&fixture.state.db).await.unwrap();
-        let Some(Step::Api(effect)) = fixture.plan.steps.last_mut() else {
-            panic!("missing API effect")
-        };
-        let ApiKind::SyncMove {
-            source_path,
-            destination_path,
-            ..
-        } = &mut effect.kind
-        else {
-            panic!("wrong API effect")
-        };
-        *source_path = "/library/album/nested/photo.jpg".into();
-        *destination_path = "/library/moved/album/nested/photo.jpg".into();
-        journal(&fixture.state, "op-1", 0, &fixture.plan)
-            .await
-            .unwrap();
-        let uploads = fixture.folder_restore(true).await;
-        let published = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let asset_published = published.clone();
-        Mock::given(method("GET"))
-            .and(path("/api/assets/asset-1"))
-            .respond_with(move |_: &wiremock::Request| {
-                let asset_path = if asset_published.load(std::sync::atomic::Ordering::SeqCst) {
-                    "/library/moved/album/nested/photo.jpg"
-                } else {
-                    "/library/album/nested/photo.jpg"
-                };
-                ResponseTemplate::new(200).set_body_json(json!({
-                    "id":"asset-1","originalPath":asset_path,"libraryId":"library-1",
-                    "ownerId":if valid_owner {"owner-1"} else {"foreign-owner"},"isTrashed":false,
-                }))
-            })
-            .mount(&server)
-            .await;
-        let search_published = published.clone();
-        let references_published = published.clone();
-        Mock::given(method("POST"))
-            .and(path("/api/libraries/library-1/files/references"))
-            .respond_with(move |request: &wiremock::Request| {
-                let query: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
-                let asset_path = if references_published.load(std::sync::atomic::Ordering::SeqCst) {
-                    "/library/moved/album/nested/photo.jpg"
-                } else {
-                    "/library/album/nested/photo.jpg"
-                };
-                let assets = if query["path"] == asset_path {
-                    vec![json!({"id":"asset-1","originalPath":asset_path,"libraryId":"library-1",
-                        "ownerId":if valid_owner {"owner-1"} else {"foreign-owner"},"isTrashed":false})]
-                } else { vec![] };
-                ResponseTemplate::new(200).set_body_json(json!({"assets":assets,"sidecars":[],"nextCursor":null}))
-            }).mount(&server).await;
-        Mock::given(method("POST"))
-            .and(path("/api/search/metadata"))
-            .respond_with(move |_: &wiremock::Request| {
-                let asset_path = if search_published.load(std::sync::atomic::Ordering::SeqCst) {
-                    "/library/moved/album/nested/photo.jpg"
-                } else {
-                    "/library/album/nested/photo.jpg"
-                };
-                ResponseTemplate::new(200).set_body_json(json!({
-                    "assets":{"items":[{"id":"asset-1","originalPath":asset_path}]},
-                }))
-            })
-            .mount(&server)
-            .await;
-        Mock::given(method("GET"))
-            .and(path("/api/users/me"))
-            .respond_with(
-                ResponseTemplate::new(200).set_body_json(json!({"id":"owner-1","isAdmin":true})),
-            )
-            .mount(&server)
-            .await;
-        Mock::given(method("GET"))
-            .and(path("/api/api-keys/me"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "id":"synthetic-key","permissions":["library.update"],
-            })))
-            .mount(&server)
-            .await;
-        let move_published = published.clone();
-        Mock::given(method("POST"))
-            .and(path("/api/libraries/library-1/files/move"))
-            .and(wiremock::matchers::body_json(json!({
-                "sourcePath":"/library/album/nested/photo.jpg",
-                "destinationPath":"/library/moved/album/nested/photo.jpg","assetId":"asset-1",
-                "preserveSidecars":true,
-            })))
-            .respond_with(move |_: &wiremock::Request| {
-                move_published.store(true, std::sync::atomic::Ordering::SeqCst);
-                ResponseTemplate::new(200).set_body_json(json!({}))
-            })
-            .expect(if valid_owner { 1 } else { 0 })
-            .mount(&server)
-            .await;
-        if valid_owner {
-            for upload in uploads {
-                recover_folder_prerequisite_upload(&fixture.state, "op-1", &upload)
-                    .await
-                    .unwrap();
-            }
-            fixture.assert_waiting().await;
-            fixture.restart().await;
-            assert!(
-                resume_recovered_folder_operation(&fixture.state, "op-1")
-                    .await
-                    .unwrap()
-            );
-            let maintenance = registry::server(&fixture.state, "server-1")
-                .await
-                .unwrap()
-                .maintenance;
-            assert_eq!(maintenance.unresolved_recoveries, 0);
-            assert!(published.load(std::sync::atomic::Ordering::SeqCst));
-            assert!(
-                server
-                    .received_requests()
-                    .await
-                    .unwrap()
-                    .iter()
-                    .all(|request| !request.url.path().ends_with("/files/add"))
-            );
-        } else {
-            assert!(
-                recover_folder_prerequisite_upload(&fixture.state, "op-1", &uploads[0])
-                    .await
-                    .is_err()
-            );
-            fixture.assert_waiting().await;
-            let maintenance = registry::server(&fixture.state, "server-1")
-                .await
-                .unwrap()
-                .maintenance;
-            assert_eq!(maintenance.unresolved_recoveries, 1);
-            assert!(maintenance.queue_paused_by_ism);
-            assert!(!fixture.base.join("album").exists());
-        }
-    }
 }
 
 #[cfg(unix)]
@@ -832,6 +302,407 @@ async fn absence_rejects_symlink_components_and_hidden_paths() {
             "{path}"
         );
     }
+}
+
+#[tokio::test]
+async fn desired_deletion_authorizes_only_the_exact_file_not_its_companions() {
+    let mut fixture = Fixture::new(false, true).await;
+    let staged = fixture.peer_upload(None).await;
+    fs::rename(staged, fixture.base.join("photo.jpg")).unwrap();
+    let action = OperationAction::Trash {
+        source: Location {
+            root_id: "root-1".into(),
+            path: "photo.jpg".into(),
+        },
+        expected_revision: None,
+    };
+    sqlx::query("UPDATE operation_items SET kind='trash',action_json=$1 WHERE operation_id='op-1'")
+        .bind(serde_json::to_string(&action).unwrap())
+        .execute(&fixture.state.db)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE sync_work SET kind='delete',rel_path='photo.jpg',upload_id=NULL,
+         expected_json=jsonb_set(desired_json::jsonb,'{path}','\"photo.jpg\"')::text,
+         desired_json=jsonb_set(jsonb_set(desired_json::jsonb,'{deleted}','true'),'{path}','\"photo.jpg\"')::text
+         WHERE operation_id='op-1'",
+    ).execute(&fixture.state.db).await.unwrap();
+    for principal in [
+        Principal::Peer {
+            peer_id: "peer-1".into(),
+        },
+        Principal::Admin {
+            username: "synthetic".into(),
+        },
+    ] {
+        let ctx = plan::Ctx::for_operation(&fixture.state, &principal, false, "op-1")
+            .await
+            .unwrap();
+        let planned = plan::plan(&ctx, &action).await.unwrap();
+        assert!(planned.blockers.is_empty());
+        assert_eq!(planned.files.len(), 1);
+        assert_eq!(planned.files[0].from.as_ref().unwrap().path, "photo.jpg");
+    }
+    sqlx::query(
+        "UPDATE sync_work SET desired_json=jsonb_set(desired_json::jsonb,'{path}','\"photo.jpg.xmp\"')::text
+         WHERE operation_id='op-1'",
+    ).execute(&fixture.state.db).await.unwrap();
+    let principal = Principal::Peer {
+        peer_id: "peer-1".into(),
+    };
+    assert!(
+        plan::Ctx::for_operation(&fixture.state, &principal, false, "op-1")
+            .await
+            .is_err()
+    );
+    assert!(fixture.base.join("photo.jpg").is_file());
+    assert!(fixture.base.join("photo.jpg.xmp").is_file());
+    sqlx::query(
+        "UPDATE sync_work SET desired_json=jsonb_set(desired_json::jsonb,'{path}','\"photo.jpg\"')::text
+         WHERE operation_id='op-1'",
+    ).execute(&fixture.state.db).await.unwrap();
+    let ctx = plan::Ctx::for_operation(&fixture.state, &principal, false, "op-1")
+        .await
+        .unwrap();
+    let planned = plan::plan(&ctx, &action).await.unwrap();
+    journal(&fixture.state, "op-1", 0, &planned).await.unwrap();
+    assert!(execute(&fixture.state, "op-1", 0, &planned).await.is_ok());
+    assert!(!fixture.base.join("photo.jpg").exists());
+    assert_eq!(
+        fs::read(fixture.base.join("photo.jpg.xmp")).unwrap(),
+        b"synthetic sidecar"
+    );
+    let record = planned.trash_new.as_ref().unwrap();
+    assert!(
+        !fixture
+            .base
+            .join(&record.quarantine_rel)
+            .join("photo.jpg.xmp")
+            .exists()
+    );
+}
+
+#[tokio::test]
+async fn sync_file_moves_preserve_unannounced_companions_but_user_moves_keep_grouping() {
+    let mut fixture = Fixture::new(false, true).await;
+    let stage = fixture.peer_upload(None).await;
+    fs::rename(stage, fixture.base.join("photo.jpg")).unwrap();
+    let action = OperationAction::Move {
+        source: Location {
+            root_id: "root-1".into(),
+            path: "photo.jpg".into(),
+        },
+        target: Location {
+            root_id: "root-1".into(),
+            path: "moved/photo.jpg".into(),
+        },
+        expected_revision: None,
+    };
+    sqlx::query("UPDATE operation_items SET kind='move',action_json=$1 WHERE operation_id='op-1'")
+        .bind(serde_json::to_string(&action).unwrap())
+        .execute(&fixture.state.db)
+        .await
+        .unwrap();
+    for principal in [
+        Principal::Peer {
+            peer_id: "peer-1".into(),
+        },
+        Principal::Admin {
+            username: "synthetic".into(),
+        },
+    ] {
+        let ctx = plan::Ctx::for_operation(&fixture.state, &principal, false, "op-1")
+            .await
+            .unwrap();
+        let planned = plan::plan(&ctx, &action).await.unwrap();
+        assert!(planned.blockers.is_empty());
+        assert_eq!(planned.files.len(), 1);
+        assert_eq!(planned.files[0].from.as_ref().unwrap().path, "photo.jpg");
+    }
+    let user = Principal::Admin {
+        username: "synthetic".into(),
+    };
+    let ctx = plan::Ctx::new(&fixture.state, &user, false).await.unwrap();
+    assert_eq!(plan::plan(&ctx, &action).await.unwrap().files.len(), 2);
+    let peer = Principal::Peer {
+        peer_id: "peer-1".into(),
+    };
+    let ctx = plan::Ctx::new(&fixture.state, &peer, false).await.unwrap();
+    let planned = plan::plan(&ctx, &action).await.unwrap();
+    assert_eq!(planned.files.len(), 1);
+    journal(&fixture.state, "op-1", 0, &planned).await.unwrap();
+    assert!(execute(&fixture.state, "op-1", 0, &planned).await.is_ok());
+    assert!(!fixture.base.join("photo.jpg").exists());
+    assert_eq!(
+        fs::read(fixture.base.join("moved/photo.jpg")).unwrap(),
+        b"synthetic photo"
+    );
+    assert_eq!(
+        fs::read(fixture.base.join("photo.jpg.xmp")).unwrap(),
+        b"synthetic sidecar"
+    );
+    assert!(!fixture.base.join("moved/photo.jpg.xmp").exists());
+}
+
+#[tokio::test]
+async fn upload_footprints_resolve_indirect_targets_and_fail_closed_when_missing() {
+    let mut fixture = Fixture::new(false, false).await;
+    fixture.peer_upload(None).await;
+    let request = json!({"actions":[{"kind":"publish_upload","upload_id":"up-1"}]});
+    let locations = super::super::footprints::request_locations(&fixture.state, &request)
+        .await
+        .unwrap();
+    assert_eq!(
+        locations,
+        vec![Location {
+            root_id: "root-1".into(),
+            path: "moved/photo.jpg".into(),
+        }]
+    );
+    let request = json!({"actions":[{"kind":"publish_upload","upload_id":"missing-upload"}]});
+    assert!(
+        super::super::footprints::request_locations(&fixture.state, &request)
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn desired_directory_deletion_does_not_authorize_new_children() {
+    let mut fixture = Fixture::new(false, false).await;
+    fixture.peer_upload(None).await;
+    fs::create_dir(fixture.base.join("empty")).unwrap();
+    let action = OperationAction::TrashFolder {
+        source: Location {
+            root_id: "root-1".into(),
+            path: "empty".into(),
+        },
+        expected_entries: Some(Vec::new()),
+    };
+    sqlx::query(
+        "UPDATE operation_items SET kind='trash_folder',action_json=$1 WHERE operation_id='op-1'",
+    )
+    .bind(serde_json::to_string(&action).unwrap())
+    .execute(&fixture.state.db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE sync_work SET kind='delete',rel_path='empty',upload_id=NULL,
+         expected_json=(desired_json::jsonb || jsonb_build_object(
+             'deleted',false,'path','empty','kind','directory','sha256',NULL,'size',0))::text,
+         desired_json=(desired_json::jsonb || jsonb_build_object(
+             'deleted',true,'path','empty','kind','directory','sha256',NULL,'size',0))::text
+         WHERE operation_id='op-1'",
+    )
+    .execute(&fixture.state.db)
+    .await
+    .unwrap();
+    let principal = Principal::Peer {
+        peer_id: "peer-1".into(),
+    };
+    let ctx = plan::Ctx::for_operation(&fixture.state, &principal, false, "op-1")
+        .await
+        .unwrap();
+    assert!(plan::plan(&ctx, &action).await.unwrap().blockers.is_empty());
+    fs::write(fixture.base.join("empty/new.jpg"), b"new content").unwrap();
+    let planned = plan::plan(&ctx, &action).await.unwrap();
+    assert!(
+        planned
+            .blockers
+            .iter()
+            .any(|issue| issue.code == "revision_changed")
+    );
+    assert!(fixture.base.join("empty/new.jpg").is_file());
+}
+
+#[tokio::test]
+async fn peer_folder_restoration_journals_are_not_silently_finalized() {
+    let fixture = Fixture::new(true, false).await;
+    sqlx::query(
+        "UPDATE operation_items SET journal_json=jsonb_set(journal_json::jsonb,'{folder_restore_manifest}','{}')::text
+         WHERE operation_id='op-1'",
+    ).execute(&fixture.state.db).await.unwrap();
+    let error = recover_bookkeeping(&fixture.state, "op-1")
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), "recovery_unsupported");
+    assert!(fixture.base.join("album/nested/photo.jpg").is_file());
+    assert!(!fixture.base.join("moved/album").exists());
+    fixture.assert_waiting().await;
+}
+
+#[tokio::test]
+async fn completed_status_does_not_replace_content_verification() {
+    let fixture = Fixture::new(false, false).await;
+    assert!(recover_bookkeeping(&fixture.state, "op-1").await.unwrap());
+    verify_completed(&fixture.state, "op-1").await.unwrap();
+    fs::write(fixture.base.join("moved/photo.jpg"), b"changed content").unwrap();
+    assert!(verify_completed(&fixture.state, "op-1").await.is_err());
+    assert!(recover_bookkeeping(&fixture.state, "op-1").await.is_err());
+}
+
+#[tokio::test]
+async fn empty_operations_cannot_acknowledge_unverified_recovery() {
+    let fixture = Fixture::new(false, false).await;
+    sqlx::query("DELETE FROM operation_items WHERE operation_id='op-1'")
+        .execute(&fixture.state.db)
+        .await
+        .unwrap();
+    let error = recover_bookkeeping(&fixture.state, "op-1")
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), "recovery_evidence_missing");
+    let status: String = sqlx::query_scalar("SELECT status FROM operations WHERE id='op-1'")
+        .fetch_one(&fixture.state.db)
+        .await
+        .unwrap();
+    assert_eq!(status, "recovery_required");
+}
+
+#[tokio::test]
+async fn completed_trash_files_finish_the_original_bookkeeping_after_restart() {
+    let mut fixture = Fixture::new(false, true).await;
+    let principal = Principal::Admin {
+        username: "synthetic".into(),
+    };
+    fixture.action = OperationAction::Trash {
+        source: Location {
+            root_id: "root-1".into(),
+            path: "photo.jpg".into(),
+        },
+        expected_revision: None,
+    };
+    let ctx = plan::Ctx::new(&fixture.state, &principal, false)
+        .await
+        .unwrap();
+    fixture.plan = plan::plan(&ctx, &fixture.action).await.unwrap();
+    assert!(fixture.plan.blockers.is_empty());
+    sqlx::query("UPDATE operation_items SET kind='trash',action_json=$1 WHERE operation_id='op-1'")
+        .bind(serde_json::to_string(&fixture.action).unwrap())
+        .execute(&fixture.state.db)
+        .await
+        .unwrap();
+    journal(&fixture.state, "op-1", 0, &fixture.plan)
+        .await
+        .unwrap();
+    for (index, step) in fixture.plan.steps.iter().enumerate() {
+        assert!(apply(&fixture.state, step).await.is_ok());
+        step_progress(&fixture.state, "op-1", 0, index, "done").await;
+    }
+    fixture.restart().await;
+    assert!(recover_bookkeeping(&fixture.state, "op-1").await.unwrap());
+    assert!(!fixture.base.join("photo.jpg").exists());
+    assert!(!fixture.base.join("photo.jpg.xmp").exists());
+    verify_completed(&fixture.state, "op-1").await.unwrap();
+    let trash = fixture.plan.trash_new.as_ref().unwrap();
+    fs::write(
+        fixture.base.join(&trash.quarantine_rel).join("photo.jpg"),
+        b"changed",
+    )
+    .unwrap();
+    assert!(verify_completed(&fixture.state, "op-1").await.is_err());
+}
+
+#[tokio::test]
+async fn untouched_retry_keeps_the_same_id_and_rejects_all_execution_evidence() {
+    for contamination in ["none", "journal", "progress", "result", "done", "cancelled"] {
+        let fixture = Fixture::new(false, false).await;
+        sqlx::query("UPDATE operations SET status='failed' WHERE id='op-1'")
+            .execute(&fixture.state.db)
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE operation_items SET status='failed',journal_json=NULL,progress_json=NULL,
+                result_json=NULL,error_code='synthetic',error_message='synthetic failure'
+             WHERE operation_id='op-1'",
+        )
+        .execute(&fixture.state.db)
+        .await
+        .unwrap();
+        let statement = match contamination {
+            "journal" => {
+                Some("UPDATE operation_items SET journal_json='{}' WHERE operation_id='op-1'")
+            }
+            "progress" => {
+                Some("UPDATE operation_items SET progress_json='{}' WHERE operation_id='op-1'")
+            }
+            "result" => {
+                Some("UPDATE operation_items SET result_json='{}' WHERE operation_id='op-1'")
+            }
+            "done" => Some("UPDATE operation_items SET status='done' WHERE operation_id='op-1'"),
+            "cancelled" => Some("UPDATE operations SET cancel_requested=TRUE WHERE id='op-1'"),
+            _ => None,
+        };
+        if let Some(statement) = statement {
+            sqlx::query(statement)
+                .execute(&fixture.state.db)
+                .await
+                .unwrap();
+        }
+        if contamination == "none" {
+            assert!(!recover_bookkeeping(&fixture.state, "op-1").await.unwrap());
+        } else if contamination != "cancelled" {
+            assert!(recover_bookkeeping(&fixture.state, "op-1").await.is_err());
+        }
+        assert_eq!(
+            retry_untouched(&fixture.state, "op-1").await.unwrap(),
+            contamination == "none"
+        );
+        let (count, status): (i64, String) =
+            sqlx::query_as("SELECT count(*),min(status) FROM operations WHERE id='op-1'")
+                .fetch_one(&fixture.state.db)
+                .await
+                .unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(
+            status,
+            if contamination == "none" {
+                "queued"
+            } else {
+                "failed"
+            }
+        );
+    }
+}
+
+#[tokio::test]
+async fn untouched_retirement_is_terminal_and_releases_only_verified_empty_recovery() {
+    let server = MockServer::start().await;
+    let mut fixture = Fixture::new(false, false).await;
+    fixture.immich(&server).await;
+    assert!(!retire_untouched(&fixture.state, "op-1").await.unwrap());
+    fixture.assert_waiting().await;
+    sqlx::query(
+        "UPDATE operation_items SET status='recovery_required',journal_json=NULL,progress_json=NULL
+         WHERE operation_id='op-1'",
+    )
+    .execute(&fixture.state.db)
+    .await
+    .unwrap();
+    assert!(retire_untouched(&fixture.state, "op-1").await.unwrap());
+    let (status, cancelled, resolved): (String, bool, bool) = sqlx::query_as(
+        "SELECT status,cancel_requested,recovery_resolved FROM operations WHERE id='op-1'",
+    )
+    .fetch_one(&fixture.state.db)
+    .await
+    .unwrap();
+    assert_eq!(status, "cancelled");
+    assert!(cancelled);
+    assert!(resolved);
+    assert!(!retry_untouched(&fixture.state, "op-1").await.unwrap());
+    let maintenance = registry::server(&fixture.state, "server-1")
+        .await
+        .unwrap()
+        .maintenance;
+    assert_eq!(maintenance.unresolved_recoveries, 0);
+    assert_eq!(maintenance.phase, ism_core::maintenance::Phase::Resuming);
+    assert!(fixture.base.join("photo.jpg").is_file());
+    fixture.restart().await;
+    let status: String = sqlx::query_scalar("SELECT status FROM operations WHERE id='op-1'")
+        .fetch_one(&fixture.state.db)
+        .await
+        .unwrap();
+    assert_eq!(status, "cancelled");
 }
 
 #[tokio::test]
@@ -945,7 +816,7 @@ async fn terminal_status_wakes_sync_after_the_terminal_state_is_persisted() {
 }
 
 #[tokio::test]
-async fn peer_publication_restarts_after_peer_bookkeeping_failure() {
+async fn peer_publication_restarts_after_upload_finalization_failure() {
     let server = MockServer::start().await;
     let mut fixture = Fixture::new(false, false).await;
     let stage = fixture.peer_upload(Some(&server)).await;
@@ -953,9 +824,9 @@ async fn peer_publication_restarts_after_peer_bookkeeping_failure() {
     fail_trigger(
         &fixture.state.db,
         "fail_publication_bookkeeping",
-        "pending_peer_ops",
-        "DELETE",
-        None,
+        "uploads",
+        "UPDATE OF status",
+        Some("NEW.status='committed'"),
         "synthetic bookkeeping interruption",
     )
     .await;
@@ -974,21 +845,16 @@ async fn peer_publication_restarts_after_peer_bookkeeping_failure() {
         .fetch_one(&fixture.state.db)
         .await
         .unwrap();
-    assert_eq!(status, "committed");
+    assert_eq!(status, "failed");
     fixture.restart().await;
-    drop_fail_trigger(
-        &fixture.state.db,
-        "fail_publication_bookkeeping",
-        "pending_peer_ops",
-    )
-    .await;
+    drop_fail_trigger(&fixture.state.db, "fail_publication_bookkeeping", "uploads").await;
     assert!(recover_bookkeeping(&fixture.state, "op-1").await.unwrap());
     let pending: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM pending_peer_ops WHERE operation_id='op-1'")
+        sqlx::query_scalar("SELECT count(*) FROM sync_work WHERE operation_id='op-1'")
             .fetch_one(&fixture.state.db)
             .await
             .unwrap();
-    assert_eq!(pending, 0);
+    assert_eq!(pending, 1);
 }
 
 #[tokio::test]
@@ -1052,21 +918,11 @@ async fn held_peer_publication_finishes_trusted_stage_after_restart() {
     assert_eq!(status, "committed");
     assert_eq!(asset.as_deref(), Some("asset-1"));
     let pending: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM pending_peer_ops WHERE operation_id='op-1'")
+        sqlx::query_scalar("SELECT count(*) FROM sync_work WHERE operation_id='op-1'")
             .fetch_one(&fixture.state.db)
             .await
             .unwrap();
-    assert_eq!(pending, 0);
-    let recorded: String = sqlx::query_scalar(
-        "SELECT sha256 FROM replica_files WHERE share_id='share-1' AND rel_path='moved/photo.jpg'",
-    )
-    .fetch_one(&fixture.state.db)
-    .await
-    .unwrap();
-    assert_eq!(
-        recorded,
-        files::sha256_file(&fixture.base.join("moved/photo.jpg")).unwrap()
-    );
+    assert_eq!(pending, 1);
     let maintenance = registry::server(&fixture.state, "server-1")
         .await
         .unwrap()
@@ -1117,8 +973,6 @@ async fn published_peer_upload_without_stage_finishes_after_restart() {
 
 #[tokio::test]
 async fn fix_recovers_peer_publication_without_progress() {
-    use ism_core::dto::{RecoveryBatchInput, RecoveryKind, RecoveryState, RecoveryTarget};
-
     for already_published in [false, true] {
         let server = MockServer::start().await;
         let mut fixture = Fixture::new(false, false).await;
@@ -1163,25 +1017,7 @@ async fn fix_recovers_peer_publication_without_progress() {
             }])))
             .mount(&server)
             .await;
-        let input = RecoveryBatchInput {
-            targets: vec![RecoveryTarget {
-                kind: RecoveryKind::Operation,
-                id: "op-1".into(),
-                peer_id: None,
-            }],
-            all: false,
-            resolution: None,
-        };
-        let admitted = crate::peers::recovery::submit(&fixture.state, input.clone())
-            .await
-            .unwrap();
-        assert_eq!(admitted.items[0].state, RecoveryState::Queued);
-        crate::peers::recovery::tick(&fixture.state).await.unwrap();
-        let recovery = crate::peers::recovery::get(&fixture.state, RecoveryKind::Operation, "op-1")
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(recovery.state, RecoveryState::Fixed, "{recovery:?}");
+        assert!(recover_bookkeeping(&fixture.state, "op-1").await.unwrap());
         assert_eq!(
             fs::read(fixture.base.join("moved/photo.jpg")).unwrap(),
             b"synthetic photo"
@@ -1202,19 +1038,12 @@ async fn fix_recovers_peer_publication_without_progress() {
         let (_, progress) = fixture.evidence().await;
         assert!(progress.steps.iter().all(|step| step.status == "done"));
         let pending: i64 =
-            sqlx::query_scalar("SELECT count(*) FROM pending_peer_ops WHERE operation_id='op-1'")
+            sqlx::query_scalar("SELECT count(*) FROM sync_work WHERE operation_id='op-1'")
                 .fetch_one(&fixture.state.db)
                 .await
                 .unwrap();
-        assert_eq!(pending, 0);
-        assert_eq!(
-            crate::peers::recovery::submit(&fixture.state, input)
-                .await
-                .unwrap()
-                .items[0]
-                .state,
-            RecoveryState::Fixed,
-        );
+        assert_eq!(pending, 1);
+        assert!(recover_bookkeeping(&fixture.state, "op-1").await.unwrap());
     }
 }
 
@@ -1468,7 +1297,15 @@ async fn foreign_upload_owner_association_root_and_stage_are_refused() {
             }
             "peer" => {
                 sqlx::query(
-                    "UPDATE pending_peer_ops SET peer_id='foreign-peer' WHERE operation_id='op-1'",
+                    "INSERT INTO peers(id,name,url,instance_id,secret_enc,status,created_at)
+                     SELECT 'foreign-peer','Foreign peer','https://foreign.example',
+                         'foreign-instance',secret_enc,status,created_at FROM peers WHERE id='peer-1'",
+                )
+                .execute(&fixture.state.db)
+                .await
+                .unwrap();
+                sqlx::query(
+                    "UPDATE sync_work SET peer_id='foreign-peer' WHERE operation_id='op-1'",
                 )
                 .execute(&fixture.state.db)
                 .await

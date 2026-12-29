@@ -23,7 +23,6 @@ const FILTERS: readonly [Filter, string][] = [
 ];
 const PAGES: Record<string, string> = {
   '/sync': 'Open sync',
-  '/conflicts': 'Open conflicts',
   '/servers': 'Open server maintenance',
   '/mappings': 'Open folder mappings',
   '/peers': 'Open peers and shares',
@@ -39,17 +38,11 @@ function requirement(task: BackgroundActivity) {
   if (task.status === 'running') return 'In progress';
   if (task.status === 'interrupted') return 'Interrupted run';
   if (needsAttention(task)) {
-    if (
-      task.page === '/conflicts' ||
-      task.phase === 'Waiting for an administrator to choose a version'
-    )
+    if (task.task_key.startsWith('sync-work:') && task.status === 'blocked')
       return 'Manual resolution';
     return task.operation_id ? 'Operation needs review' : 'Review required';
   }
   if (task.operation_id) return 'Waiting on operation';
-  if (task.task_key.startsWith('conflict-decisions:') && task.task_key.endsWith(':waiting'))
-    return 'Choices saved';
-  if (task.phase === 'Waiting for conflict resolutions to finish') return 'Waiting on conflicts';
   if (task.next_at) return /retry|backoff/i.test(task.phase) ? 'Automatic retry' : 'Scheduled';
   if (task.phase.includes('overlapping change')) return 'Waiting on earlier change';
   return 'Waiting';
@@ -68,8 +61,6 @@ function waitingBlocker(task: BackgroundActivity) {
   if (phase.includes('mapped root')) return { reason: 'Folder unavailable', page: '/mappings' };
   if (phase.includes('immich') || phase.includes('maintenance') || phase.includes('write barrier'))
     return { reason: 'Waiting for Immich', page: '/servers' };
-  if (phase.includes('conflict resolution') || page === '/conflicts')
-    return { reason: requirement(task), page: '/conflicts' };
   if (task.operation_id)
     return { reason: 'Waiting on operation', page, operationId: task.operation_id };
   if (phase.includes('operation')) return { reason: 'Waiting on operations', page: '/operations' };
@@ -85,27 +76,15 @@ function waitingBlocker(task: BackgroundActivity) {
 }
 
 function activityTitle(task: BackgroundActivity) {
-  if (task.task_key.startsWith('recovery:conflict:')) return 'Files with different versions';
   const titles: Record<string, string> = {
     'Peer file transfer queue': 'Files queued for sync',
-    'Peer event application': 'Changes from another instance',
-    'Peer inventory application': 'Checking files from another instance',
-    'Outgoing peer synchronization': 'Files syncing to another instance',
-    'Peer recovery refresh': 'Checking sync issues',
-    'Recovery verification': 'Checking sync issues',
-    'Recovery execution': 'Fixing a sync issue',
-    'Conflict evidence preparation': 'Comparing file versions',
     'Scoped library synchronization': 'Updating the Immich library',
     'Library synchronization': 'Updating the Immich library',
     'Peer file transfer': 'File transfer',
     'Share inventory scan': 'Checking shared files',
     'Imported upload asset ID': 'Waiting for Immich to find uploaded files',
     'Peer synchronization': 'Syncing with another instance',
-    'Pending peer inventory': 'Files waiting to sync',
     'Peer connection': 'Connection to another instance',
-    'Peer inventory backfill': 'Checking files from another instance',
-    'Peer transfer activity refresh': 'Checking sync progress',
-    'Peer recovery request': 'Fixing issues on another instance',
     'Immich maintenance': 'Preparing Immich for changes',
     'Prepare Immich write barrier': 'Preparing Immich for changes',
     'Resume Immich library queue': 'Resuming Immich library updates',
@@ -117,12 +96,7 @@ function activityTitle(task: BackgroundActivity) {
 
 function operationScope(task: BackgroundActivity) {
   const crossInstance =
-    /\bpeer\b/i.test(task.title) ||
-    /^(peer-attention|outgoing|forward|recovery-forward|conflict-decisions|conflict-evidence):/.test(
-      task.task_key,
-    ) ||
-    /^recovery:(conflict|transfer):/.test(task.task_key) ||
-    (task.title === 'Recovery execution' && /^(conflict|transfer):/.test(task.resource));
+    /\bpeer\b/i.test(task.title) || /^(sync-work|receiver-unavailable):/.test(task.task_key);
   return crossInstance ? 'Remote' : 'Local';
 }
 
@@ -150,8 +124,6 @@ function explain(message: string): string {
   if (message.startsWith('peer returned ') && message.endsWith(' requested bytes'))
     return 'The other instance sent an incomplete file. Open Sync issues for details.';
   const messages: Record<string, string> = {
-    'peer publication waits for a dependent inbox effect':
-      'An earlier change to this file must finish first. Check Sync issues if it needs attention.',
     'peer footprint waits for unresolved managed operations':
       'An earlier change to this file must finish first. Check Sync issues if it needs attention.',
     'Waiting for unresolved work that overlaps this file':
@@ -160,8 +132,6 @@ function explain(message: string): string {
       'Waiting for another file change to finish. Check Operations if it stays here.',
     'Peer bookkeeping waits for active managed operations':
       'Waiting for another file operation to finish.',
-    'peer effect waits for conflict resolution':
-      'Files have different versions. Open Conflicts to compare them.',
     'Waiting for the original file before transferring its companion':
       'The original file must sync first. Check Sync issues if it cannot finish.',
     'Retry backoff after a failed transfer': 'The transfer failed. ISM will try again',
@@ -177,44 +147,14 @@ function explain(message: string): string {
       "Waiting for file changes to finish. ISM can't yet confirm whether the scan can start.",
     'Share inventory rescan is queued; scan readiness has not been checked':
       'Waiting to check whether the shared files can be scanned.',
-    'Received inventory awaits safe dependency verification':
-      'Waiting to check the file list from the other instance.',
-    'Received changes await dependency verification and application':
-      'Waiting to check and apply changes from the other instance.',
     'Waiting for the related managed operation to finish':
       'Waiting for the related file operation to finish.',
     'Waiting for the related file content': 'Waiting for the related file.',
-    'Waiting for a conflict comparison worker': 'Waiting to compare file versions.',
-    'The last comparison attempt failed; it is queued for retry':
-      'The last comparison failed. ISM will try again.',
-    'Comparing versions for these conflicts': 'Comparing file versions.',
-    'A comparison worker stopped; restart ISM when safe':
-      'Comparisons stopped. Restart ISM when it is safe to do so.',
-    'The comparison cannot continue automatically':
-      "ISM can't compare these versions automatically. Open Conflicts for details.",
-    'The saved comparison state or worker could not be verified':
-      "ISM can't confirm whether these comparisons are running.",
-    'Some conflict comparison work has no verifiable worker or saved state.':
-      "ISM can't confirm the status of some file comparisons.",
     'Scoped synchronization failed; retained work waits for a new request':
       "Couldn't update the library. Check folder mappings for details.",
     [RESTARTED]: 'ISM restarted before this finished. Check current work for its latest status.',
-    'Verifying evidence and applying the recovery plan': 'Checking and fixing a sync issue.',
-    'Queued for recovery verification': 'ISM will check these sync issues.',
-    'Waiting for dependent work or new evidence': 'Waiting for other work or updated information.',
-    'Waiting for an administrator to choose a version':
-      'Compare the versions in Conflicts, then choose which to keep. You can keep both.',
-    'Recovery cannot continue automatically':
-      "ISM couldn't fix this automatically. Open Sync issues for details.",
-    'The receiving ISM reported a failure':
-      "The other instance couldn't sync some files. Open Sync issues for details.",
-    'Transfer needs recovery': 'The transfer failed. Open Sync issues for details.',
     'Published file is waiting for Immich import and asset lookup':
       'Waiting for Immich to finish importing the uploaded files.',
-    'source version is no longer at the queued path; recovery will reconcile its current location':
-      'The original file is no longer in the expected location. ISM will check where it went.',
-    'filesystem changes may have completed, but peer bookkeeping failed; reconcile replica state and events before resolving recovery':
-      'The files may have changed, but ISM could not finish recording the change. Open Sync issues for details.',
     'receiver disk full': 'The receiving instance has run out of storage. Free space there.',
     'downloaded data does not match its checksum':
       'The downloaded file did not match the original. Open Sync issues for details.',
@@ -222,10 +162,6 @@ function explain(message: string): string {
       "The file's contents did not match what was expected. Check the file before trying again.",
     'peer file changed during the transfer':
       'The file changed on the other instance during download.',
-    'the file has an unresolved conflict':
-      'This file has different versions. Compare them in Conflicts.',
-    'peer source tree changed; a new choice is required':
-      'The folder changed on the other instance. Compare the versions in Conflicts, then choose again.',
     'matching peer file checksums have different sizes':
       'The files appear to match, but their sizes differ. Open Sync issues for details.',
     'peer returned an invalid Content-Range':
@@ -237,26 +173,11 @@ function explain(message: string): string {
     'root location changed while downloading':
       'The destination folder changed during download. Check the folder mapping.',
     'Waiting for the replication-operation lock': 'Waiting for another file change to finish.',
-    'Waiting for the replication-operation lock before applying inventory':
-      'Waiting to check files from the other instance.',
-    'Waiting for the replication-operation lock before applying events':
-      'Waiting to apply changes from the other instance.',
     'Checking active operations and uncertain paths': 'Checking which files need to wait.',
     'Enumerating share files': 'Finding files in the shared folder.',
     'Hashing and reconciling settled files': 'Checking files that have finished changing.',
     'Reconciling removed files and publishing inventory': 'Checking for removed files.',
-    'Fetching inventory pages and saving durable receipts':
-      'Getting the list of files from the other instance.',
-    'Applying inventory entries': 'Checking files from the other instance.',
-    'Fetching peer events and saving durable receipts': 'Getting changes from the other instance.',
-    'Verifying and applying received events': 'Checking and applying received changes.',
     'Connecting to peer and verifying its identity': 'Connecting to the other instance.',
-    'Pulling and applying peer events': 'Getting and applying changes from the other instance.',
-    'Fetching and applying share inventory backfill': 'Checking files from the other instance.',
-    'Fetching current recovery evidence from peer': 'Checking sync issues on the other instance.',
-    'Fetching receiver-owned transfer progress': 'Getting sync progress from the other instance.',
-    'Forwarding recovery decisions to peer': 'Sending the sync decision to the other instance.',
-    'Waiting for safe decision verification': 'Waiting to check a sync decision.',
     'Verifying peer source evidence': 'Checking the file on the other instance.',
     'Verifying local file and transfer prerequisites':
       'Checking whether this file is ready to sync.',
@@ -296,12 +217,6 @@ function explain(message: string): string {
     'Confirming the paused Immich library queue has no active jobs':
       'Waiting for Immich to finish its current library work.',
     'Resuming the library queue after managed operations': 'Resuming Immich library updates.',
-    'The receiving ISM is waiting for safe publication': 'The other instance is saving the files.',
-    'Queued on the receiving ISM': 'Waiting on the other instance.',
-    'The receiving ISM is downloading': 'The other instance is downloading the files.',
-    'The receiving ISM reported a failed operation':
-      'A file operation failed on the other instance. Open Sync issues for details.',
-    'Receiver status is not current': "The other instance's latest status is unavailable.",
     'Downloading, verifying, or preparing safe publication': 'Downloading and checking the file.',
     'Waiting for the upload lock': 'Waiting for another upload step to finish.',
     'Waiting to submit safe upload publication': 'Waiting to save the uploaded files.',
@@ -592,24 +507,14 @@ export class IsmBackgroundActivity extends IsmPage {
     const finished = task.finished_at === null ? now : Date.parse(task.finished_at);
     const elapsed = (finished - Date.parse(task.started_at)) / 1000;
     const reasonTotal = task.reasons.reduce((n, r) => n + r.count, 0);
-    const conflictIssue =
-      task.task_key.startsWith('recovery:conflict:') ||
-      task.phase === 'peer effect waits for conflict resolution';
     const syncIssue = task.page === '/sync' && needsAttention(task);
-    const href = conflictIssue ? '/conflicts' : syncIssue ? '/sync?view=attention' : task.page;
-    const remote =
-      task.task_key.startsWith('peer-attention:') && href && URL.canParse(href)
-        ? new URL(href)
-        : null;
+    const href = syncIssue ? '/sync?view=attention' : task.page;
+    const remote = href && URL.canParse(href) ? new URL(href) : null;
     const remoteLabel =
       remote && ['http:', 'https:'].includes(remote.protocol)
         ? Object.entries(PAGES).find(([path]) => remote.pathname.endsWith(path))?.[1]
         : undefined;
-    const label = conflictIssue
-      ? 'Open conflicts'
-      : syncIssue
-        ? 'Review sync issues'
-        : remoteLabel || (task.page && PAGES[task.page]);
+    const label = syncIssue ? 'Review sync issues' : remoteLabel || (task.page && PAGES[task.page]);
     return html`<div class="grid gap-4 px-3 pb-4 pl-10 text-sm md:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">
       <div class="min-w-0 space-y-3">
         ${stalled ? html`<p class="text-warning">No progress reported for ${formatDuration((now - Date.parse(task.updated_at)) / 1000)}.</p>` : nothing}
@@ -667,10 +572,7 @@ export class IsmBackgroundActivity extends IsmPage {
   private waitingBadges(task: BackgroundActivity) {
     const blocker = waitingBlocker(task);
     const operationId = blocker.operationId;
-    const remote =
-      task.task_key.startsWith('peer-attention:') && task.page && URL.canParse(task.page)
-        ? new URL(task.page)
-        : null;
+    const remote = task.page && URL.canParse(task.page) ? new URL(task.page) : null;
     const external = remote && ['http:', 'https:'].includes(remote.protocol);
     const href = external ? task.page : blocker.page;
     const label = external
@@ -689,7 +591,7 @@ export class IsmBackgroundActivity extends IsmPage {
           </button>`
           : html`<a class="badge badge-outline badge-sm h-auto whitespace-normal" href=${href}
             rel=${external ? 'external' : nothing}
-            @click=${(event: Event) => event.stopPropagation()}>${label}</a>`
+            >${label}</a>`
       }
     `;
   }
@@ -706,7 +608,7 @@ export class IsmBackgroundActivity extends IsmPage {
               <span class="min-w-0">
                 <span class="flex min-w-0 flex-wrap items-baseline gap-2">
                   <span class="min-w-0 font-medium">${activityTitle(task)}</span>
-                  ${!task.resource || (task.task_key.startsWith('recovery:conflict:') && task.resource === 'conflict') ? nothing : html`<span class="badge badge-primary badge-sm h-auto max-w-full break-words whitespace-normal" title=${task.resource} aria-label=${`Destination: ${task.resource}`}>${task.resource}</span>`}
+                  ${!task.resource ? nothing : html`<span class="badge badge-primary badge-sm h-auto max-w-full break-words whitespace-normal" title=${task.resource} aria-label=${`Destination: ${task.resource}`}>${task.resource}</span>`}
                   <span class=${operationScope(task) === 'Remote' ? 'badge badge-info badge-outline badge-sm' : 'badge badge-accent badge-outline badge-sm'} aria-label=${`Operation type: ${operationScope(task)}`}>${operationScope(task)}</span>
                   ${
                     task.status === 'waiting'
@@ -714,7 +616,7 @@ export class IsmBackgroundActivity extends IsmPage {
                       : html`<span class=${needsAttention(task) ? 'badge badge-warning badge-sm' : 'badge badge-ghost badge-sm'} aria-label=${`Operation status: ${requirement(task)}`}>${requirement(task)}</span>
                         ${task.operation_id ? html`<button type="button" class="btn btn-link btn-xs px-0" @click=${(event: Event) => this.openOperation(event, task.operation_id ?? '')}>Open operation</button>` : nothing}`
                   }
-                  ${requirement(task) === 'Manual resolution' ? html`<a class="link text-xs" href="/conflicts" @click=${(event: Event) => event.stopPropagation()}>Open conflicts</a>` : nothing}
+                  ${requirement(task) === 'Manual resolution' ? html`<a class="link text-xs" href="/sync?view=attention">Review sync decision</a>` : nothing}
                 </span>
                 <span class="block text-sm ${needsAttention(task) ? 'text-error' : 'text-base-content/80'}" title=${explain(task.phase)}>${explain(task.phase)}</span>
               </span>

@@ -11,7 +11,7 @@ use crate::state::{AppState, ServerEvent};
 
 pub const SECRET_PURPOSE: &str = "peer-secret";
 
-#[derive(Debug, Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Peer {
     pub id: String,
     pub name: String,
@@ -54,10 +54,11 @@ pub async fn peer(state: &AppState, id: &str) -> AppResult<Peer> {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Hello {
+    pub protocol: u32,
     pub instance_id: String,
     pub name: String,
     pub shares: Vec<String>,
-    /// Optional so older peers remain compatible without implying an empty inventory.
+    /// Omitted when an inventory count is not available.
     #[serde(default)]
     pub file_counts: Option<BTreeMap<String, i64>>,
 }
@@ -88,7 +89,7 @@ pub(super) async fn record_file_counts(state: &AppState, peer_id: &str, hello: &
     }
 }
 
-/// Sends a signed request; the path must start with `/api/peer/v1/`.
+/// Sends a signed request; the path must start with `/api/peer/v2/`.
 pub fn request(
     state: &AppState,
     peer_url: &str,
@@ -165,13 +166,20 @@ pub async fn get_json_within<T: serde::de::DeserializeOwned>(
     if let Some(timeout) = timeout {
         req = req.timeout(timeout);
     }
-    let resp = req.send().await.map_err(|e| net_error(&e))?;
+    let mut resp = req.send().await.map_err(|e| net_error(&e))?;
     let status = resp.status();
     if !status.is_success() {
         let body = resp.text().await.unwrap_or_default();
         return Err(http_failure(status, &body));
     }
-    resp.json().await.map_err(|e| net_error(&e))
+    let mut body = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|error| net_error(&error))? {
+        if body.len() + chunk.len() > 16 * 1024 * 1024 {
+            return Err("peer response exceeds the inventory response limit".into());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&body).map_err(|error| format!("invalid peer response: {error}"))
 }
 
 /// A proxy's HTML error page (or an empty body) is reduced to its status reason.
@@ -214,7 +222,6 @@ pub async fn mark(state: &AppState, peer_id: &str, result: Result<(), String>) {
         Err(error) if status == "offline" && last_error.as_ref() == Some(error) => return,
         _ => {}
     }
-    let online = result.is_ok();
     let updated = match result {
         Ok(()) => {
             let changed = sqlx::query(
@@ -256,12 +263,6 @@ pub async fn mark(state: &AppState, peer_id: &str, result: Result<(), String>) {
     match updated {
         Ok(result) if result.rows_affected() > 0 => {
             state.emit_ui(ServerEvent::SyncChanged);
-            if online
-                && status != "online"
-                && let Err(error) = super::versions::wake_peer(state, peer_id).await
-            {
-                tracing::warn!(peer=%peer_id, %error, "could not resume conflict evidence preparation");
-            }
         }
         Ok(_) => {}
         Err(error) => {

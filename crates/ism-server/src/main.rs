@@ -11,12 +11,10 @@ mod db;
 mod error;
 mod files;
 mod immich;
-mod inbox_evidence;
 mod legacy_import;
 mod local_evidence;
 mod maintenance;
 mod ops;
-mod peer_evidence;
 mod peers;
 mod queue_evidence;
 mod routes;
@@ -70,9 +68,6 @@ async fn main() -> anyhow::Result<()> {
     maintenance::recover_after_restart(&state)
         .await
         .context("restart recovery failed")?;
-    peers::transfer::recover_after_restart(&state)
-        .await
-        .context("peer transfer restart recovery failed")?;
     activity::spawn(
         &state,
         "Maintenance controller",
@@ -87,33 +82,9 @@ async fn main() -> anyhow::Result<()> {
     );
     activity::spawn(
         &state,
-        "Peer workers",
+        "Convergence engine",
         worker_evidence::Kind::PeerWorkers,
         peers::run(state.clone()),
-    );
-    activity::spawn(
-        &state,
-        "Share scanner",
-        worker_evidence::Kind::Other,
-        peers::scan_worker(state.clone()),
-    );
-    activity::spawn(
-        &state,
-        "Share content verifier",
-        worker_evidence::Kind::Other,
-        peers::verify_worker(state.clone()),
-    );
-    activity::spawn(
-        &state,
-        "Transfer dispatcher",
-        worker_evidence::Kind::Transfers,
-        peers::transfer::run(state.clone()),
-    );
-    activity::spawn(
-        &state,
-        "Recovery worker",
-        worker_evidence::Kind::Recovery,
-        peers::recovery::run(state.clone()),
     );
     activity::spawn(
         &state,

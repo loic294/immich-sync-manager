@@ -7,6 +7,7 @@ pub mod maintenance;
 pub mod mapping;
 pub mod media;
 pub mod paths;
+pub mod reconcile;
 pub mod schedule;
 pub mod sidecar;
 pub mod version;

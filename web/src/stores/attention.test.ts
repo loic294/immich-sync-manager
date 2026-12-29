@@ -304,9 +304,9 @@ describe('attention snapshots', () => {
   it('marks peer links as external while retaining their action labels', () => {
     const [item] = buildAttention({
       ...snapshot,
-      items: [{ ...row, owner: 'receiver', href: 'https://receiver.example/conflicts' }],
+      items: [{ ...row, owner: 'receiver', href: 'https://receiver.example/sync' }],
     });
-    expect(item).toMatchObject({ external: true, action: 'Open conflicts' });
+    expect(item).toMatchObject({ external: true, action: 'Open Sync' });
   });
 
   it('preserves confirmed blockers and dismissed notices when evidence is partial', async () => {

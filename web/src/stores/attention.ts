@@ -31,7 +31,6 @@ const ACTIONS: Record<string, string> = {
   '/sync': 'Open Sync',
   '/servers': 'Open servers',
   '/mappings': 'Open folder mappings',
-  '/conflicts': 'Open conflicts',
   '/peers': 'Open peers',
 };
 
@@ -44,9 +43,7 @@ export const displayedAttentionError = signal(false);
 const attentionSignature = (item: AttentionItem) =>
   `${item.title}\0${item.detail}\0${item.href}\0${item.action}\0${Boolean(item.stale)}`;
 const attentionObservations = (item: AttentionItem) =>
-  /(_failed|_unavailable)$/.test(item.code) ||
-  item.code === 'peer_offline' ||
-  item.code === 'worker_stalled'
+  /(_failed|_unavailable)$/.test(item.code) || item.code === 'peer_offline'
     ? WARNING_OBSERVATIONS
     : 1;
 const blockerPresentation = new SettledItems<AttentionItem>(

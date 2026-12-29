@@ -7,7 +7,6 @@ import type { BackgroundActivityPage } from '@/api/generated/BackgroundActivityP
 import type { ClientTokenCreated } from '@/api/generated/ClientTokenCreated';
 import type { ClientTokenInput } from '@/api/generated/ClientTokenInput';
 import type { ClientTokenView } from '@/api/generated/ClientTokenView';
-import type { ConflictPage } from '@/api/generated/ConflictPage';
 import type { ConflictResolution } from '@/api/generated/ConflictResolution';
 import type { ImmichServerInput } from '@/api/generated/ImmichServerInput';
 import type { ImmichServerView } from '@/api/generated/ImmichServerView';
@@ -26,13 +25,6 @@ import type { Overview } from '@/api/generated/Overview';
 import type { PeerAcceptInput } from '@/api/generated/PeerAcceptInput';
 import type { PeerInvite } from '@/api/generated/PeerInvite';
 import type { PeerView } from '@/api/generated/PeerView';
-import type { RecoveryBatchInput } from '@/api/generated/RecoveryBatchInput';
-import type { RecoveryBatchResult } from '@/api/generated/RecoveryBatchResult';
-import type { RecoveryDecisionInput } from '@/api/generated/RecoveryDecisionInput';
-import type { RecoveryPage } from '@/api/generated/RecoveryPage';
-import type { RecoveryTarget } from '@/api/generated/RecoveryTarget';
-import type { RecoveryVersions } from '@/api/generated/RecoveryVersions';
-import type { RecoveryVersionsBatch } from '@/api/generated/RecoveryVersionsBatch';
 import type { ScheduleView } from '@/api/generated/ScheduleView';
 import type { SettingsInput } from '@/api/generated/SettingsInput';
 import type { SettingsView } from '@/api/generated/SettingsView';
@@ -46,14 +38,6 @@ import type { WatchSettingsInput } from '@/api/generated/WatchSettingsInput';
 
 const A = '/api/admin';
 const enc = encodeURIComponent;
-
-export interface RecoveryFilters {
-  share: string;
-  folder: string;
-  issue_type: string;
-  status: string;
-  kind: string;
-}
 
 /** Typed wrappers over the administration API. */
 export function createAdmin(read: Pick<ApiClient, 'get'> = api) {
@@ -117,36 +101,6 @@ export function createAdmin(read: Pick<ApiClient, 'get'> = api) {
       read.get<OperationPage>(`${A}/operations/page`, { query: { status, limit, offset } }),
     operationDetail: (id: string) => read.get<OperationDetail>(`${A}/operations/${enc(id)}/detail`),
     markOperationHandled: (id: string) => api.post<void>(`${A}/operations/${enc(id)}/handled`),
-    recoveryPage: (limit = 250, offset = 0, filters?: RecoveryFilters) =>
-      read.get<RecoveryPage>(`${A}/recovery/page`, { query: { limit, offset, ...filters } }),
-    fixIssues: (body: RecoveryBatchInput, filters?: RecoveryFilters) =>
-      api.post<RecoveryBatchResult>(`${A}/recovery`, {
-        body,
-        ...(filters ? { query: { ...filters } } : {}),
-      }),
-    decideIssues: (body: RecoveryDecisionInput) =>
-      api.post<RecoveryBatchResult>(`${A}/recovery/decisions`, { body }),
-    recoveryVersions: (target: RecoveryTarget) =>
-      read.get<RecoveryVersions>(`${A}/recovery/versions`, {
-        query: {
-          kind: target.kind,
-          id: target.id,
-          ...(target.peer_id ? { peer_id: target.peer_id } : {}),
-        },
-      }),
-    recoveryPreview: (target: RecoveryTarget, revision: string, path: string, source: boolean) =>
-      `${A}/recovery/preview?${new URLSearchParams({
-        kind: target.kind,
-        id: target.id,
-        revision,
-        path,
-        source: String(source),
-        ...(target.peer_id ? { peer_id: target.peer_id } : {}),
-      })}`,
-    recoveryVersionsBatch: (targets: readonly RecoveryTarget[]) =>
-      api.post<RecoveryVersionsBatch>(`${A}/recovery/versions/batch`, {
-        body: { targets, all: false, resolution: null },
-      }),
     /** Runs managed actions as the administrator (same endpoint as the client API). */
     submit: (label: string, actions: OperationAction[]) =>
       api.post<OperationAccepted>('/api/v1/operations', {
@@ -181,31 +135,9 @@ export function createAdmin(read: Pick<ApiClient, 'get'> = api) {
     createOverride: (body: OverrideInput) =>
       api.post<OverrideView>(`${A}/sync/overrides`, { body }),
     revokeOverride: (id: string) => api.delete<void>(`${A}/sync/overrides/${enc(id)}`),
-    retryTransfer: (id: string) => api.post<void>(`${A}/sync/transfers/${enc(id)}/retry`),
-    cancelTransfer: (id: string) => api.post<void>(`${A}/sync/transfers/${enc(id)}/cancel`),
-    readdSyncOperation: (id: string, index: number) =>
-      api.post<void>(`${A}/sync/operations/${enc(id)}/${index}/readd`),
-
-    conflicts: (
-      resolvedOnly = false,
-      limit = 50,
-      offset = 0,
-      share = '',
-      folder = '',
-      status = '',
-    ) =>
-      read.get<ConflictPage>(`${A}/conflicts/page`, {
-        query: {
-          resolved_only: resolvedOnly,
-          limit,
-          offset,
-          share,
-          folder,
-          ...(status ? { status } : {}),
-        },
-      }),
-    resolveConflict: (id: string, resolution: ConflictResolution) =>
-      api.post<void>(`${A}/conflicts/${enc(id)}/resolve`, { body: { resolution } }),
+    retrySyncWork: (id: string) => api.post<void>(`${A}/sync/work/${enc(id)}/retry`),
+    decideSyncWork: (id: string, resolution: ConflictResolution) =>
+      api.post<void>(`${A}/sync/work/${enc(id)}/decision`, { body: { resolution } }),
 
     audit: (before?: number) =>
       read.get<AuditEntry[]>(`${A}/audit`, { query: { before, limit: 200 } }),

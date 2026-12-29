@@ -67,15 +67,6 @@ export const routes: readonly AppRoute[] = [
     attention: () => (overview.value?.roots_unavailable ?? 0) > 0,
   },
   {
-    path: '/conflicts',
-    tag: 'ism-conflicts-page',
-    load: () => import('@/pages/ism-conflicts-page'),
-    label: 'Conflicts',
-    icon: 'git-compare-arrows',
-    menu: 'tools',
-    attention: () => (overview.value?.conflicts_open ?? 0) > 0,
-  },
-  {
     path: '/peers',
     tag: 'ism-peers-page',
     load: () => import('@/pages/ism-peers-page'),

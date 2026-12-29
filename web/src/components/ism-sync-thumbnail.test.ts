@@ -20,12 +20,11 @@ const transfer: SyncActivity = {
   queued_at: '2026-01-01T00:00:00Z',
   finished_at: null,
   operation_id: null,
-  readd_available: false,
 };
 
 describe('sync thumbnails', () => {
   it.each([false, true])(
-    'keeps a completed preview if the local image is unavailable (outgoing: %s)',
+    'does not forward a failed completed preview to a legacy peer route (outgoing: %s)',
     async (outgoing) => {
       const thumbnail = await mount('ism-sync-thumbnail', {
         transfer: { ...transfer, outgoing, status: 'completed' },
@@ -35,23 +34,18 @@ describe('sync thumbnails', () => {
       local?.dispatchEvent(new Event('error'));
       await thumbnail.updateComplete;
       const source = thumbnail.querySelector('img');
-      expect(source).not.toBeNull();
-      expect(source?.getAttribute('src')).toContain('peer_id=peer1');
+      expect(source).toBeNull();
 
       thumbnail.transfer = { ...transfer, outgoing, status: 'completed', bytes_done: 100 };
-      await thumbnail.updateComplete;
-      expect(thumbnail.querySelector('img')?.getAttribute('src')).toBe(source?.getAttribute('src'));
-
-      source?.dispatchEvent(new Event('error'));
       await thumbnail.updateComplete;
       expect(thumbnail.querySelector('img')).toBeNull();
       expect(thumbnail.textContent).toContain('JPG');
     },
   );
 
-  it('keeps the file-type fallback after a failed preview and retries locally on completion', async () => {
+  it('never previews an unpublished incoming version and enables local preview on completion', async () => {
     const thumbnail = await mount('ism-sync-thumbnail', { transfer });
-    thumbnail.querySelector('img')?.dispatchEvent(new Event('error'));
+    expect(thumbnail.querySelector('img')).toBeNull();
     await thumbnail.updateComplete;
     expect(thumbnail.querySelector('img')).toBeNull();
     expect(thumbnail.textContent).toContain('JPG');
