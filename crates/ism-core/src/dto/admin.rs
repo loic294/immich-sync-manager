@@ -617,6 +617,12 @@ pub struct SyncActivity {
     pub peer_id: String,
     pub share_name: String,
     pub relative_path: String,
+    #[serde(default)]
+    #[ts(optional)]
+    pub source_path: Option<String>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub source_local: Option<bool>,
     pub location: Location,
     pub source: String,
     pub destination: String,

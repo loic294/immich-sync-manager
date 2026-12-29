@@ -46,6 +46,7 @@ pub(super) fn live_reads() -> Router<AppState> {
 #[derive(Default, Deserialize)]
 pub struct PageQuery {
     pub id: Option<String>,
+    pub peer_id: Option<String>,
     pub status: Option<String>,
     pub limit: Option<i64>,
     pub offset: Option<i64>,
@@ -306,6 +307,7 @@ async fn sync(
             limit,
             offset,
             q.id.as_deref(),
+            q.peer_id.as_deref(),
         )
         .await?,
     ))
@@ -466,7 +468,14 @@ pub(crate) async fn image_response(mut response: reqwest::Response) -> AppResult
         }
         bytes.extend_from_slice(&chunk);
     }
-    Ok(([(header::CONTENT_TYPE, content_type)], bytes).into_response())
+    Ok((
+        [
+            (header::CONTENT_TYPE, content_type),
+            (header::CACHE_CONTROL, "private, no-store".into()),
+        ],
+        bytes,
+    )
+        .into_response())
 }
 
 async fn sync_files(
@@ -474,11 +483,18 @@ async fn sync_files(
     Admin(_): Admin,
     Query(q): Query<SyncFileQuery>,
 ) -> AppResult<Json<SyncFileDetails>> {
-    if q.peer_id.is_some() {
-        return Err(AppError::conflict(
-            "remote_details_unavailable",
-            "Peer file previews are not part of the inventory protocol.",
-        ));
+    if let Some(peer_id) = &q.peer_id {
+        shared_location(&state, Some(peer_id), &q).await?;
+        let peer = crate::peers::net::peer(&state, peer_id).await?;
+        return crate::peers::net::get_json_within(
+            &state,
+            &peer,
+            &peer_file_url("files", &q),
+            Some(std::time::Duration::from_secs(10)),
+        )
+        .await
+        .map(Json)
+        .map_err(|error| AppError::conflict("remote_details_unavailable", error));
     }
     let location = shared_location(&state, None, &q).await?;
     Ok(Json(file_details(&state, &location).await?))
@@ -489,12 +505,54 @@ async fn sync_thumbnail(
     Admin(_): Admin,
     Query(q): Query<SyncFileQuery>,
 ) -> AppResult<Response> {
-    if q.peer_id.is_some() {
-        return Err(AppError::conflict(
-            "remote_preview_unavailable",
-            "Peer file previews are not part of the inventory protocol.",
-        ));
+    if let Some(peer_id) = &q.peer_id {
+        shared_location(&state, Some(peer_id), &q).await?;
+        let share = crate::peers::shares(&state)
+            .await?
+            .into_iter()
+            .find(|share| share.name == q.share && share.includes(peer_id))
+            .ok_or_else(|| AppError::not_found("share not found"))?;
+        if !crate::peers::work::allowed(&state, &share.id, peer_id).await? {
+            return Err(AppError::conflict(
+                "preview_outside_transfer_hours",
+                "Preview available during allowed transfer hours.",
+            ));
+        }
+        let peer = crate::peers::net::peer(&state, peer_id).await?;
+        let response = crate::peers::net::request(
+            &state,
+            &peer.url,
+            &peer.secret,
+            reqwest::Method::GET,
+            &peer_file_url("thumbnail", &q),
+            None,
+        )
+        .timeout(std::time::Duration::from_secs(10))
+        .send()
+        .await
+        .map_err(|error| {
+            AppError::conflict(
+                "remote_preview_unavailable",
+                crate::peers::net::net_error(&error),
+            )
+        })?;
+        if !response.status().is_success() {
+            let status = response.status();
+            return Err(AppError::conflict(
+                "remote_preview_unavailable",
+                format!("Peer preview returned HTTP {status}"),
+            ));
+        }
+        return image_response(response).await;
     }
     let location = shared_location(&state, None, &q).await?;
     thumbnail(&state, &location).await
+}
+
+fn peer_file_url(endpoint: &str, query: &SyncFileQuery) -> String {
+    format!(
+        "/api/peer/v2/{endpoint}?share={}&path={}",
+        crate::peers::reconcile::encode(&query.share),
+        crate::peers::reconcile::encode(&query.path)
+    )
 }

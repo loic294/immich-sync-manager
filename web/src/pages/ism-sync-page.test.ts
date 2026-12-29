@@ -112,14 +112,31 @@ describe('ism-sync-page', () => {
       'Queued',
     );
     expect(page.querySelectorAll('th')).toHaveLength(5);
-    expect(page.querySelector('ism-sync-thumbnail img')).toBeNull();
+    expect(page.querySelector('ism-sync-thumbnail img')?.getAttribute('src')).toContain(
+      'peer_id=p1',
+    );
+    expect(page.textContent).toContain('Incoming and outgoing sync activity');
     expect(get).toHaveBeenCalledWith('/api/admin/sync/page', {
       query: { status: 'active', limit: 250, offset: 0 },
     });
     done = 70;
     const calls = get.mock.calls.length;
-    live.push('/sync/page', { rows: [{ ...transfer, bytes_done: done }], total: 501 });
+    live.push('/sync/page', {
+      rows: [
+        { ...transfer, bytes_done: done },
+        {
+          ...transfer,
+          id: 'outgoing',
+          outgoing: true,
+          source: 'ISM: Archive',
+          destination: 'ISM: Other receiver',
+        },
+      ],
+      total: 501,
+    });
     await vi.waitFor(() => expect(page.textContent).toContain('70%'));
+    expect(page.querySelectorAll('tbody tr')).toHaveLength(2);
+    expect(page.textContent).toContain('ISM: Other receiver');
     expect(get).toHaveBeenCalledTimes(calls);
     page.querySelector<HTMLButtonElement>('#sync-tab-completed')?.click();
     await vi.waitFor(() =>
@@ -148,7 +165,14 @@ describe('ism-sync-page', () => {
         query: { share: 'Photos', path: 'Trip/photo.jpg', peer_id: undefined },
       }),
     );
-    expect(page.querySelector('ism-sync-thumbnail img')).toBeNull();
+    expect(page.querySelector('ism-sync-thumbnail img')?.getAttribute('src')).not.toContain(
+      'peer_id',
+    );
+    await vi.waitFor(() =>
+      expect(get).toHaveBeenCalledWith('/api/admin/sync/page', {
+        query: { id: 'tr1', limit: 1, peer_id: 'p1' },
+      }),
+    );
     const buttons = [...page.querySelectorAll('ism-sync-detail button')].map(
       (button) => button.textContent,
     );
@@ -157,7 +181,7 @@ describe('ism-sync-page', () => {
     expect(page.textContent).not.toContain('Cannot verify the source folder');
   });
 
-  it('shows receiver totals and warns explicitly when outgoing progress is unavailable', async () => {
+  it('shows measured bidirectional totals, throughput and ETA, but does not claim completion with unavailable receivers', async () => {
     const progress: SyncProgress = {
       files_total: 8,
       files_completed: 2,
@@ -181,7 +205,8 @@ describe('ism-sync-page', () => {
     const page = await mount('ism-sync-page');
     await vi.waitFor(() => expect(page.textContent).toContain('2 of 8 items completed'));
     expect(page.textContent).toContain('4.0 MB of 10 MB');
-    expect(page.textContent).toContain('Transfer speed is not measured');
+    expect(page.textContent).toContain('8.4 Mbps');
+    expect(page.textContent).toContain('(last minute)');
     expect(page.textContent).toContain('6 sec remaining');
     expect(
       page.querySelector<HTMLProgressElement>('[aria-label="Total sync progress"]')?.value,

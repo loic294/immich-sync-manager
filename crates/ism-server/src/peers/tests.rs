@@ -169,6 +169,219 @@ async fn drained(me: &Instance) {
 }
 
 #[tokio::test]
+async fn activity_merges_receiver_pages_and_keeps_remote_details_scoped() {
+    let (a, mut b) = pair().await;
+    for index in 0..260 {
+        write(&a.shared.join(format!("alpha-{index:03}.jpg")), b"alpha");
+    }
+    for index in 0..2 {
+        write(&b.shared.join(format!("beta-{index}.jpg")), b"beta");
+    }
+    scan(&a).await;
+    scan(&b).await;
+    compare(&a).await;
+    compare(&b).await;
+    let page = super::activity::page(&a.state, "active", 500, 0, None, None)
+        .await
+        .unwrap();
+    assert!(page.warnings.is_empty(), "{:?}", page.warnings);
+    assert_eq!(page.total, 262);
+    assert_eq!(page.rows.len(), 262);
+    assert_eq!(page.rows.iter().filter(|row| row.outgoing).count(), 260);
+    assert_eq!(page.progress.files_total, 262);
+    assert_eq!(page.progress.bytes_total, 260 * 5 + 2 * 4);
+    let outgoing = page.rows.iter().find(|row| row.outgoing).unwrap();
+    assert_eq!(outgoing.source, "ISM: Alpha");
+    assert_eq!(outgoing.destination, "ISM: Beta");
+    let detail = super::activity::page(
+        &a.state,
+        "all",
+        1,
+        0,
+        Some(&outgoing.id),
+        Some(&outgoing.peer_id),
+    )
+    .await
+    .unwrap();
+    assert_eq!(detail.rows.len(), 1);
+    assert!(detail.rows[0].outgoing);
+    assert_eq!(detail.rows[0].id, outgoing.id);
+    assert_eq!(detail.rows[0].peer_id, outgoing.peer_id);
+    let boundary = super::activity::page(&a.state, "active", 10, 248, None, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        boundary.rows.iter().map(|row| &row.id).collect::<Vec<_>>(),
+        page.rows[248..258]
+            .iter()
+            .map(|row| &row.id)
+            .collect::<Vec<_>>()
+    );
+    let receiver_peer = net::peers(&b.state).await.unwrap().remove(0);
+    let absent =
+        super::activity::peer_page(&b.state, &receiver_peer.id, "all", 1, 0, Some("not-owned"))
+            .await
+            .unwrap();
+    assert!(absent.rows.is_empty());
+    b.tasks.remove(0).abort();
+    let partial = super::activity::page(&a.state, "active", 10, 0, None, None)
+        .await
+        .unwrap();
+    assert_eq!(partial.rows.len(), 2);
+    assert_eq!(partial.progress.files_total, 2);
+    assert!(
+        partial
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("Outgoing sync with Beta is unavailable"))
+    );
+    assert_eq!(partial.progress.eta_seconds, None);
+}
+
+#[tokio::test]
+async fn peer_previews_expose_only_enabled_shared_files_and_metadata_does_not_wait_for_hours() {
+    let (a, b) = pair().await;
+    write(&b.shared.join("photo.jpg"), b"synthetic-photo");
+    write(&b.shared.join("photo.jpg.xmp"), b"synthetic-sidecar");
+    let peer = net::peers(&a.state).await.unwrap().remove(0);
+    crate::db::set_setting(
+        &b.state.db,
+        "sync_schedule",
+        &serde_json::json!({
+            "timezone":"UTC", "windows":[{"days":[],"start":"00:00","end":"00:00"}]
+        })
+        .to_string(),
+    )
+    .await
+    .unwrap();
+    let details: ism_core::dto::SyncFileDetails = net::get_json(
+        &a.state,
+        &peer,
+        "/api/peer/v2/files?share=Archive&path=photo.jpg",
+    )
+    .await
+    .unwrap();
+    assert_eq!(details.files.len(), 2);
+    assert!(
+        details
+            .files
+            .iter()
+            .any(|file| file.path.ends_with("photo.jpg.xmp"))
+    );
+    let denied = net::get_json::<serde_json::Value>(
+        &a.state,
+        &peer,
+        "/api/peer/v2/thumbnail?share=Archive&path=photo.jpg",
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        denied.contains("preview_outside_transfer_hours"),
+        "{denied}"
+    );
+    use wiremock::{
+        Mock, MockServer, ResponseTemplate,
+        matchers::{method, path},
+    };
+    let immich = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/search/metadata"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "assets":{"items":[{"id":"photo","originalPath":"/library/shared/photo.jpg"}]}
+        })))
+        .mount(&immich)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/assets/photo/thumbnail"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_bytes(b"synthetic-thumbnail".to_vec())
+                .insert_header("content-type", "image/jpeg"),
+        )
+        .mount(&immich)
+        .await;
+    let now = crate::db::now();
+    sqlx::query(
+        "INSERT INTO immich_servers(id,name,url,maintenance_json,created_at)
+        VALUES('preview-server','Preview',$1,$3,$2)",
+    )
+    .bind(immich.uri())
+    .bind(&now)
+    .bind(serde_json::to_string(&ism_core::maintenance::MaintenanceState::default()).unwrap())
+    .execute(&b.state.db)
+    .await
+    .unwrap();
+    let key = b
+        .state
+        .secrets
+        .encrypt(
+            crate::immich::registry::API_KEY_PURPOSE,
+            "synthetic-thumbnail-key",
+        )
+        .unwrap();
+    sqlx::query("INSERT INTO immich_accounts(id,server_id,label,email,immich_user_id,is_admin,api_key_enc,status,created_at)
+        VALUES('preview-account','preview-server','Preview','preview@ism.example','preview-user',FALSE,$1,'ok',$2)")
+        .bind(key).bind(&now).execute(&b.state.db).await.unwrap();
+    sqlx::query("INSERT INTO immich_libraries(id,server_id,name,owner_user_id,import_paths_json,refreshed_at)
+        VALUES('preview-library','preview-server','Preview','preview-user','[\"/library\"]',$1)")
+        .bind(&now).execute(&b.state.db).await.unwrap();
+    sqlx::query("UPDATE mappings SET server_id='preview-server',library_id='preview-library',immich_import_path='/library'")
+        .execute(&b.state.db).await.unwrap();
+    crate::db::set_setting(
+        &b.state.db,
+        "sync_schedule",
+        r#"{"timezone":"UTC","windows":[]}"#,
+    )
+    .await
+    .unwrap();
+    let response = net::request(
+        &a.state,
+        &peer.url,
+        &peer.secret,
+        reqwest::Method::GET,
+        "/api/peer/v2/thumbnail?share=Archive&path=photo.jpg",
+        None,
+    )
+    .send()
+    .await
+    .unwrap();
+    let status = response.status();
+    let content_type = response.headers()["content-type"].clone();
+    let bytes = response.bytes().await.unwrap();
+    assert!(
+        status.is_success(),
+        "{status}: {}",
+        String::from_utf8_lossy(&bytes)
+    );
+    assert_eq!(content_type, "image/jpeg");
+    assert_eq!(bytes.as_ref(), b"synthetic-thumbnail");
+    for path in ["../outside.jpg", ".ism-root", "@eaDir/photo.jpg"] {
+        let path = format!(
+            "/api/peer/v2/files?share=Archive&path={}",
+            reconcile::encode(path)
+        );
+        assert!(
+            net::get_json::<serde_json::Value>(&a.state, &peer, &path)
+                .await
+                .is_err()
+        );
+    }
+    sqlx::query("UPDATE shares SET enabled=FALSE")
+        .execute(&b.state.db)
+        .await
+        .unwrap();
+    assert!(
+        net::get_json::<serde_json::Value>(
+            &a.state,
+            &peer,
+            "/api/peer/v2/files?share=Archive&path=photo.jpg"
+        )
+        .await
+        .is_err()
+    );
+}
+
+#[tokio::test]
 async fn baseline_unions_inventories_and_preserves_both_versions_before_replacement() {
     let (mut a, mut b) = pair().await;
     write(&a.shared.join("alpha.jpg"), b"alpha only");
@@ -289,6 +502,21 @@ async fn restart_resumes_verified_ranges_without_replacing_the_work_identity() {
     workers(&mut b);
     drained(&b).await;
     assert_eq!(std::fs::read(b.shared.join("resume.jpg")).unwrap(), bytes);
+    let sender = net::peers(&b.state).await.unwrap().remove(0);
+    let progress = super::activity::peer_page(&b.state, &sender.id, "all", 10, 0, None)
+        .await
+        .unwrap()
+        .progress;
+    assert_eq!(progress.bytes_total, bytes.len() as u64);
+    assert_eq!(progress.bytes_done, bytes.len() as u64);
+    assert!(
+        progress.bytes_per_second > 0.0,
+        "real range downloads must record throughput"
+    );
+    assert!(
+        progress.bytes_per_second <= (bytes.len() - 12_345) as f64,
+        "resumed staging must not be counted as newly received bytes"
+    );
     let (phase, operation, upload, done): (String, Option<String>, Option<String>, i64) =
         sqlx::query_as("SELECT phase,operation_id,upload_id,bytes_done FROM sync_work WHERE id=$1")
             .bind(&id)

@@ -83,6 +83,9 @@ fn affected(url: &str, event: &ServerEvent) -> bool {
 }
 
 fn recheck(url: &str, data: &Value) -> Option<Instant> {
+    if url.split('?').next() == Some("/sync/page") {
+        return Some(Instant::now() + Duration::from_secs(2));
+    }
     if url != "/attention" {
         return None;
     }

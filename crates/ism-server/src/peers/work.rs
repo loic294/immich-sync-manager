@@ -307,6 +307,8 @@ async fn download(state: &AppState, work: &Work, share: &Share, root: &Root) -> 
         }
     } else if !work.source_local {
         let peer = net::peer(state, &work.peer_id).await?;
+        let started = std::time::Instant::now();
+        let mut reported = started;
         let mut file = tokio::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -381,6 +383,23 @@ async fn download(state: &AppState, work: &Work, share: &Share, root: &Root) -> 
                     ));
                 }
                 file.write_all(&bytes).await?;
+                let now = std::time::Instant::now();
+                state.sync_rates.lock().await.record(
+                    &work.peer_id,
+                    bytes.len() as u64,
+                    started,
+                    now,
+                );
+                if now.duration_since(reported) >= Duration::from_secs(1) {
+                    sqlx::query("UPDATE sync_work SET bytes_done=$1,updated_at=$2 WHERE id=$3")
+                        .bind((offset + received) as i64)
+                        .bind(db::now())
+                        .bind(&work.id)
+                        .execute(&state.db)
+                        .await?;
+                    state.emit(ServerEvent::SyncChanged);
+                    reported = now;
+                }
             }
             if received != end - offset + 1 {
                 return Err(AppError::conflict(

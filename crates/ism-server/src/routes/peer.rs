@@ -21,6 +21,8 @@ pub fn router() -> Router<AppState> {
         .route("/inventory", get(inventory))
         .route("/content", get(content))
         .route("/sync-activity", get(sync_activity))
+        .route("/files", get(file_details))
+        .route("/thumbnail", get(thumbnail))
 }
 
 /// A paired peer whose request carries a valid signature over the original URI.
@@ -176,6 +178,38 @@ async fn sync_activity(
         ));
     }
     Ok(Json(
-        peers::activity::peer_page(&state, &peer.id, status, limit, offset).await?,
+        peers::activity::peer_page(&state, &peer.id, status, limit, offset, query.id.as_deref())
+            .await?,
     ))
+}
+
+async fn file_details(
+    State(state): State<AppState>,
+    PeerAuth(peer): PeerAuth,
+    Query(query): Query<super::activity::SyncFileQuery>,
+) -> AppResult<Json<ism_core::dto::SyncFileDetails>> {
+    let location = super::activity::shared_location(&state, Some(&peer.id), &query).await?;
+    Ok(Json(
+        super::activity::file_details(&state, &location).await?,
+    ))
+}
+
+async fn thumbnail(
+    State(state): State<AppState>,
+    PeerAuth(peer): PeerAuth,
+    Query(query): Query<super::activity::SyncFileQuery>,
+) -> AppResult<Response> {
+    let location = super::activity::shared_location(&state, Some(&peer.id), &query).await?;
+    let share = peers::shares(&state)
+        .await?
+        .into_iter()
+        .find(|share| share.name == query.share && share.includes(&peer.id))
+        .ok_or_else(|| AppError::not_found("share not found"))?;
+    if !peers::work::allowed(&state, &share.id, &peer.id).await? {
+        return Err(AppError::conflict(
+            "preview_outside_transfer_hours",
+            "Preview available during allowed transfer hours.",
+        ));
+    }
+    super::activity::thumbnail(&state, &location).await
 }

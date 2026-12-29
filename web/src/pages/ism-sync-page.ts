@@ -13,7 +13,14 @@ import type { Window } from '@/api/generated/Window';
 import { IsmPage } from '@/base/ism-page';
 import type { PageChange } from '@/components/ism-pagination';
 import type { IsmSyncDetail } from '@/components/ism-sync-detail';
-import { formatBytes, formatDate, formatDuration, humanize, percent } from '@/util/format';
+import {
+  formatBitRate,
+  formatBytes,
+  formatDate,
+  formatDuration,
+  humanize,
+  percent,
+} from '@/util/format';
 import { statusBadge } from '@/util/status';
 import { tabKeydown } from '@/util/tabs';
 import '@/components/ism-pagination';
@@ -161,7 +168,7 @@ export class IsmSyncPage extends IsmPage {
       }
       <div class="flex flex-wrap items-baseline justify-between gap-x-6 gap-y-2 text-sm tabular-nums">
         <span>${formatBytes(p.bytes_done)} of ${formatBytes(p.bytes_total)}</span>
-        <span>Transfer speed is not measured</span>
+        <span>${formatBitRate(p.bytes_per_second)} <span class="text-base-content/70">(last minute)</span></span>
         <span>${eta}</span>
       </div>
     </section>
@@ -241,7 +248,7 @@ export class IsmSyncPage extends IsmPage {
         )}
       </div>
       <div id="sync-panel" role="tabpanel" aria-labelledby=${`sync-tab-${this.view}`}>
-        ${this.view === 'active' ? html`<p class="px-4 pt-3 text-xs text-base-content/70">Incoming work only, from fresh inventories on both peers. Different same-path files are preserved automatically. Outgoing progress is available on the receiving instance.</p>` : nothing}
+        ${this.view === 'active' ? html`<p class="px-4 pt-3 text-xs text-base-content/70">Incoming and outgoing sync activity, with current runs first, then files in queue order. Different same-path files are preserved automatically.</p>` : nothing}
         ${this.view === 'attention' ? html`<p class="px-4 pt-3 text-xs text-base-content/70">Waiting work retries automatically. Decisions remain blocked until you explicitly review the item. Existing library files, trash and pairings are retained.</p>` : nothing}
         <div class="overflow-x-auto">
           <table class="table table-sm">
@@ -264,7 +271,7 @@ export class IsmSyncPage extends IsmPage {
               ${this.view === 'completed' ? html`<td class="whitespace-nowrap">${formatDate(t.finished_at)}</td>` : nothing}
             </tr>`,
                   )
-                : html`<tr><td colspan=${this.view === 'completed' ? 6 : 5} class="p-6 text-center text-base-content/70">${this.view === 'completed' ? 'No completed syncs recorded yet.' : this.view === 'attention' ? 'No incoming work is waiting or needs a decision.' : 'No incoming work is queued. Inventory and cutover status are reported separately.'}</td></tr>`
+                : html`<tr><td colspan=${this.view === 'completed' ? 6 : 5} class="p-6 text-center text-base-content/70">${this.view === 'completed' ? 'No completed syncs recorded yet.' : this.view === 'attention' ? 'No sync work is waiting or needs a decision.' : 'No active or queued files. New peer changes will appear here.'}</td></tr>`
             }</tbody>
           </table>
         </div>

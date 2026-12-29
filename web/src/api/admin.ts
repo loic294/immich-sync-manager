@@ -124,7 +124,8 @@ export function createAdmin(read: Pick<ApiClient, 'get'> = api) {
     sync: () => read.get<SyncStatus>(`${A}/sync`, { query: { summary: true } }),
     syncPage: (status = 'active', limit = 250, offset = 0) =>
       read.get<SyncPage>(`${A}/sync/page`, { query: { status, limit, offset } }),
-    syncTransfer: (id: string) => read.get<SyncPage>(`${A}/sync/page`, { query: { id, limit: 1 } }),
+    syncTransfer: (id: string, peerId?: string) =>
+      read.get<SyncPage>(`${A}/sync/page`, { query: { id, limit: 1, peer_id: peerId } }),
     syncFiles: (share: string, path: string, peerId?: string) =>
       read.get<SyncFileDetails>(`${A}/sync/files`, { query: { share, path, peer_id: peerId } }),
     syncThumbnail: (share: string, path: string, peerId?: string) =>

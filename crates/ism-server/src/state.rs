@@ -45,6 +45,7 @@ pub struct Inner {
     pub http: reqwest::Client,
     pub events: broadcast::Sender<ServerEvent>,
     pub(crate) peer_file_counts: Mutex<HashMap<String, crate::peers::net::ShareFileCounts>>,
+    pub(crate) sync_rates: Mutex<crate::peers::activity::ReceiveRates>,
     pub(crate) worker_evidence: crate::worker_evidence::Registry,
     pub(crate) wait_logs: Arc<crate::wait_log::WaitLogs>,
     /// Bounds background root probes when a network mount stops responding.
@@ -123,6 +124,7 @@ impl AppState {
             http,
             events,
             peer_file_counts: Mutex::new(HashMap::new()),
+            sync_rates: Mutex::new(crate::peers::activity::ReceiveRates::default()),
             worker_evidence: crate::worker_evidence::Registry::default(),
             wait_logs: Arc::new(crate::wait_log::WaitLogs::default()),
             queue_root_probes: Arc::new(Semaphore::new(crate::queue_evidence::ROOT_PROBE_LIMIT)),

@@ -24,8 +24,11 @@ export class IsmSyncDetail extends IsmPage {
   private dialog = createRef<HTMLDialogElement>();
   private operation = createRef<IsmOperationDetail>();
   private selectedId: string | undefined;
+  private selectedPeer: string | undefined;
   async show(transfer: SyncActivity) {
+    const peer = transfer.outgoing ? transfer.peer_id : undefined;
     this.selectedId = transfer.id;
+    this.selectedPeer = peer;
     this.transfer = transfer;
     this.files = undefined;
     this.fileError = undefined;
@@ -34,18 +37,24 @@ export class IsmSyncDetail extends IsmPage {
     this.dialog.value?.showModal();
     void this.reload();
     try {
-      const files = await admin.syncFiles(transfer.share_name, transfer.relative_path);
-      if (this.selectedId === transfer.id) this.files = files;
+      const sourceLocal = transfer.outgoing ? !transfer.source_local : !!transfer.source_local;
+      const files = await admin.syncFiles(
+        transfer.share_name,
+        transfer.source_path ?? transfer.relative_path,
+        sourceLocal ? undefined : transfer.peer_id,
+      );
+      if (this.selectedId === transfer.id && this.selectedPeer === peer) this.files = files;
     } catch (error) {
-      if (this.selectedId === transfer.id)
+      if (this.selectedId === transfer.id && this.selectedPeer === peer)
         this.fileError = error instanceof Error ? error.message : String(error);
     }
   }
   protected override async load() {
     const id = this.selectedId;
     if (!id) return;
-    const page = await this.data.syncTransfer(id);
-    if (id !== this.selectedId) return;
+    const peer = this.selectedPeer;
+    const page = await this.data.syncTransfer(id, peer);
+    if (id !== this.selectedId || peer !== this.selectedPeer) return;
     const transfer = page.rows[0];
     if (!transfer)
       throw new Error(
@@ -76,6 +85,7 @@ export class IsmSyncDetail extends IsmPage {
     return html`<dialog class="modal" aria-labelledby="sync-detail-title" ${ref(this.dialog)}
       @close=${() => {
         this.selectedId = undefined;
+        this.selectedPeer = undefined;
         void this.reload();
       }}>
       <div class="modal-box max-w-4xl">
@@ -92,16 +102,16 @@ export class IsmSyncDetail extends IsmPage {
             <span class="text-sm">${formatBytes(t.bytes_done)} / ${formatBytes(t.size)}</span></div>
           <progress class="progress progress-primary w-full" aria-label="Transfer progress" value=${percent(t.bytes_done, t.size)} max="100"></progress>
           <dl class="my-4 grid grid-cols-1 gap-2 text-sm sm:grid-cols-[auto_1fr]">
-            <dt class="font-medium">Shared folder</dt><dd class="break-all">${`Share ${t.share_name}/${t.relative_path.split('/').slice(0, -1).join('/')}`}</dd>
+            <dt class="font-medium">Source folder</dt><dd class="break-all">${this.files?.folder ?? `Share ${t.share_name}/${(t.source_path ?? t.relative_path).split('/').slice(0, -1).join('/')}`}</dd>
             <dt class="font-medium">Destination folder</dt><dd class="break-all">${t.destination_path.split('/').slice(0, -1).join('/')}</dd>
             <dt class="font-medium">Destination file</dt><dd class="break-all">${t.destination_path}</dd>
             <dt class="font-medium">Queued</dt><dd>${formatDate(t.queued_at)}</dd>
             <dt class="font-medium">Finished</dt><dd>${formatDate(t.finished_at)}</dd>
           </dl>
           ${t.error ? html`<details class="my-3 text-xs"><summary class="cursor-pointer">Technical details</summary><p class="mt-1 break-all">${t.error}</p></details>` : nothing}
-          <h3 class="font-semibold">Current local file & related sidecars</h3>
+          <h3 class="font-semibold">Source file & related sidecars</h3>
           ${this.files ? html`<p class="break-all text-xs">${this.files.folder}</p>` : nothing}
-          <p class="text-xs text-base-content/70">This is the current destination, not a remote version preview. It may differ from queued incoming content.</p>
+          <p class="text-xs text-base-content/70">Current files at the source. These may differ from the queued revision if the source has changed.</p>
           ${this.fileError ? html`<details class="my-2 text-xs text-base-content/70"><summary class="cursor-pointer">Preview unavailable</summary><p class="mt-1 break-all">${this.fileError}</p></details>` : nothing}
           ${
             this.files

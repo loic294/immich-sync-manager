@@ -37,6 +37,24 @@ Do not expose peer endpoints to an untrusted public network.
 The local and last observed peer file counts describe inventories, not a filesystem scan run by
 the UI. Equal counts do not prove equal contents.
 
+## Sync activity and progress
+
+The Sync page combines local incoming work with outgoing work reported by each receiver over
+the signed v2 API. Active, queued and completed work share one paginated view, with running work
+first. Receiver failures are shown explicitly; incomplete totals never claim overall completion.
+The browser receives live snapshots over its WebSocket, including changes when only the remote
+receiver is making progress.
+
+Progress includes both directions. Transfer speed measures actual received network bytes over
+the last minute (or time since transfers began if shorter), not resumed staging bytes or local
+preservation copies. Remaining time is estimated from outstanding network bytes and measured
+speed; it is unavailable when receivers cannot be checked or no transfer is running.
+
+Thumbnails can come from the peer before publication and from the local destination afterward.
+Transfer details show current source files and related sidecars. These previews describe the
+current source, not a revision-pinned conflict comparison; source paths are retained for renamed
+and preservation copies. Peer thumbnails respect transfer hours and enabled share membership.
+
 ## Convergence and safety
 
 Independent peer comparisons use revision-pinned pages of at most 500 entries. A continuing

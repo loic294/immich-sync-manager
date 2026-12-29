@@ -1162,13 +1162,19 @@ async fn activity_websocket_requires_a_session_and_same_origin_and_streams_chang
 async fn fresh_reporting_harness() -> Harness {
     let h = harness().await;
     h.map_root().await;
+    let secret = h
+        .state
+        .secrets
+        .encrypt(crate::peers::net::SECRET_PURPOSE, "example-peer-secret")
+        .unwrap();
     for peer in ["fresh-peer", "other-peer"] {
         sqlx::query(
             "INSERT INTO peers(id,name,url,secret_enc,status,created_at)
-            VALUES($1,$1,'https://peer.example','unused','online',$2)",
+            VALUES($1,$1,'http://127.0.0.1:1',$3,'online',$2)",
         )
         .bind(peer)
         .bind(crate::db::now())
+        .bind(&secret)
         .execute(&h.state.db)
         .await
         .unwrap();
@@ -1213,7 +1219,160 @@ async fn fresh_reporting_work(h: &Harness, id: &str, phase: &str, peer: &str) {
 }
 
 #[tokio::test]
-async fn fresh_sync_activity_pages_verified_work_without_inventing_outgoing_progress() {
+async fn sync_websocket_refreshes_receiver_only_progress_without_local_events() {
+    use futures_util::{SinkExt, StreamExt};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    };
+    use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+
+    let h = fresh_reporting_harness().await;
+    let receiver = MockServer::start().await;
+    let done = Arc::new(AtomicU64::new(25));
+    let value = done.clone();
+    Mock::given(path("/api/peer/v2/sync-activity"))
+        .respond_with(move |_: &wiremock::Request| {
+            let done = value.load(Ordering::SeqCst);
+            ResponseTemplate::new(200).set_body_json(json!({
+                "rows":[{
+                    "id":"remote-work","outgoing":false,"peer_id":"sender-on-receiver",
+                    "share_name":"Archive","relative_path":"photo.jpg",
+                    "location":{"root_id":"photos","path":"photo.jpg"},
+                    "source":"ISM: Test","destination":"ISM: Receiver",
+                    "destination_path":"/library/photo.jpg","status":"running",
+                    "size":100,"bytes_done":done,"error":null,
+                    "queued_at":"2026-01-01T00:00:00Z","finished_at":null,"operation_id":null
+                }],
+                "total":1,"warnings":[],
+                "progress":{"files_total":1,"files_completed":0,"bytes_total":100,
+                    "bytes_done":done,"bytes_per_second":25.0,"eta_seconds":null,
+                    "queued":0,"running":1,"publishing":0,"failed":0}
+            }))
+        })
+        .mount(&receiver)
+        .await;
+    sqlx::query("DELETE FROM peers WHERE id='other-peer'")
+        .execute(&h.state.db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE peers SET url=$1 WHERE id='fresh-peer'")
+        .bind(receiver.uri())
+        .execute(&h.state.db)
+        .await
+        .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let app = h.app.clone();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let mut request = format!("ws://{address}/api/admin/live")
+        .into_client_request()
+        .unwrap();
+    request
+        .headers_mut()
+        .insert(header::COOKIE, h.cookie.parse().unwrap());
+    let (mut socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+    socket
+        .send(Message::Text(
+            r#"{"type":"subscribe","id":1,"url":"/sync/page?status=active"}"#.into(),
+        ))
+        .await
+        .unwrap();
+    for expected in [25, 75] {
+        let snapshot = tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                if let Message::Text(text) = socket.next().await.unwrap().unwrap() {
+                    let value: Value = serde_json::from_str(&text).unwrap();
+                    if value["type"] == "snapshot" {
+                        break value;
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(snapshot["status"], 200, "{snapshot}");
+        assert_eq!(snapshot["data"]["rows"][0]["outgoing"], true);
+        assert_eq!(snapshot["data"]["rows"][0]["bytes_done"], expected);
+        assert_eq!(snapshot["data"]["progress"]["bytes_done"], expected);
+        assert_eq!(snapshot["data"]["progress"]["bytes_per_second"], 25.0);
+        done.store(75, Ordering::SeqCst);
+    }
+    socket.close(None).await.unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn sync_previews_proxy_peer_images_and_sidecars_without_exposing_disabled_shares() {
+    use wiremock::{
+        Mock, MockServer, ResponseTemplate,
+        matchers::{path, query_param},
+    };
+    let h = fresh_reporting_harness().await;
+    let peer = MockServer::start().await;
+    sqlx::query("UPDATE peers SET url=$1 WHERE id='fresh-peer'")
+        .bind(peer.uri())
+        .execute(&h.state.db)
+        .await
+        .unwrap();
+    Mock::given(path("/api/peer/v2/thumbnail"))
+        .and(query_param("share", "Archive"))
+        .and(query_param("path", "Trip/photo.jpg"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "image/jpeg")
+                .set_body_bytes(b"synthetic-thumbnail".to_vec()),
+        )
+        .expect(1)
+        .mount(&peer)
+        .await;
+    Mock::given(path("/api/peer/v2/files"))
+        .and(query_param("share","Archive")).and(query_param("path","Trip/photo.jpg"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "folder":"/example/remote/Trip",
+            "files":[{"path":"Trip/photo.jpg","role":"original"},{"path":"Trip/photo.jpg.xmp","role":"sidecar"}]
+        }))).expect(1).mount(&peer).await;
+    let thumbnail =
+        "/api/admin/sync/thumbnail?share=Archive&path=Trip%2Fphoto.jpg&peer_id=fresh-peer";
+    assert_eq!(
+        send(&h.app, get(thumbnail, &[])).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    let reply = send(&h.app, get(thumbnail, &h.admin())).await;
+    assert_eq!(
+        reply.status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&reply.body)
+    );
+    assert_eq!(reply.headers["content-type"], "image/jpeg");
+    assert_eq!(reply.headers["cache-control"], "private, no-store");
+    assert_eq!(reply.body.as_ref(), b"synthetic-thumbnail");
+    let files = send(
+        &h.app,
+        get(
+            "/api/admin/sync/files?share=Archive&path=Trip%2Fphoto.jpg&peer_id=fresh-peer",
+            &h.admin(),
+        ),
+    )
+    .await;
+    assert_eq!(files.status, StatusCode::OK, "{}", files.json());
+    assert_eq!(files.json()["files"][1]["path"], "Trip/photo.jpg.xmp");
+    sqlx::query("UPDATE shares SET enabled=FALSE")
+        .execute(&h.state.db)
+        .await
+        .unwrap();
+    assert_eq!(
+        send(&h.app, get(thumbnail, &h.admin())).await.status,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn fresh_sync_activity_pages_verified_work_and_reports_unavailable_receivers() {
     let h = fresh_reporting_harness().await;
     for (id, phase, peer) in [
         ("queued.jpg", "queued", "fresh-peer"),
@@ -1247,7 +1406,7 @@ async fn fresh_sync_activity_pages_verified_work_without_inventing_outgoing_prog
             .as_array()
             .unwrap()
             .iter()
-            .any(|warning| warning.as_str().unwrap().contains("incoming work only"))
+            .any(|warning| warning.as_str().unwrap().contains("Outgoing sync with"))
     );
     assert!(
         page["rows"]
@@ -1277,7 +1436,7 @@ async fn fresh_sync_activity_pages_verified_work_without_inventing_outgoing_prog
     .await
     .json();
     assert_eq!(attention["total"], 2);
-    let scoped = crate::peers::activity::peer_page(&h.state, "fresh-peer", "all", 2, 0)
+    let scoped = crate::peers::activity::peer_page(&h.state, "fresh-peer", "all", 2, 0, None)
         .await
         .unwrap();
     assert_eq!(scoped.total, 6);
