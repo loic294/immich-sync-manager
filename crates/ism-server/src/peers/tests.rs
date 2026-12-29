@@ -6831,7 +6831,7 @@ async fn legacy_synology_events_and_backfill_do_not_apply_metadata_or_stall_the_
 }
 
 #[tokio::test]
-async fn legacy_queued_synology_metadata_fails_without_adoption_or_publication() {
+async fn legacy_ignored_transfers_are_retired_without_adoption_or_publication() {
     let (mut a, mut b) = pair().await;
     stop_workers(&mut a).await;
     stop_workers(&mut b).await;
@@ -6852,10 +6852,12 @@ async fn legacy_queued_synology_metadata_fails_without_adoption_or_publication()
         .await
         .is_err()
     );
-    // Seed pre-upgrade state directly: one adoptable copy and one interrupted download.
+    // Seed old queue entries, including an issue that predates the new glob rule.
     for (id, path, status) in [
         ("legacy-copy", metadata, "queued"),
         ("legacy-download", "@eaDir/missing.jpg", "running"),
+        ("ignored-failed", "trip/photo.tmp", "failed"),
+        ("unrelated-failed", "trip/photo.jpg", "failed"),
     ] {
         sqlx::query(
             "INSERT INTO transfers (id, peer_id, share_id, rel_path, sha256, size, vv_json,
@@ -6884,21 +6886,65 @@ async fn legacy_queued_synology_metadata_fails_without_adoption_or_publication()
     super::transfer::recover_after_restart(&b.state)
         .await
         .unwrap();
-    sqlx::query("UPDATE peers SET status = 'online'")
+    let files = ism_core::dto::FileSettings {
+        junk_names: vec!["*.tmp".into()],
+        ..Default::default()
+    };
+    crate::settings::apply_admin(
+        &b.state,
+        &ism_core::dto::SettingsInput {
+            instance_name: "Beta".into(),
+            primary_instance_id: None,
+            files: Some(files),
+        },
+    )
+    .await
+    .unwrap();
+    for id in ["ignored-failed", "unrelated-failed"] {
+        sqlx::query(
+            "INSERT INTO sync_recovery(id,kind,target_id,state,code,created_at,updated_at)
+             VALUES($1,'transfer',$2,'waiting','invalid_location',$3,$3)",
+        )
+        .bind(format!("transfer:{id}"))
+        .bind(id)
+        .bind(crate::db::now())
+        .execute(&b.state.db)
+        .await
+        .unwrap();
+        for key in [format!("transfer:{id}"), format!("recovery:transfer:{id}")] {
+            let task = crate::activity::Task::start(&b.state, key, "Transfer", id, Some("/sync"))
+                .await
+                .unwrap();
+            task.finish::<()>(&Err(crate::error::AppError::conflict(
+                "transfer_blocked",
+                "NAS metadata and ignored names are excluded from peer replication",
+            )))
+            .await
+            .unwrap();
+        }
+    }
+    // Retiring queue metadata must not depend on the peer, mount, or transfer schedule.
+    sqlx::query("UPDATE peers SET status = 'offline'")
         .execute(&b.state.db)
         .await
         .unwrap();
     let worker = tokio::spawn(super::transfer::run(b.state.clone()));
+    let reporting = tokio::spawn(crate::activity::run(b.state.clone()));
     let result = tokio::time::timeout(Duration::from_secs(3), async {
         loop {
-            let failed: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM transfers WHERE status = 'failed'
-                 AND error = 'NAS metadata and ignored names are excluded from peer replication'",
-            )
-            .fetch_one(&b.state.db)
-            .await
-            .unwrap();
-            if failed == 2 {
+            let remaining: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM transfers WHERE id != 'unrelated-failed'")
+                    .fetch_one(&b.state.db)
+                    .await
+                    .unwrap();
+            let activity = crate::activity::page(&b.state, 50, 0).await.unwrap();
+            let ignored_issue = activity.current.iter().any(|entry| {
+                matches!(
+                    entry.task_key.as_str(),
+                    "transfer:ignored-failed" | "recovery:transfer:ignored-failed"
+                )
+            });
+            if remaining == 0 && !ignored_issue {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -6906,11 +6952,41 @@ async fn legacy_queued_synology_metadata_fails_without_adoption_or_publication()
     })
     .await;
     worker.abort();
+    reporting.abort();
     let _ = worker.await;
-    result.unwrap();
+    let _ = reporting.await;
+    assert!(
+        result.is_ok(),
+        "ignored transfers did not retire: transfers={:?}, reports={:?}",
+        sqlx::query_as::<_, (String, String)>("SELECT id,status FROM transfers")
+            .fetch_all(&b.state.db)
+            .await
+            .unwrap(),
+        sqlx::query_as::<_, (String, String, i64, Option<String>, bool)>(
+            "SELECT task_key,status,revision,finished_at,resolved FROM background_activity ORDER BY revision"
+        ).fetch_all(&b.state.db).await.unwrap(),
+    );
     assert_eq!(std::fs::read(b.shared.join(metadata)).unwrap(), b"thumb");
     assert!(!b.shared.join("@eaDir/missing.jpg").exists());
     assert_eq!(std::fs::read(staging).unwrap(), b"partial");
+    let remaining: Vec<String> = sqlx::query_scalar("SELECT id FROM transfers")
+        .fetch_all(&b.state.db)
+        .await
+        .unwrap();
+    assert_eq!(remaining, ["unrelated-failed"]);
+    let recovery: Vec<String> = sqlx::query_scalar("SELECT target_id FROM sync_recovery")
+        .fetch_all(&b.state.db)
+        .await
+        .unwrap();
+    assert_eq!(recovery, ["unrelated-failed"]);
+    let history: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM transfer_history")
+        .fetch_one(&b.state.db)
+        .await
+        .unwrap();
+    assert_eq!(
+        history, 0,
+        "ignored files must not be reported as delivered"
+    );
     let changes: i64 = sqlx::query_scalar(
         "SELECT (SELECT COUNT(*) FROM operations) + (SELECT COUNT(*) FROM replica_files)",
     )

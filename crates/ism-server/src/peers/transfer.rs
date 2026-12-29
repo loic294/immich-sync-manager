@@ -850,6 +850,9 @@ async fn next(
             let Some(share) = shares.iter().find(|share| share.id == share_id) else {
                 continue;
             };
+            if restore_parent.is_none() && super::excluded_path(&rel, &share.junk) {
+                continue;
+            }
             let eligible = match pass
                 .waiting(
                     state,
@@ -947,6 +950,13 @@ async fn observe_offline_waits(state: AppState, waits: Arc<WaitLogs>) {
     loop {
         interval.tick().await;
         waits.expire();
+        if let Err(error) = retire_ignored(&state).await {
+            tracing::error!(
+                next_retry = "on the next one-minute queue check",
+                "could not retire ignored peer transfers: {}",
+                crate::error::redact(error.message())
+            );
+        }
         if let Err(error) = report_offline_waits(&state, &waits).await {
             tracing::warn!(
                 code = %error.code(),
@@ -993,6 +1003,78 @@ async fn observe_offline_waits(state: AppState, waits: Arc<WaitLogs>) {
                     );
                 }
             }
+        }
+    }
+}
+
+async fn retire_ignored(state: &AppState) -> AppResult<()> {
+    let mut after = i64::MIN;
+    loop {
+        let _settings = state.shared_settings_lock.lock().await;
+        let junk = state.junk_rules();
+        let _reporting = state.activity.lock_persistence().await;
+        let mut tx = state.db.begin().await?;
+        let rows: Vec<(i64, String, String)> = sqlx::query_as(
+            "SELECT rowid,id,rel_path FROM transfers
+             WHERE rowid>$1 AND status IN ('queued','failed')
+               AND restore_parent_operation_id IS NULL
+             ORDER BY rowid LIMIT 256 FOR UPDATE SKIP LOCKED",
+        )
+        .bind(after)
+        .fetch_all(&mut *tx)
+        .await?;
+        let Some((last, _, _)) = rows.last() else {
+            return Ok(());
+        };
+        after = *last;
+        let mut retired = Vec::new();
+        for (_, id, rel) in rows {
+            if !super::excluded_path(&rel, &junk) {
+                continue;
+            }
+            let recovery: Option<String> = sqlx::query_scalar(
+                "SELECT state FROM sync_recovery WHERE kind='transfer' AND target_id=$1 FOR UPDATE",
+            )
+            .bind(&id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if recovery.as_deref() == Some("fixing") {
+                continue;
+            }
+            let phase = "Skipped: file is excluded by the current ignore rules; no files changed";
+            crate::activity::retire_in(state, &mut tx, wait_key(&id), &rel, phase).await?;
+            if recovery.is_some() {
+                crate::activity::retire_in(
+                    state,
+                    &mut tx,
+                    format!("recovery:transfer:{id}"),
+                    &rel,
+                    phase,
+                )
+                .await?;
+                sqlx::query("DELETE FROM sync_recovery WHERE kind='transfer' AND target_id=$1")
+                    .bind(&id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            sqlx::query("DELETE FROM transfers WHERE id=$1")
+                .bind(&id)
+                .execute(&mut *tx)
+                .await?;
+            retired.push(id);
+        }
+        tx.commit().await?;
+        if !retired.is_empty() {
+            for id in &retired {
+                state.wait_logs.clear(&wait_key(id));
+                state.wait_logs.clear(&format!("recovery:transfer:{id}"));
+            }
+            tracing::info!(
+                transfers = ?retired,
+                "retired ignored peer transfers without changing library files or staging"
+            );
+            state.emit(ServerEvent::SyncChanged);
+            state.emit(ServerEvent::ActivityChanged);
         }
     }
 }
@@ -1134,6 +1216,13 @@ async fn run_claimed(state: &AppState, t: &Transfer, waits: &WaitLogs) {
                 .await
                 .map(|_| ())
         }
+        Ok(Outcome::Ignored) => {
+            sqlx::query("UPDATE transfers SET status='queued' WHERE id=$1 AND status='running'")
+                .bind(&t.id)
+                .execute(&state.db)
+                .await
+                .map(|_| ())
+        }
         Ok(Outcome::Blocked(reason)) => {
             waits.clear(&wait_key(&t.id));
             let saved = sqlx::query(
@@ -1245,6 +1334,7 @@ enum Outcome {
     Done,
     /// The remote version is gone or superseded; a newer event will follow.
     Dropped,
+    Ignored,
     Blocked(&'static str),
     Deferred(String),
 }
@@ -1271,6 +1361,7 @@ async fn run_one(state: &AppState, t: &Transfer) -> Result<Outcome, String> {
     let phase = match &result {
         Ok(Outcome::Deferred(_)) => "Attempt deferred; file remains queued for its prerequisites",
         Ok(Outcome::Dropped) => "Attempt ended; transfer is no longer applicable",
+        Ok(Outcome::Ignored) => "Skipped: file is excluded by the current ignore rules",
         _ => "Transfer attempt finished",
     };
     task.finish_with_phase(&report, phase)
@@ -1285,11 +1376,14 @@ async fn run_one_reporting(
     task: &crate::activity::Reporter,
 ) -> Result<Outcome, String> {
     task.phase("Verifying peer source evidence");
-    // Retain legacy queue entries for inspection, but never adopt or publish their content.
     if super::excluded_path(&t.rel, &state.junk_rules()) {
-        return Ok(Outcome::Blocked(
-            "NAS metadata and ignored names are excluded from peer replication",
-        ));
+        return if t.restore_parent.is_some() {
+            Ok(Outcome::Blocked(
+                "NAS metadata and ignored names are excluded from peer replication",
+            ))
+        } else {
+            Ok(Outcome::Ignored)
+        };
     }
     let m = |e: AppError| e.message().to_owned();
     let peer = net::peer(state, &t.peer_id).await.map_err(m)?;
@@ -1914,6 +2008,87 @@ mod tests {
     use crate::ops::plan::upload_file_needs_sync_add;
     use ism_core::dto::FileRole;
     use ism_core::file_settings::DEFAULT_SIDECAR_EXTENSIONS;
+
+    #[tokio::test]
+    async fn ignore_rule_added_after_claim_skips_transfer_without_hiding_active_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::state::AppState::new(
+            crate::config::Config::for_tests(dir.path()),
+            crate::db::connect(dir.path()).await.unwrap(),
+            crate::crypto::SecretBox::open_or_create(dir.path()).unwrap(),
+        )
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO peers(id,name,url,secret_enc,status,created_at) VALUES('peer','Peer','https://peer.example','unused','offline',$1)")
+            .bind(crate::db::now()).execute(&state.db).await.unwrap();
+        sqlx::query("INSERT INTO shares(id,name,root_id,path,peer_ids_json,enabled) VALUES('share','Archive','photos','','[\"peer\"]',true)")
+            .execute(&state.db).await.unwrap();
+        for id in ["claimed", "recovering"] {
+            sqlx::query("INSERT INTO transfers(id,peer_id,share_id,rel_path,sha256,size,vv_json,status,queued_at,updated_at) VALUES($1,'peer','share','photo.tmp','example',10,'{}','queued',$2,$2)")
+                .bind(id).bind(crate::db::now()).execute(&state.db).await.unwrap();
+        }
+        sqlx::query("INSERT INTO sync_recovery(id,kind,target_id,state,created_at,updated_at) VALUES('transfer:recovering','transfer','recovering','fixing',$1,$1)")
+            .bind(crate::db::now()).execute(&state.db).await.unwrap();
+        assert!(super::claim(&state, "claimed", None).await.unwrap());
+        crate::settings::apply_admin(
+            &state,
+            &ism_core::dto::SettingsInput {
+                instance_name: "Archive".into(),
+                primary_instance_id: None,
+                files: Some(ism_core::dto::FileSettings {
+                    junk_names: vec!["*.tmp".into()],
+                    ..Default::default()
+                }),
+            },
+        )
+        .await
+        .unwrap();
+        // A running claim and a recovery that is already executing must not be retired underneath them.
+        super::retire_ignored(&state).await.unwrap();
+        let before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM transfers")
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+        assert_eq!(before, 2);
+        let transfer = super::Transfer {
+            id: "claimed".into(),
+            peer_id: "peer".into(),
+            share_id: "share".into(),
+            rel: "photo.tmp".into(),
+            sha256: "example".into(),
+            size: 10,
+            vv: Default::default(),
+            source_rel: None,
+            source_vv: None,
+            retained_token: None,
+            restore_parent: None,
+        };
+        super::run_claimed(&state, &transfer, &Default::default()).await;
+        super::retire_ignored(&state).await.unwrap();
+        let remaining: Vec<String> = sqlx::query_scalar("SELECT id FROM transfers")
+            .fetch_all(&state.db)
+            .await
+            .unwrap();
+        assert_eq!(remaining, ["recovering"]);
+        let activity = crate::activity::page(&state, 50, 0).await.unwrap();
+        assert!(activity.current.iter().all(|row| {
+            row.task_key != "transfer:claimed"
+                || row.status == ism_core::dto::BackgroundStatus::Completed
+        }));
+        assert!(activity.history.iter().any(|row| {
+            row.task_key == "transfer:claimed" && row.phase.starts_with("Skipped:")
+        }));
+        sqlx::query("UPDATE sync_recovery SET state='waiting'")
+            .execute(&state.db)
+            .await
+            .unwrap();
+        super::retire_ignored(&state).await.unwrap();
+        let remaining: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM transfers")
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+        assert_eq!(remaining, 0);
+    }
 
     #[tokio::test]
     async fn offline_peer_transfers_log_their_wait_without_being_claimed() {

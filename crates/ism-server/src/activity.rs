@@ -37,6 +37,10 @@ impl Registry {
     fn revision(&self) -> i64 {
         self.3.fetch_add(1, Ordering::Relaxed) + 1
     }
+
+    pub(crate) async fn lock_persistence(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.2.lock().await
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -77,28 +81,7 @@ impl Task {
         resource: &str,
         page: Option<&str>,
     ) -> AppResult<Self> {
-        let now = db::now();
-        let activity = BackgroundActivity {
-            id: crate::crypto::new_id("activity"),
-            task_key: key.into(),
-            title: title.into(),
-            resource: resource.into(),
-            status: BackgroundStatus::Running,
-            phase: "Starting".into(),
-            done: 0,
-            total: None,
-            unit: "items".into(),
-            started_at: now.clone(),
-            updated_at: now,
-            finished_at: None,
-            next_at: None,
-            error: None,
-            operation_id: None,
-            page: page.map(str::to_owned),
-            count: 1,
-            reasons: Vec::new(),
-            examples: Vec::new(),
-        };
+        let activity = new_activity(key.into(), title, resource, page);
         let id = activity.id.clone();
         lock(&state.activity.0).insert(
             id.clone(),
@@ -145,6 +128,59 @@ impl Task {
         self.state.emit(ServerEvent::ActivityChanged);
         Ok(())
     }
+}
+
+fn new_activity(
+    key: String,
+    title: &str,
+    resource: &str,
+    page: Option<&str>,
+) -> BackgroundActivity {
+    let now = db::now();
+    BackgroundActivity {
+        id: crate::crypto::new_id("activity"),
+        task_key: key,
+        title: title.into(),
+        resource: resource.into(),
+        status: BackgroundStatus::Running,
+        phase: "Starting".into(),
+        done: 0,
+        total: None,
+        unit: "items".into(),
+        started_at: now.clone(),
+        updated_at: now,
+        finished_at: None,
+        next_at: None,
+        error: None,
+        operation_id: None,
+        page: page.map(str::to_owned),
+        count: 1,
+        reasons: Vec::new(),
+        examples: Vec::new(),
+    }
+}
+
+/// Caller holds the persistence lock through commit so buffered outcomes cannot race resolution.
+pub(crate) async fn retire_in(
+    state: &AppState,
+    conn: &mut sqlx::PgConnection,
+    key: String,
+    resource: &str,
+    phase: &str,
+) -> AppResult<()> {
+    let mut activity = new_activity(key, "Ignored peer file transfer", resource, Some("/sync"));
+    activity.status = BackgroundStatus::Completed;
+    activity.phase = phase.into();
+    activity.finished_at = Some(activity.updated_at.clone());
+    persist_row(
+        conn,
+        &Pending {
+            activity,
+            revision: state.activity.revision(),
+            saved_revision: -1,
+        },
+    )
+    .await
 }
 
 impl Reporter {

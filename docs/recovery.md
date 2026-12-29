@@ -4,6 +4,14 @@ ISM fails closed: sync recovery completes only after ISM verifies the filesystem
 bookkeeping, and any required Immich effects. Failed sync work enters a durable recovery queue
 automatically; the **Needs attention** tab also provides **Fix selected** and **Fix all**.
 
+Ordinary peer transfers that match the current ignore rules are skipped, not failed. At startup
+and on the one-minute queue check, ISM retires queued or failed ignored transfers and their own
+recovery requests, moving previous attention reports into history with a skipped outcome.
+This needs no peer connection or allowed transfer window and does not change library files,
+delete staged content, or count the file as delivered. Active transfers are rechecked before
+publication; explicit folder-restoration transfers retain their existing safety checks.
+Unrelated failures and dependent operations are not dismissed.
+
 The **Conflicts** review queue uses saved conflict status, not peer connection freshness.
 A peer conflict still needs review while its evidence is being refreshed or the peer is
 unavailable: its count and selection remain stable, but version decisions are disabled.
