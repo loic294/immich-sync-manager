@@ -224,7 +224,17 @@ export class IsmPeersPage extends IsmPage {
                           <td class="break-all font-mono text-xs">${formatLocation(s.location)}</td>
                           <td>${s.peer_ids.length === 0 ? '—' : s.peer_ids.map(peerName).join(', ')}</td>
                           <td class="whitespace-nowrap">
-                            <div>Local: ${s.file_count.toLocaleString()}</div>
+                            <div>Local: ${s.file_count.toLocaleString()}${s.peer_ids.map((id) => {
+                              const count = s.peer_file_counts.find(
+                                (p) => p.peer_id === id,
+                              )?.file_count;
+                              if (count == null || count === s.file_count) return nothing;
+                              const difference = s.file_count - count;
+                              return html`<span
+                                class=${difference > 0 ? 'ml-2 font-bold text-success' : 'ml-2 font-bold text-error'}
+                                title=${`Local minus ${peerName(id)}`}
+                              >${s.peer_ids.length > 1 ? `${peerName(id)}: ` : nothing}${difference > 0 ? '+' : ''}${difference.toLocaleString()}</span>`;
+                            })}</div>
                             ${s.peer_ids.map((id) => {
                               const report = s.peer_file_counts.find((p) => p.peer_id === id);
                               return html`<div

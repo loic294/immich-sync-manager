@@ -98,7 +98,9 @@ and reflect the replication inventory rather than an on-demand filesystem scan. 
 from the latest successful identity-verified connection; hover over a count for its report time.
 Offline peers retain their last reported counts. **Unavailable** means the peer has not reported
 this share, runs an older version without counts, or has not been contacted since this instance
-restarted. Equal counts do not guarantee identical content.
+restarted. Differences after the local count are bold green when local has more files and bold red
+when it has fewer; equal or unavailable counts show no difference. Shares with multiple peers label
+each difference by peer. Equal counts do not guarantee identical content.
 
 Local failed share scans stay in the existing attention banners on Overview, Operations and Sync.
 They name the affected share and configured root/subfolder, show up to five paths that could not
